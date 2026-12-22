@@ -13,6 +13,8 @@ pub struct LeagueRecord {
     /// `None` while the league runs.
     pub ended_at: Option<i64>,
     pub archived_at: Option<i64>,
+    /// Last time the trade site's league list had it.
+    pub last_listed: Option<i64>,
 }
 
 #[async_trait]
@@ -29,6 +31,14 @@ pub trait LeagueRepository: Send + Sync {
 
     /// Every league, oldest first.
     async fn list(&self) -> Result<Vec<LeagueRecord>, RepoError>;
+
+    /// Create each league if new and note that the trade site lists it now.
+    async fn note_listed(
+        &self,
+        realm: Realm,
+        leagues: &[League],
+        now: i64,
+    ) -> Result<(), RepoError>;
 
     /// Record that the league ended and move its searches that are still
     /// refreshed or waiting (pending, active, dormant) to `ended`, in one

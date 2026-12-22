@@ -8,6 +8,7 @@ use serde::de::{Deserializer, Error as _};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use poe_trade_tracker_application::port::league_source::CurrentLeagues;
 use poe_trade_tracker_application::port::rate_source::{RateError, RateSource};
 use poe_trade_tracker_domain::{CurrencyId, RateTable, Realm};
 
@@ -242,6 +243,42 @@ impl RateSource for Poe2ScoutClient {
     }
 }
 
+#[async_trait]
+impl CurrentLeagues for Poe2ScoutClient {
+    async fn current_leagues(&self, realm: Realm) -> Result<Vec<String>, RateError> {
+        let body: serde_json::Value = self
+            .fetcher
+            .get(&[api_realm(realm), "Leagues"], &[])
+            .await?;
+        Ok(current_names(&body))
+    }
+}
+
+/// The response's shape is unverified: an array (or an object holding one) of entries
+/// with a name and an `IsCurrent` flag, in either case. Entries that don't fit are skipped.
+fn current_names(body: &serde_json::Value) -> Vec<String> {
+    let entries = body
+        .as_array()
+        .or_else(|| {
+            ["Items", "items", "Leagues", "leagues"]
+                .iter()
+                .find_map(|k| body.get(k)?.as_array())
+        })
+        .map_or(&[][..], Vec::as_slice);
+    let field = |entry: &serde_json::Value, names: &[&str]| {
+        names.iter().find_map(|n| entry.get(n)).cloned()
+    };
+    entries
+        .iter()
+        .filter(|e| field(e, &["IsCurrent", "isCurrent"]).and_then(|v| v.as_bool()) == Some(true))
+        .filter_map(|e| {
+            field(e, &["Value", "value", "Name", "name", "LeagueName"])?
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect()
+}
+
 fn parse_time(s: &str) -> Option<SystemTime> {
     OffsetDateTime::parse(s, &Rfc3339)
         .ok()
@@ -324,4 +361,24 @@ fn lenient_f64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error>
 
 fn required_f64<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     lenient_f64(d)?.ok_or_else(|| D::Error::custom("missing number"))
+}
+
+#[cfg(test)]
+mod league_tests {
+    use super::current_names;
+    use serde_json::json;
+
+    #[test]
+    fn current_leagues_are_the_flagged_entries_in_either_shape() {
+        let list = json!([
+            {"Value": "Fate of the Vaal", "IsCurrent": true},
+            {"Value": "Old", "IsCurrent": false},
+            {"Value": "No flag"},
+            {"nonsense": 1}
+        ]);
+        assert_eq!(current_names(&list), ["Fate of the Vaal"]);
+        let wrapped = json!({"Items": [{"Name": "Dawn", "isCurrent": true}]});
+        assert_eq!(current_names(&wrapped), ["Dawn"]);
+        assert_eq!(current_names(&json!("odd")).len(), 0);
+    }
 }

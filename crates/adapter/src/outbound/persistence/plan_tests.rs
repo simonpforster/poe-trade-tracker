@@ -2,8 +2,8 @@
 
 use sqlx::SqlitePool;
 
-use super::search_repo::{NEXT_DUE_SQL, browse_sql};
-use super::snapshot_repo::{HISTORY_SQL, latest_sql};
+use super::search_repo::{ACTIVE_SCORES_SQL, NEXT_DUE_SQL, WAKE_SQL, browse_sql};
+use super::snapshot_repo::{HISTORY_SQL, UNPRICED_SQL, latest_sql};
 use crate::connect_database;
 use poe_trade_tracker_application::port::search_repo::BrowseSort;
 
@@ -103,4 +103,26 @@ async fn the_database_frees_pages_in_steps() {
         .await
         .unwrap();
     assert_eq!(mode, 2, "incremental");
+}
+
+#[tokio::test]
+async fn the_fill_query_uses_the_no_rates_index() {
+    let (pool, _dir) = pool().await;
+    let plan = plan(&pool, UNPRICED_SQL, 2).await;
+    assert!(plan.contains("USING INDEX snapshots_no_rates"), "{plan}");
+}
+
+#[tokio::test]
+async fn the_active_scores_read_uses_the_partial_index() {
+    let (pool, _dir) = pool().await;
+    let plan = plan(&pool, ACTIVE_SCORES_SQL, 0).await;
+    assert!(plan.contains("searches_due"), "{plan}");
+}
+
+#[tokio::test]
+async fn the_wake_update_seeks_by_key_and_counts_wakes_by_index() {
+    let (pool, _dir) = pool().await;
+    let plan = plan(&pool, WAKE_SQL, 4).await;
+    assert!(plan.contains("PRIMARY KEY"), "{plan}");
+    assert!(plan.contains("search_wakes_at"), "{plan}");
 }

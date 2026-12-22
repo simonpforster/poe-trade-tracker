@@ -28,6 +28,25 @@ impl League {
         Ok(Self(name.to_string()))
     }
 
+    /// Standard, Hardcore, Ruthless and their SSF variants never end (ADR 0001): every
+    /// word of the name is one of those, and at least one is not just `ssf`.
+    #[must_use]
+    pub fn is_permanent(&self) -> bool {
+        let name = self.0.to_lowercase();
+        let mut words = name.split_whitespace().peekable();
+        let mut core = false;
+        let known = words.peek().is_some()
+            && words.all(|w| match w {
+                "standard" | "hardcore" | "hc" | "ruthless" => {
+                    core = true;
+                    true
+                }
+                "ssf" => true,
+                _ => false,
+            });
+        known && core
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -43,6 +62,30 @@ impl fmt::Display for League {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permanent_leagues_are_only_made_of_permanent_words() {
+        for name in [
+            "Standard",
+            "Hardcore",
+            "SSF Standard",
+            "Hardcore SSF",
+            "Ruthless",
+            "Hardcore Ruthless",
+            "HC SSF Ruthless",
+        ] {
+            assert!(League::new(name).unwrap().is_permanent(), "{name}");
+        }
+        for name in [
+            "Fate of the Vaal",
+            "Hardcore Fate of the Vaal",
+            "HC Conquerors of Wraeclast",
+            "Conquerors of Wraeclast",
+            "SSF",
+        ] {
+            assert!(!League::new(name).unwrap().is_permanent(), "{name}");
+        }
+    }
 
     #[test]
     fn names_are_trimmed_and_bounded() {

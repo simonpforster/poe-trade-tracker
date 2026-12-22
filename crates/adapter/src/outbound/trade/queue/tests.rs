@@ -39,6 +39,16 @@ impl Upstream for Arc<Script> {
             .unwrap_or_else(|| Ok(listings(1)))
     }
 
+    async fn leagues(&self, realm: Realm) -> Result<Vec<String>, TradeError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.asked
+            .lock()
+            .unwrap()
+            .push((format!("leagues {}", realm.as_str()), Instant::now()));
+        tokio::time::sleep(self.latency).await;
+        Ok(vec!["Fate".into()])
+    }
+
     fn limit_state(&self) -> Option<LimitState> {
         Some(LimitState {
             rule: "search/ip".into(),
@@ -555,4 +565,29 @@ async fn waiters_on_one_search_are_bounded() {
     for task in waiting {
         task.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_league_list_goes_through_the_queue_behind_interactive_requests() {
+    let script = Arc::new(Script::new(Duration::from_secs(1), vec![]));
+    let queue = queue(&script, 10);
+    // Occupy the worker, then queue a league list and an interactive search.
+    let first = ask(&queue, "first").await;
+    let leagues = tokio::spawn({
+        let queue = queue.clone();
+        async move { queue.leagues(Realm::Poe1).await }
+    });
+    tokio::task::yield_now().await;
+    let urgent = ask(&queue, "urgent").await;
+    first.await.unwrap().unwrap();
+    urgent.await.unwrap().unwrap();
+    assert_eq!(leagues.await.unwrap().unwrap(), ["Fate"]);
+    let order: Vec<String> = script
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(n, _)| n.clone())
+        .collect();
+    assert_eq!(order, ["first", "urgent", "leagues poe1"]);
 }

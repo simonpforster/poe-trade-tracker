@@ -7,9 +7,11 @@ use sqlx::{SqliteConnection, SqlitePool};
 use poe_trade_tracker_application::port::RepoError;
 use poe_trade_tracker_application::port::search_repo::SearchId;
 use poe_trade_tracker_application::port::snapshot_repo::{
-    LatestSnapshot, ListingToStore, MAX_BATCH, SearchUpdate, SnapshotId, SnapshotRepository,
-    SnapshotToStore, StoredListing,
+    FilledSnapshot, LatestSnapshot, ListingToStore, MAX_BATCH, SearchUpdate, SnapshotId,
+    SnapshotRepository, SnapshotToStore, StoredListing, UnpricedSnapshot,
 };
+use poe_trade_tracker_domain::Realm;
+use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::snapshot::{HistoryPoint, Outcome, Resolution, SnapshotPoint, thin};
 
 use super::{corrupt, db_err, to_u32};
@@ -159,6 +161,53 @@ struct ListingRow {
     amount: f64,
     currency: String,
     rate: Option<f64>,
+}
+
+/// `no_rates` snapshots by age, with where they were taken.
+pub(super) const UNPRICED_SQL: &str = "SELECT sn.id, sn.taken_at, l.realm, l.name
+    FROM snapshots sn JOIN searches se ON se.id = sn.search_id JOIN leagues l ON l.id = se.league_id
+    WHERE sn.outcome = 'no_rates' AND sn.taken_at >= ? ORDER BY sn.taken_at LIMIT ?";
+
+#[derive(sqlx::FromRow)]
+struct UnpricedRow {
+    id: i64,
+    taken_at: i64,
+    realm: String,
+    name: String,
+}
+
+impl SqliteSnapshotRepository {
+    async fn unpriced_one(&self, row: UnpricedRow) -> Result<UnpricedSnapshot, RepoError> {
+        let listings = sqlx::query_as::<_, ListingRow>(
+            "SELECT sl.rank, li.listing_id, li.listed_at, sl.amount, sl.currency, sl.rate
+                 FROM snapshot_listings sl JOIN listings li ON li.id = sl.listing_ref
+                 WHERE sl.snapshot_id = ? ORDER BY sl.rank",
+        )
+        .bind(row.id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| db_err(&e))?
+        .into_iter()
+        .map(|l| {
+            Ok(StoredListing {
+                rank: to_u32("rank", l.rank)?,
+                listing_id: decode_listing_id(&l.listing_id)
+                    .ok_or_else(|| corrupt("listing id", l.rank))?,
+                listed_at: l.listed_at,
+                amount: l.amount,
+                currency: l.currency,
+                rate: l.rate,
+            })
+        })
+        .collect::<Result<Vec<_>, RepoError>>()?;
+        Ok(UnpricedSnapshot {
+            id: SnapshotId(row.id),
+            realm: Realm::parse(&row.realm).ok_or_else(|| corrupt("realm", &row.realm))?,
+            league: League::new(&row.name).map_err(|_| corrupt("league", &row.name))?,
+            taken_at: row.taken_at,
+            listings,
+        })
+    }
 }
 
 #[async_trait]
@@ -346,5 +395,77 @@ impl SnapshotRepository for SqliteSnapshotRepository {
             })
         })
         .collect()
+    }
+
+    async fn unpriced(&self, since: i64, limit: u32) -> Result<Vec<UnpricedSnapshot>, RepoError> {
+        let rows = sqlx::query_as::<_, UnpricedRow>(UNPRICED_SQL)
+            .bind(since)
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| db_err(&e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            // One unreadable row must not stall the ones behind it.
+            match self.unpriced_one(row).await {
+                Ok(snapshot) => out.push(snapshot),
+                Err(error) => tracing::error!(%error, "a no_rates snapshot can't be read; skipped"),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn fill(&self, id: SnapshotId, filled: &FilledSnapshot) -> Result<bool, RepoError> {
+        let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
+        let updated = sqlx::query(
+            "UPDATE snapshots SET outcome = 'priced', median = ?, cheapest = ?,
+                 base_per_divine = ?, unconverted = ?
+             WHERE id = ? AND outcome = 'no_rates'",
+        )
+        .bind(filled.median)
+        .bind(filled.cheapest)
+        .bind(filled.base_per_divine)
+        .bind(i64::from(filled.unconverted))
+        .bind(id.0)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db_err(&e))?;
+        if updated.rows_affected() == 0 {
+            return Ok(false);
+        }
+        let old: Vec<(i64, i64, f64, String)> = sqlx::query_as(
+            "SELECT rank, listing_ref, amount, currency FROM snapshot_listings WHERE snapshot_id = ?",
+        )
+        .bind(id.0)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| db_err(&e))?;
+        sqlx::query("DELETE FROM snapshot_listings WHERE snapshot_id = ?")
+            .bind(id.0)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db_err(&e))?;
+        for (index, (old_rank, rate)) in filled.listings.iter().enumerate() {
+            let Some((_, listing_ref, amount, currency)) =
+                old.iter().find(|(rank, ..)| *rank == i64::from(*old_rank))
+            else {
+                return Err(corrupt("no such listing rank", old_rank));
+            };
+            sqlx::query(
+                "INSERT INTO snapshot_listings (snapshot_id, rank, listing_ref, amount, currency, rate)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(id.0)
+            .bind(i64::try_from(index + 1).unwrap_or(i64::MAX))
+            .bind(listing_ref)
+            .bind(amount)
+            .bind(currency)
+            .bind(rate)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db_err(&e))?;
+        }
+        tx.commit().await.map_err(|e| db_err(&e))?;
+        Ok(true)
     }
 }

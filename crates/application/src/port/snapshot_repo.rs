@@ -3,6 +3,8 @@ use std::fmt;
 
 use async_trait::async_trait;
 
+use poe_trade_tracker_domain::Realm;
+use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::snapshot::{HistoryPoint, Outcome, Resolution};
 use poe_trade_tracker_domain::state::SearchState;
 
@@ -87,6 +89,30 @@ pub struct StoredListing {
     pub rate: Option<f64>,
 }
 
+/// A `no_rates` snapshot waiting to be priced from rate history.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnpricedSnapshot {
+    pub id: SnapshotId,
+    pub realm: Realm,
+    pub league: League,
+    pub taken_at: i64,
+    /// By rank, as stored.
+    pub listings: Vec<StoredListing>,
+}
+
+/// The result of pricing an [`UnpricedSnapshot`] later.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilledSnapshot {
+    pub median: f64,
+    pub cheapest: f64,
+    pub base_per_divine: f64,
+    /// Listings the history couldn't convert (in no median).
+    pub unconverted: u32,
+    /// `(old rank, rate)` in the new rank order: converted ones cheapest first, then
+    /// the unconverted ones (no rate) in their old order.
+    pub listings: Vec<(u32, Option<f64>)>,
+}
+
 /// The most ids [`SnapshotRepository::latest_many`] takes.
 pub const MAX_BATCH: usize = 100;
 
@@ -119,4 +145,11 @@ pub trait SnapshotRepository: Send + Sync {
 
     /// The listings of the search's newest snapshot, by rank.
     async fn latest_listings(&self, search: SearchId) -> Result<Vec<StoredListing>, RepoError>;
+
+    /// `no_rates` snapshots taken at or after `since`, oldest first.
+    async fn unpriced(&self, since: i64, limit: u32) -> Result<Vec<UnpricedSnapshot>, RepoError>;
+
+    /// Freeze a `no_rates` snapshot as priced, with its listings re-ranked.
+    /// `false` when it isn't `no_rates` any more (filled meanwhile).
+    async fn fill(&self, id: SnapshotId, filled: &FilledSnapshot) -> Result<bool, RepoError>;
 }

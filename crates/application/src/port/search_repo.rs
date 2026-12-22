@@ -46,6 +46,8 @@ pub struct DueSearch {
     pub state: SearchState,
     pub interval_s: u32,
     pub next_due: i64,
+    pub last_view: i64,
+    pub demand_score: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +135,17 @@ pub trait SearchRepository: Send + Sync {
     /// Note a day's viewer counts (`day` is a UTC day number, `now` unix
     /// seconds) in one batch: raises each day's count (never lowers it),
     /// refreshes `last_view` and the 7-day `demand_score` of the searches
-    /// named, and deletes counts older than 8 days.
+    /// named, deletes counts older than 8 days, and wakes a dormant search that was
+    /// viewed (active, due now).
     async fn record_demand(&self, day: i64, demand: &[Demand], now: i64) -> Result<(), RepoError>;
+
+    /// The demand score of every pending and active search, for the scheduler's
+    /// budget guard.
+    async fn active_scores(&self) -> Result<Vec<i64>, RepoError>;
+
+    /// Move a pending or active search's `next_due` (a retry after a failure).
+    async fn defer(&self, id: SearchId, next_due: i64) -> Result<(), RepoError>;
+
+    /// Stop refreshing a pending or active search: no view for 14 days.
+    async fn set_dormant(&self, id: SearchId) -> Result<(), RepoError>;
 }

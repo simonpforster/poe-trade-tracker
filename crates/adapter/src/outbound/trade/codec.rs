@@ -21,6 +21,14 @@ pub(super) fn search_path(realm: Realm, league: &str) -> String {
     }
 }
 
+/// Where a realm's league list is read.
+pub(super) fn leagues_path(realm: Realm) -> &'static str {
+    match realm {
+        Realm::Poe1 => "/api/trade/data/leagues",
+        Realm::Poe2 => "/api/trade2/data/leagues",
+    }
+}
+
 /// Where a realm's listings are read.
 pub(super) fn fetch_path(realm: Realm) -> &'static str {
     match realm {
