@@ -90,6 +90,8 @@ generation and needs free disk of up to the database's size, so do it only in a 
     the request at its edge and cloudflared and Caddy pass it through. **Unverified** on a real deployment: after
     deploying, register from two networks and confirm they get separate limits; if they share one, the app is
     seeing another address, so find it with `docker compose logs app` / `docker network inspect` and trust that.
+    The tunnel or proxy must also pass the original `Host` header (cloudflared and Caddy do by default; don't set
+    `httpHostHeader`): `POST /track` compares `Origin` with `Host` and returns 403 when they differ.
   - **(b) Cloudflare straight to the origin.** `BIND_ADDRESS=0.0.0.0`, `TRUSTED_PROXIES` = Cloudflare's ranges
     (<https://www.cloudflare.com/ips/>, `/ips-v4`, `/ips-v6`; the example's copy is from 2026-12-22). **Keep them
     current:** a missing range makes the app see Cloudflare's address instead of the visitor's (everybody shares one limit).
