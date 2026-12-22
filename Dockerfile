@@ -43,7 +43,7 @@ COPY --from=build --chown=nonroot:nonroot /data /app/data
 ENV HOST=0.0.0.0 \
     PORT=8080 \
     DATABASE_PATH=/app/data/poe-trade-tracker.db \
-    RUST_LOG=poe_trade_tracker=info
+    RUST_LOG=info
 EXPOSE 8080
 VOLUME ["/app/data"]
 ENTRYPOINT ["/app/poe-trade-tracker"]

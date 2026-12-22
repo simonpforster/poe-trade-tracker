@@ -1,5 +1,5 @@
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 /// Every setting [`AppConfig::from_lookup`] reads, with its default.
@@ -73,8 +73,8 @@ impl AppConfig {
                 8080
             }),
         };
-        match format!("{}:{port}", host.trim()).parse() {
-            Ok(addr) => config.bind = addr,
+        match host.trim().parse::<IpAddr>() {
+            Ok(ip) => config.bind = SocketAddr::new(ip, port),
             Err(_) => problems.push(format!("HOST must be an IP address, got {host:?}")),
         }
         if let Some(path) = get("DATABASE_PATH") {
@@ -127,7 +127,23 @@ mod tests {
             config.database_path,
             PathBuf::from("data/poe-trade-tracker.db")
         );
-        assert_eq!(SETTINGS.len(), 3);
+    }
+
+    #[test]
+    fn env_example_lists_every_setting_with_its_default() {
+        let example = include_str!("../../../.env.example");
+        for (name, default) in SETTINGS {
+            assert!(
+                example.lines().any(|l| l == format!("{name}={default}")),
+                "{name} missing from .env.example"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_an_ipv6_host() {
+        let config = AppConfig::from_lookup(lookup(&[("HOST", "::1")])).unwrap();
+        assert_eq!(config.bind.to_string(), "[::1]:8080");
     }
 
     #[test]

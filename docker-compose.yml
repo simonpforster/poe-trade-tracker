@@ -6,7 +6,7 @@ services:
     ports:
       - "8080:8080"
     environment:
-      RUST_LOG: poe_trade_tracker=info,tower_http=info
+      RUST_LOG: info,tower_http=info
     volumes:
       - data:/app/data
     restart: unless-stopped

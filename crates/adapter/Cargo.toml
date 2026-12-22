@@ -25,7 +25,6 @@ askama = "0.16"
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-thiserror = { workspace = true }
 dotenvy = "0.15"
 
 [dev-dependencies]
