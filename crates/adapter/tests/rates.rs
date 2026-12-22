@@ -69,6 +69,8 @@ async fn by_category(
             // Numbers may arrive as strings, and a currency may have no price.
             item(other.0, 3, json!(other.1.to_string())),
             item("mirror", 4, Value::Null),
+            // Malformed entries are skipped.
+            json!({"ApiId": "bad", "ItemId": null, "CurrentPrice": "n/a"}),
         ]
     })))
 }
@@ -169,6 +171,13 @@ async fn an_unknown_league_is_unavailable() {
         client(&url).current(Realm::Poe2, "Nope").await,
         Err(RateError::Unavailable(_))
     ));
+}
+
+#[tokio::test]
+async fn a_dot_segment_league_is_refused_before_any_request() {
+    let (url, stub) = serve().await;
+    assert!(client(&url).current(Realm::Poe2, "..").await.is_err());
+    assert_eq!(stub.listings.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

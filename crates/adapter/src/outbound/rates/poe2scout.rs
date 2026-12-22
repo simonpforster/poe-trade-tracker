@@ -68,7 +68,12 @@ impl Poe2ScoutClient {
                     ],
                 )
                 .await?;
-            all.extend(body.items);
+            // One malformed currency must not cost the league its rates.
+            all.extend(
+                body.items
+                    .into_iter()
+                    .filter_map(|item| serde_json::from_value::<CurrencyDto>(item).ok()),
+            );
             if page >= body.pages {
                 break;
             }
@@ -186,7 +191,7 @@ fn parse_time(s: &str) -> Option<SystemTime> {
 struct CategoryPage {
     #[serde(default = "one")]
     pages: u32,
-    items: Vec<CurrencyDto>,
+    items: Vec<serde_json::Value>,
 }
 
 fn one() -> u32 {

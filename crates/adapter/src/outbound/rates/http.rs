@@ -40,6 +40,12 @@ impl Fetcher {
         segments: &[&str],
         query: &[(&str, &str)],
     ) -> Result<T, RateError> {
+        // The url crate keeps `.` and `..` as path steps instead of encoding them.
+        if segments.iter().any(|s| matches!(*s, "" | "." | "..")) {
+            return Err(RateError::Unavailable(format!(
+                "bad path segment in {segments:?}"
+            )));
+        }
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|()| RateError::Unavailable("base URL can't hold a path".into()))?
