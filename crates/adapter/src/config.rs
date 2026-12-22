@@ -1,0 +1,168 @@
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+/// Every setting [`AppConfig::from_lookup`] reads, with its default.
+pub const SETTINGS: &[(&str, &str)] = &[
+    ("DATABASE_PATH", "data/poe-trade-tracker.db"),
+    ("HOST", "127.0.0.1"),
+    ("PORT", "8080"),
+];
+
+fn default_of(name: &str) -> &'static str {
+    SETTINGS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, default)| *default)
+        .expect("every setting is in SETTINGS")
+}
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub bind: SocketAddr,
+    /// The SQLite file, created when missing.
+    pub database_path: PathBuf,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self::from_lookup(|_| None).expect("the defaults in SETTINGS are valid")
+    }
+}
+
+/// Every invalid setting, so one run reports them all.
+#[derive(Debug)]
+pub struct ConfigError(Vec<String>);
+
+impl ConfigError {
+    #[must_use]
+    pub fn problems(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.join("; "))
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl AppConfig {
+    /// # Errors
+    ///
+    /// Returns every setting that is set but invalid.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// A blank value counts as unset.
+    ///
+    /// # Errors
+    ///
+    /// Returns every setting that is set but invalid.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let get = |name: &str| lookup(name).filter(|v| !v.trim().is_empty());
+        let value = |name: &str| get(name).unwrap_or_else(|| default_of(name).to_string());
+        let mut problems = Vec::new();
+
+        let host = value("HOST");
+        let ip = host.trim().parse::<IpAddr>().ok();
+        if ip.is_none() {
+            problems.push(format!("HOST must be an IP address, got {host:?}"));
+        }
+        let port = value("PORT");
+        let port = port.trim().parse::<u16>().ok();
+        if port.is_none() {
+            problems.push(format!(
+                "PORT must be a number from 0 to 65535, got {:?}",
+                value("PORT")
+            ));
+        }
+
+        match (ip, port) {
+            (Some(ip), Some(port)) if problems.is_empty() => Ok(Self {
+                bind: SocketAddr::new(ip, port),
+                database_path: value("DATABASE_PATH").into(),
+            }),
+            _ => Err(ConfigError(problems)),
+        }
+    }
+
+    /// The directory to create before opening the database, if it has one.
+    #[must_use]
+    pub fn database_dir(&self) -> Option<&Path> {
+        self.database_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "bind={} database={}",
+            self.bind,
+            self.database_path.display()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    #[test]
+    fn defaults_match_the_settings_table() {
+        let config = AppConfig::from_lookup(lookup(&[])).unwrap();
+        let [(_, db), (_, host), (_, port)] = SETTINGS else {
+            panic!("update this test with SETTINGS")
+        };
+        assert_eq!(config.bind.to_string(), format!("{host}:{port}"));
+        assert_eq!(config.database_path, PathBuf::from(db));
+    }
+
+    #[test]
+    fn env_example_lists_every_setting_with_its_default() {
+        let example = include_str!("../../../.env.example");
+        for (name, default) in SETTINGS {
+            assert!(
+                example.lines().any(|l| l == format!("{name}={default}")),
+                "{name} missing from .env.example"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_an_ipv6_host() {
+        let config = AppConfig::from_lookup(lookup(&[("HOST", "::1")])).unwrap();
+        assert_eq!(config.bind.to_string(), "[::1]:8080");
+    }
+
+    #[test]
+    fn reads_overrides_and_ignores_blanks() {
+        let config = AppConfig::from_lookup(lookup(&[
+            ("HOST", "0.0.0.0"),
+            ("PORT", "9000"),
+            ("DATABASE_PATH", " "),
+        ]))
+        .unwrap();
+        assert_eq!(config.bind.to_string(), "0.0.0.0:9000");
+        assert_eq!(config.database_path, AppConfig::default().database_path);
+    }
+
+    #[test]
+    fn reports_every_invalid_setting() {
+        let err = AppConfig::from_lookup(lookup(&[("HOST", "nope"), ("PORT", "x")])).unwrap_err();
+        assert_eq!(err.problems().len(), 2);
+    }
+}

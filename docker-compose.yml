@@ -1,0 +1,15 @@
+# Local run: docker compose up --build, then open http://localhost:8080
+services:
+  app:
+    build: .
+    image: poe-trade-tracker
+    ports:
+      - "8080:8080"
+    environment:
+      RUST_LOG: info,tower_http=info
+    volumes:
+      - data:/app/data
+    restart: unless-stopped
+
+volumes:
+  data:

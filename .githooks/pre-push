@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Tier 2 (slowest): the full test suite, only when pushing.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+source .githooks/lib.sh
+
+step "tests" cargo test --workspace --locked
+

@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{% block title %}poe-trade-tracker{% endblock %}</title>
+  <style>
+    *,*::before,*::after{box-sizing:border-box;margin:0}
+    :root{
+      color-scheme:light dark;
+      --s1:.25rem;--s2:.5rem;--s3:.75rem;--s4:1rem;--s5:1.5rem;--s6:2rem;
+      --r:6px;--r-lg:10px;
+      --t-sm:.8125rem;--t-base:.875rem;--t-md:1rem;--t-lg:1.25rem;--t-xl:1.5rem;
+      --bg:#f4f1ea;--bg-card:#fff;--bg-raised:#faf7f0;
+      --fg:#1c1812;--fg-dim:#5e5648;
+      --border:#d9d2c3;--shadow:rgba(0,0,0,.08);
+      --accent:#7a5200;--on-accent:#fff;--link:#7a5200;
+      --danger:#b3261e;
+      --price:#0d6b5c;
+      --input-border:#8c8372;
+      --theme-icon:"🌙";
+    }
+    @supports(color:light-dark(red,red)){:root{
+      --bg:light-dark(#f4f1ea,#0e0c0a);--bg-card:light-dark(#fff,#191613);--bg-raised:light-dark(#faf7f0,#221e19);
+      --fg:light-dark(#1c1812,#e8e0d0);--fg-dim:light-dark(#5e5648,#a89c88);
+      --border:light-dark(#d9d2c3,#3a3128);--shadow:light-dark(rgba(0,0,0,.08),rgba(0,0,0,.4));
+      --accent:light-dark(#7a5200,#d9b25e);--on-accent:light-dark(#fff,#1a1408);--link:light-dark(#7a5200,#e3bd6c);
+      --danger:light-dark(#b3261e,#f0766b);
+      --price:light-dark(#0d6b5c,#7fd6c4);
+      --input-border:light-dark(#8c8372,#7d725f);
+    }}
+    @media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--theme-icon:"☀️"}}
+    [data-theme="light"]{color-scheme:light}
+    [data-theme="dark"]{color-scheme:dark;--theme-icon:"☀️"}
+    body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg);line-height:1.5;min-height:100vh}
+    .container{max-width:900px;margin:0 auto;padding:var(--s4)}
+    .card{background:var(--bg-card);border:1px solid var(--border);border-radius:var(--r-lg);padding:var(--s4);box-shadow:0 2px 4px var(--shadow);margin-bottom:var(--s4)}
+    h1{font-size:var(--t-xl);margin-bottom:var(--s4);color:var(--accent)}
+    h2{font-size:var(--t-lg);margin-bottom:var(--s3)}
+    a{color:var(--link);text-decoration:none}
+    a:hover{text-decoration:underline}
+    :focus-visible{outline:2px solid var(--link);outline-offset:2px}
+    nav{display:flex;justify-content:space-between;align-items:center;padding:var(--s3) var(--s4);border-bottom:1px solid var(--accent);background:var(--bg-card)}
+    .brand{color:var(--accent);letter-spacing:.06em;text-transform:uppercase}
+    .theme-toggle{background:none;border:1px solid var(--input-border);border-radius:var(--r);padding:var(--s1) var(--s2);cursor:pointer;color:var(--fg);font-size:var(--t-md)}
+    .theme-toggle::before{content:var(--theme-icon)}
+    .dim{color:var(--fg-dim)}
+    .price{color:var(--price);font-weight:600;white-space:nowrap}
+  </style>
+  {#- The only inline script (poe-queue's ADR 0004). Keep its body constant, so a strict CSP can allow it by hash. #}
+  <script>
+    (function(){
+      var root=document.documentElement;
+      document.addEventListener('click',function(e){
+        if(!e.target.closest('.theme-toggle'))return;
+        var t=root.getAttribute('data-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');
+        t=t==='dark'?'light':'dark';
+        root.setAttribute('data-theme',t);
+        try{localStorage.setItem('theme',t)}catch(_){}
+      });
+      // Last: this throws where storage is blocked.
+      var t=localStorage.getItem('theme');
+      if(t)root.setAttribute('data-theme',t);
+    })();
+  </script>
+</head>
+<body>
+  <nav>
+    <a href="/"><strong class="brand">poe-trade-tracker</strong></a>
+    <button type="button" class="theme-toggle" aria-label="Toggle theme"></button>
+  </nav>
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

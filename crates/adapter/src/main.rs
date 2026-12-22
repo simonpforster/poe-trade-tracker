@@ -1,0 +1,114 @@
+use std::io::IsTerminal;
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
+
+use poe_trade_tracker_adapter::config::AppConfig;
+use poe_trade_tracker_adapter::{build_app, connect_database};
+
+/// Leave time to close the database after open requests finish, inside the
+/// 10 seconds container platforms allow between SIGTERM and SIGKILL.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(7);
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok();
+
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(v) if !v.trim().is_empty() => EnvFilter::try_new(v.trim()),
+        _ => Ok(EnvFilter::new("info")),
+    };
+    let filter = filter.unwrap_or_else(|e| {
+        eprintln!("invalid RUST_LOG: {e}");
+        std::process::exit(2);
+    });
+    // Colours only on a terminal: log collectors would show the escape codes.
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(std::io::stdout().is_terminal())
+        .init();
+
+    tracing::info!("poe-trade-tracker {}", env!("CARGO_PKG_VERSION"));
+
+    let config = match AppConfig::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            for problem in e.problems() {
+                tracing::error!("invalid configuration: {problem}");
+            }
+            std::process::exit(2);
+        }
+    };
+    tracing::info!("settings: {}", config.summary());
+
+    if let Some(dir) = config.database_dir()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        tracing::warn!("could not create {}: {e}", dir.display());
+    }
+
+    let pool = match connect_database(&config.database_path).await {
+        Ok(pool) => pool,
+        Err(e) => fail(&format!("could not open the database: {e}")),
+    };
+    let app = build_app(pool.clone());
+
+    let listener = match TcpListener::bind(config.bind).await {
+        Ok(listener) => listener,
+        Err(e) => fail(&format!("could not bind {}: {e}", config.bind)),
+    };
+    tracing::info!("listening on {}", config.bind);
+
+    // After a stop signal, open requests get DRAIN_TIMEOUT to finish.
+    let (stopping_tx, mut stopping) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("shutting down");
+        let _ = stopping_tx.send(true);
+    });
+
+    let mut graceful = stopping.clone();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = graceful.wait_for(|s| *s).await;
+    });
+    let drain_deadline = async {
+        let _ = stopping.wait_for(|s| *s).await;
+        tokio::time::sleep(DRAIN_TIMEOUT).await;
+    };
+    tokio::select! {
+        result = server => result.expect("server error"),
+        () = drain_deadline => tracing::warn!("requests still open after {DRAIN_TIMEOUT:?}; closing anyway"),
+    }
+
+    // Closing checkpoints SQLite's write-ahead log.
+    pool.close().await;
+    tracing::info!("stopped");
+}
+
+/// Startup failures exit with the same code as an invalid configuration.
+fn fail(message: &str) -> ! {
+    tracing::error!("{message}");
+    std::process::exit(2);
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}

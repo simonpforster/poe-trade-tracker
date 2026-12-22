@@ -1,0 +1,67 @@
+# poe-trade-tracker
+
+Public service that tracks listing prices of Path of Exile (PoE1 and PoE2) trade searches over time: a scheduler runs searches against the trade site, results go to SQLite, and a REST API and a chart-heavy server-rendered web UI show the history. Sibling of `poe-queue` (same structure and gates); this project has no accounts.
+
+## Architecture
+
+DDD + Hexagonal Architecture (Ports & Adapters). Three crates in a Cargo workspace:
+
+- `crates/domain/` — Pure business logic, zero infra deps.
+- `crates/application/` — Use case traits (inbound ports) and repository/service traits (outbound ports). Depends only on domain.
+- `crates/adapter/` — All infrastructure: Axum HTTP handlers, SQLite repos, trade site client. Config in `config.rs`, composition root in `lib.rs` (`build_app`), runner in `main.rs`.
+
+Dependencies always point inward: adapter → application → domain. Add the path dependency between crates when the first code needs it.
+
+## Tech Stack
+
+- Rust (stable toolchain), Axum 0.8, SQLite via sqlx 0.9, Askama 0.16 templates
+- Frontend: server-rendered HTML, inline critical CSS (dark gold palette, light/dark via CSS variables), small pages; the only inline script is the theme toggle (poe-queue's ADR 0004)
+
+## Key Files
+
+- `crates/adapter/src/config.rs` — settings from the environment (`HOST`, `PORT`, `DATABASE_PATH`; `RUST_LOG` is read by the log filter). Keep `.env.example` in step with `SETTINGS`
+- `crates/adapter/src/inbound/http/` — router (`mod.rs`: `GET /healthz`, `GET /`) and page handlers
+- `crates/adapter/tests/` — Integration tests: real server + SQLite per test, over HTTP
+- `templates/base.html` — Base template with inline CSS and theme script; pages in `templates/pages/`
+- `migrations/` — SQLite migrations (run automatically on startup)
+
+## Building & Running
+
+The Dockerfile has no `cmake`, which poe-queue installs for `aws-lc-sys`. The first change that adds a TLS client (aws-lc-sys) must put the `apt-get install cmake` step back.
+
+```bash
+cargo build
+cargo run
+# Server starts on http://127.0.0.1:8080
+docker compose up --build   # same, in a container
+```
+
+The toolchain (an exact stable version, with rustfmt and clippy) is pinned in `rust-toolchain.toml`, so plain `cargo` picks it up. CI and the Dockerfile read the same file; Dependabot bumps it.
+
+## Commits & Quality Gates
+
+Commit messages and PR titles follow Conventional Commits:
+`<type>(<optional scope>): <description>`, where type is one of
+`feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`.
+Checked by `scripts/check-commit-msg.sh`.
+
+Gates run cheapest first. Enable the git hooks once per clone with
+`git config core.hooksPath .githooks`.
+
+| Tier | Where | Check |
+|------|-------|-------|
+| 0 | `commit-msg` hook, CI | Conventional Commit message (CI also checks the PR title) |
+| 1 | `pre-commit` hook, CI | `cargo fmt --check`, then `cargo clippy -D warnings` with `clippy::pedantic` workspace-wide and no `allow` exceptions (hook skips when no Rust files are staged) |
+| 1 | CI | `cargo deny check` against `deny.toml` (advisories, licences, bans, sources) |
+| 2 | `pre-push` hook, CI | `cargo test --workspace` |
+| 3 | CI | Docker image builds (not pushed) |
+
+CI (`.github/workflows/ci.yml`) chains the jobs so that a failure stops the more expensive jobs behind it. There are no browser tests yet.
+
+## Releases
+
+[release-please](https://github.com/googleapis/release-please) (`.github/workflows/release.yml`, run after CI succeeds on `main`) keeps a release PR open, with the next version and `CHANGELOG.md` worked out from the Conventional Commits. Merging it tags `vX.Y.Z`, creates the GitHub release and pushes `ghcr.io/simonpforster/poe-trade-tracker:X.Y.Z` and `:latest`. One version covers the workspace: `[workspace.package] version` in `Cargo.toml`, which release-please bumps along with `Cargo.lock` (`release-please-config.json`). Never edit the version by hand. The release PR gets no CI run, because `GITHUB_TOKEN` PRs don't trigger workflows.
+
+## Docs
+
+- `docs/adr/` — Architecture Decision Records (0001-0003 land separately in PR #1)
