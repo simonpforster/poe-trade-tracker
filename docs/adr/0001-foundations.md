@@ -10,7 +10,7 @@ poe-trade-tracker is a public service that records the listing prices of Path of
 
 Facts from poe-queue that shape this ADR (read from its ADRs, checked 2026-12-22):
 
-- The trade site's search endpoint allowed 5 searches per 10s, 15 per minute and 30 per 5 minutes per IP when poe-queue ADR 0011 was tested; a live check on 2026-12-22 found a fourth rule, 600 per 6 hours (about 100 an hour), see "PoE1 search ids". The limits arrive in `X-Rate-Limit-*` headers and "can change at any time" (GGG developer docs). 30 per 300s would be about 360 searches an hour, but the live check found a 600 per 6 hour rule too: **about 100 searches an hour** in all (see "PoE1 search ids"). The numbers below are derived from the headers, not from GGG guidance.
+- The trade site's search endpoint allowed 5 searches per 10s, 15 per minute and 30 per 5 minutes per IP when poe-queue ADR 0011 was tested. The limits arrive in `X-Rate-Limit-*` headers and "can change at any time" (GGG developer docs). 30 per 300s would be about 360 searches an hour, but the live check found a fourth rule, 600 per 6 hours, which makes it **about 100 searches an hour** in all (see "PoE1 search ids"). The numbers below are derived from the headers, not from GGG guidance.
 - A search id on trade2 is the `query` object, gzipped and base64url-encoded without padding. There is no saved-search lookup (404), and the website page is behind a Cloudflare challenge (poe-queue ADR 0012).
 - The trade endpoints are not in GGG's developer docs. Using them depends on tolerance, not permission (poe-queue ADR 0015).
 

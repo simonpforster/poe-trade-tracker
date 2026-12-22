@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # The one live check ADR 0001 asks for, before the PoE1 adapter is trusted.
-# Makes 5 requests (POE1_LEAGUE set skips the league list) to the trade site, spaced PACE seconds apart (default 12,
-# far inside 5 searches per 10s), and stops at the first non-200 answer or
+# Makes 5 requests (4 if POE1_LEAGUE is set, which skips the league list; 2
+# without a PoE2 link), spaced PACE seconds apart (default 12, far inside
+# 5 searches per 10s), and stops at the first non-200 answer or
 # any rate-limit restriction. No login, no cookie. Run it only with the
 # owner's approval:  scripts/live-probe.sh OUT_DIR [POE2_LINK]
+#
+# OUT_DIR holds raw responses with seller account names: keep it outside the
+# repository, and never commit or publish it.
 #
 # Needs curl, jq, gzip and base64. Raw headers and bodies go to OUT_DIR; the
 # facts the ADRs list as unverified are printed.

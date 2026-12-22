@@ -176,8 +176,12 @@ proptest! {
     #[test]
     fn canonicalising_twice_changes_nothing(q in json_value()) {
         if let Ok(first) = standard(Realm::Poe2, q) {
-            let again = standard(Realm::Poe2, first.query()).unwrap();
-            prop_assert_eq!(again, first);
+            // A query that itself holds an object named `query` is a request
+            // body once its status is there, and is refused as one.
+            match standard(Realm::Poe2, first.query()) {
+                Ok(again) => prop_assert_eq!(again, first),
+                Err(e) => prop_assert!(first.query()["query"].is_object(), "{e}"),
+            }
         }
     }
 

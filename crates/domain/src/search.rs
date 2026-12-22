@@ -223,11 +223,16 @@ fn canonical_query(value: Value) -> Result<Value, SearchError> {
         return Err(SearchError::InvalidQuery("not a JSON object".into()));
     };
     // The request body wraps the query with a sort; ids hold the query alone.
-    // Only that exact shape is unwrapped, so that a canonical query (which
-    // always has a status) is never unwrapped again.
-    if object.contains_key("query") && object.keys().all(|k| k == "query" || k == "sort") {
+    // A canonical query always has a status, so one that was unwrapped once
+    // is never mistaken for a body again.
+    if matches!(object.get("query"), Some(Value::Object(_))) {
+        if let Some(extra) = object.keys().find(|k| *k != "query" && *k != "sort") {
+            return Err(SearchError::InvalidQuery(format!(
+                "`{extra}` is not part of a search request"
+            )));
+        }
         let Some(Value::Object(inner)) = object.remove("query") else {
-            return Err(SearchError::InvalidQuery("`query` is not an object".into()));
+            unreachable!("checked above");
         };
         object = inner;
     }
@@ -516,10 +521,15 @@ mod tests {
         );
         let not_object = |text: &str| Search::from_input(text, Some((Realm::Poe2, league())));
         assert!(matches!(not_object("{"), Err(SearchError::InvalidQuery(_))));
+        let extra = r#"{"query": {"type": "A"}, "league": "x"}"#;
         assert!(matches!(
-            not_object(r#"{"query": 3}"#),
+            not_object(extra),
             Err(SearchError::InvalidQuery(_))
         ));
+        assert!(
+            not_object(r#"{"query": 3}"#).is_ok(),
+            "a `query` that isn't an object is just a key"
+        );
         let huge = format!(r#"{{"term": "{}"}}"#, "a".repeat(70_000));
         assert_eq!(not_object(&huge), Err(SearchError::TooLarge));
     }
@@ -528,5 +538,41 @@ mod tests {
     fn error_kinds_are_stable_names() {
         assert_eq!(SearchError::AccountFilter.kind(), "account-filter");
         assert_eq!(SearchError::UndecodableId.kind(), "undecodable-id");
+    }
+
+    /// Pinned bytes: if these change, every stored hash is wrong, and
+    /// `CANON_VERSION` must be bumped instead. The hashes are SHA-256 of
+    /// `poe2 NUL Standard NUL 1 NUL canonical`, computed outside this code.
+    #[test]
+    fn canonical_strings_and_hashes_are_pinned() {
+        let cases: [(&str, String, &str); 4] = [
+            (
+                r#"{"name":"Cafe\u0301"}"#,
+                "{\"name\":\"Caf\u{e9}\",\"status\":{\"option\":\"securable\"}}".into(),
+                "e4ae7f7c98badc59cf66d4c1d56e33409aed9166bd8c86d2a4529f47ed816107",
+            ),
+            (
+                // U+10000 is D800 DC00 in UTF-16, which sorts before U+E000;
+                // in UTF-8 it would sort after.
+                r#"{"\ue000":2,"\ud800\udc00":1}"#,
+                "{\"status\":{\"option\":\"securable\"},\"\u{10000}\":1,\"\u{e000}\":2}".into(),
+                "d9e07a0292ac1c459e6e58a1883744b5606436ea7b281bef0df239e403276759",
+            ),
+            (
+                r#"{"term":"a\"b\\c\n\u0001\u007f\u00e9/\t"}"#,
+                "{\"status\":{\"option\":\"securable\"},\"term\":\"a\\\"b\\\\c\\n\\u0001\u{7f}\u{e9}/\\t\"}".into(),
+                "2bcf2aa5bdbeffe8775b54eb25de796cdd1575ca07046f25f784c170aeda5ad2",
+            ),
+            (
+                r#"{"filters":{"n":[1e-7,0.1,-0.0,1E2,0.000001,4.5e-5,1.50,9007199254740992]}}"#,
+                "{\"filters\":{\"n\":[1e-7,0.1,0,100,0.000001,0.000045,1.5,9007199254740992]},\"status\":{\"option\":\"securable\"}}".into(),
+                "b504b0489d8e196057146a6c78f2b89d6e1b562842931469022da625ac11f247",
+            ),
+        ];
+        for (input, canonical, hash) in cases {
+            let found = Search::from_input(input, Some((Realm::Poe2, league()))).unwrap();
+            assert_eq!(found.canonical(), canonical, "{input}");
+            assert_eq!(hex(found.hash()), hash, "{input}");
+        }
     }
 }

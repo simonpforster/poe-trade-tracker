@@ -35,6 +35,10 @@ pub trait Upstream: Send + Sync + 'static {
     async fn run(&self, request: &Search) -> Reply;
     /// The fullest rate-limit window, for logs.
     fn limit_state(&self) -> Option<LimitState>;
+    /// Searches an hour the site's limits sustain, once the margin is kept free.
+    fn sustained_searches_per_hour(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// Interactive requests go first; each lane is first come, first served.
@@ -157,6 +161,14 @@ impl<U: Upstream> QueuedTradeSearch<U> {
         let (stop, stopped) = watch::channel(false);
         tokio::spawn(supervise(shared.clone(), stopped));
         Self { shared, stop }
+    }
+
+    /// Searches an hour the site's live limits sustain with the margin kept
+    /// free (the lowest `cap ÷ period` of the search policy's windows), for
+    /// the scheduler to pace at. `None` until a response has shown the limits.
+    #[must_use]
+    pub fn sustained_searches_per_hour(&self) -> Option<f64> {
+        self.shared.upstream.sustained_searches_per_hour()
     }
 
     /// Stop sending: what waits fails as unavailable, and so does anything

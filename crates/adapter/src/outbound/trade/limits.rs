@@ -22,16 +22,18 @@ const MAX_POLICY_NAME: usize = 64;
 const MIN_HISTORY: Duration = Duration::from_secs(300);
 const MAX_HISTORY: usize = 4096;
 
-/// One rule's window: at most `max` hits per `period`. The site counted `hits`
-/// of them in the response that arrived at `observed_at`, to a request we sent
-/// at `sent_at`.
+/// One rule's window: at most `max` hits per `period`. When the response that
+/// arrived at `observed_at` was made, the site counted `max`-limited hits,
+/// of which `other` were not ours: our own sends are kept in the policy for
+/// as long as the longest window, so they are counted from there, one by one.
 #[derive(Debug, Clone)]
 struct Window {
     rule: String,
     max: u64,
     period: Duration,
-    hits: u64,
-    sent_at: Instant,
+    /// Hits the site counted that we didn't send (another client on our
+    /// address). They are assumed to expire together, at the end of the window.
+    other: u64,
     observed_at: Instant,
 }
 
@@ -48,29 +50,22 @@ impl Window {
 
     /// Hits in the window at `now`, by the same reckoning as `clear_at`.
     fn live(&self, sent: &VecDeque<Instant>, now: Instant) -> u64 {
-        let own = sent
-            .iter()
-            .filter(|at| **at > self.sent_at && **at + self.period > now)
-            .count() as u64;
-        let server = if self.observed_at + self.period > now {
-            self.hits
+        let own = sent.iter().filter(|at| **at + self.period > now).count() as u64;
+        let other = if self.observed_at + self.period > now {
+            self.other
         } else {
             0
         };
-        server.saturating_add(own)
+        other.saturating_add(own)
     }
 
-    /// When sending next stops being over `cap` hits, from `from` on. Hits the
-    /// site counted at `observed_at` are all assumed to expire together with
-    /// the last of them; our own sends since then expire one by one.
+    /// When sending next stops being over `cap` hits, from `from` on. Our own
+    /// sends expire one by one; the other client's hits all with the last of
+    /// them.
     fn clear_at(&self, sent: &VecDeque<Instant>, cap: u64, from: Instant) -> Instant {
-        let mut hits: Vec<(Instant, u64)> = sent
-            .iter()
-            .filter(|at| **at > self.sent_at)
-            .map(|at| (*at + self.period, 1))
-            .collect();
-        if self.hits > 0 {
-            hits.push((self.observed_at + self.period, self.hits));
+        let mut hits: Vec<(Instant, u64)> = sent.iter().map(|at| (*at + self.period, 1)).collect();
+        if self.other > 0 {
+            hits.push((self.observed_at + self.period, self.other));
         }
         hits.retain(|(expires, _)| *expires > from);
         hits.sort_by_key(|(expires, _)| *expires);
@@ -184,6 +179,30 @@ impl RateLimiter {
         fullest.map(|(_, _, state)| state)
     }
 
+    /// How many requests an hour the endpoint's policy sustains with the
+    /// margin kept free: the lowest `cap ÷ period` of its windows. `None`
+    /// until its limits are known. A burst can use up a long window quickly,
+    /// so this is the rate to pace at, not a count to fill.
+    pub(super) fn sustained_per_hour(&self, endpoint: Endpoint) -> Option<f64> {
+        let policy = self.policies.get(&self.key(endpoint))?;
+        policy
+            .windows
+            .iter()
+            .map(|w| {
+                let cap = u32::try_from(w.cap(self.margin_percent)).unwrap_or(u32::MAX);
+                f64::from(cap) * 3600.0 / w.period.as_secs_f64()
+            })
+            .min_by(f64::total_cmp)
+    }
+
+    /// Hold the endpoint's policy for `wait` from `now`, whatever its windows say.
+    pub(super) fn pause(&mut self, endpoint: Endpoint, now: Instant, wait: Duration) {
+        let policy = self.policies.entry(self.key(endpoint)).or_default();
+        if let Some(until) = now.checked_add(wait.min(MAX_WAIT)) {
+            policy.paused_until = policy.paused_until.max(Some(until));
+        }
+    }
+
     /// How long from `now` until a request is safe to send.
     pub(super) fn delay(&self, endpoint: Endpoint, now: Instant) -> Duration {
         self.policies
@@ -247,11 +266,21 @@ impl RateLimiter {
             self.policy_of.insert(endpoint, key.clone());
         }
         let mut restricted = None;
-        if let Some((read, locked)) = windows(headers, sent_at, now) {
+        if let Some((read, locked)) = windows(headers, now) {
             restricted = locked;
             // Headers we can't read leave what we knew.
             if !read.is_empty() {
                 policy.windows = read;
+                // The site's count includes our own earlier sends; the rest
+                // is somebody else's.
+                for w in &mut policy.windows {
+                    let ours = policy
+                        .sent
+                        .iter()
+                        .filter(|at| **at <= sent_at && **at + w.period > sent_at)
+                        .count() as u64;
+                    w.other = w.other.saturating_sub(ours);
+                }
             }
         }
         let pause = if too_many_requests {
@@ -277,11 +306,7 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 /// force, e.g. rules `Ip`, limits `5:10:60,15:60:300` (max hits : window
 /// secs : penalty secs) and state `5:10:0,7:60:0` (hits : window : secs
 /// restricted). `None` when it lists no rules.
-fn windows(
-    headers: &HeaderMap,
-    sent_at: Instant,
-    observed_at: Instant,
-) -> Option<(Vec<Window>, Option<Duration>)> {
+fn windows(headers: &HeaderMap, observed_at: Instant) -> Option<(Vec<Window>, Option<Duration>)> {
     let triples = |s: &str| -> Vec<[u64; 3]> {
         s.split(',')
             .filter_map(|t| {
@@ -304,8 +329,8 @@ fn windows(
                     rule: rule.clone(),
                     max,
                     period: Duration::from_secs(period).min(MAX_WAIT),
-                    hits,
-                    sent_at,
+                    // Every hit the site counted, until our own are taken off.
+                    other: hits,
                     observed_at,
                 });
             }
@@ -628,6 +653,129 @@ mod tests {
             "3/15 per 60s",
             "the short window has emptied"
         );
+    }
+
+    /// The limits measured live on 2026-12-22, with the state a site would
+    /// report after our `sent` requests and `other` hits from elsewhere in
+    /// the longest window.
+    fn real_headers(sent: &[Instant], other: u64, now: Instant) -> HeaderMap {
+        let state: Vec<String> = [10, 60, 300, 21_600]
+            .iter()
+            .map(|period| {
+                let ours = sent.iter().filter(|s| **s + secs(*period) > now).count() as u64;
+                let others = if *period == 21_600 { other } else { 0 };
+                format!("{}:{period}:0", ours + others)
+            })
+            .collect();
+        headers(&[
+            ("x-rate-limit-policy", "trade-search-request-limit"),
+            ("x-rate-limit-rules", "Ip"),
+            (
+                "x-rate-limit-ip",
+                "5:10:60,15:60:300,30:300:1800,600:21600:3600",
+            ),
+            ("x-rate-limit-ip-state", &state.join(",")),
+        ])
+    }
+
+    /// Send and learn, as the client does, until `sends` requests are made
+    /// `gap` apart; returns the longest wait any of them met.
+    fn pace(
+        limiter: &mut RateLimiter,
+        sent: &mut Vec<Instant>,
+        mut now: Instant,
+        sends: usize,
+        gap: Duration,
+        other: u64,
+    ) -> (Instant, Duration) {
+        let mut longest = Duration::ZERO;
+        for _ in 0..sends {
+            let at = limiter.reserve(SEARCH, now, FOREVER).unwrap();
+            longest = longest.max(at.saturating_duration_since(now));
+            sent.push(at);
+            limiter.observe(SEARCH, at, at, false, &real_headers(sent, other, at));
+            now = at + gap;
+        }
+        (now, longest)
+    }
+
+    #[test]
+    fn steady_pacing_below_the_long_window_never_stalls() {
+        let mut limiter = RateLimiter::new(10);
+        let mut sent = Vec::new();
+        // 41s apart is about 88 an hour, under the 90 an hour that 600 per 6h
+        // allows with the margin. Twelve hours is twice the longest window.
+        let (_, longest) = pace(&mut limiter, &mut sent, Instant::now(), 1100, secs(41), 0);
+        assert_eq!(longest, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_nearly_full_long_window_waits_for_one_send_to_expire_not_a_period() {
+        let mut limiter = RateLimiter::new(10);
+        let mut sent = Vec::new();
+        // 530 requests spread over the window, as the scheduler paces them.
+        let (now, longest) = pace(&mut limiter, &mut sent, Instant::now(), 530, secs(40), 0);
+        assert_eq!(longest, Duration::ZERO);
+        // The cap is 540: room for 9 more, then a request waits for the
+        // oldest send to leave (400s from now), never for a whole 6 hours.
+        let (_, longest) = pace(&mut limiter, &mut sent, now, 60, Duration::ZERO, 0);
+        assert!(longest <= secs(401), "{longest:?}");
+    }
+
+    #[test]
+    fn another_clients_hits_are_told_apart_from_ours() {
+        let mut limiter = RateLimiter::new(10);
+        let mut sent = Vec::new();
+        let (now, _) = pace(&mut limiter, &mut sent, Instant::now(), 530, secs(40), 0);
+        // Somebody else on our address makes 30 of the hits: 560 reported.
+        let last = *sent.last().unwrap();
+        limiter.observe(SEARCH, last, now, false, &real_headers(&sent, 30, now));
+        let wait = limiter.delay(SEARCH, now);
+        // 21 of the 560 are over the 539 allowed before a request; our own
+        // oldest sends expire one by one (the others only at the end): the
+        // 21st leaves 400s + 20 × 40s from now.
+        assert_eq!(wait, secs(400 + 20 * 40));
+    }
+
+    #[test]
+    fn a_burst_that_used_the_budget_waits_for_it_to_come_back() {
+        let mut limiter = RateLimiter::new(10);
+        let mut sent = Vec::new();
+        let t0 = Instant::now();
+        // As fast as the short windows allow: the 6h window fills.
+        let (now, _) = pace(&mut limiter, &mut sent, t0, 540, Duration::ZERO, 0);
+        let wait = limiter.delay(SEARCH, now);
+        let until_first_leaves = (t0 + secs(21_600)).saturating_duration_since(now);
+        assert!(wait <= until_first_leaves + secs(1), "{wait:?}");
+        assert!(
+            wait > secs(3600),
+            "the burst spent hours of budget: {wait:?}"
+        );
+    }
+
+    #[test]
+    fn the_sustained_rate_is_the_lowest_window_with_the_margin_kept() {
+        let mut limiter = RateLimiter::new(10);
+        let t0 = Instant::now();
+        assert_eq!(limiter.sustained_per_hour(SEARCH), None);
+        learn(&mut limiter, SEARCH, t0, &real_headers(&[], 0, t0));
+        // 600 per 6h less 10% is 540 per 6h: 90 an hour. 5 per 10s would be
+        // far more.
+        let rate = limiter.sustained_per_hour(SEARCH).unwrap();
+        assert!((rate - 90.0).abs() < 1e-9, "{rate}");
+        let mut none = RateLimiter::new(0);
+        learn(&mut none, SEARCH, t0, &real_headers(&[], 0, t0));
+        let rate = none.sustained_per_hour(SEARCH).unwrap();
+        assert!((rate - 99.8333).abs() < 0.001, "{rate}");
+    }
+
+    #[test]
+    fn a_pause_holds_the_policy() {
+        let mut limiter = RateLimiter::new(10);
+        let t0 = Instant::now();
+        limiter.pause(SEARCH, t0, secs(3600));
+        assert_eq!(limiter.delay(SEARCH, t0), secs(3600));
+        assert_eq!(limiter.delay(SEARCH, t0 + secs(1000)), secs(2600));
     }
 
     #[test]

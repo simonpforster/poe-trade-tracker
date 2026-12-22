@@ -163,7 +163,12 @@ async fn a_block_pauses_the_policy_instead_of_being_met_again() {
         .send(Endpoint::Search(Realm::Poe2), client.http.get(&base))
         .await
         .unwrap_err();
-    assert!(matches!(first, TradeError::RateLimited { .. }), "{first:?}");
+    assert_eq!(
+        first,
+        TradeError::RateLimited {
+            retry_after_secs: 3600
+        }
+    );
     let second = client
         .send(Endpoint::Search(Realm::Poe2), client.http.get(&base))
         .await
@@ -173,4 +178,41 @@ async fn a_block_pauses_the_policy_instead_of_being_met_again() {
         "{second:?}"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1, "the second was not sent");
+}
+
+#[tokio::test]
+async fn huge_bodies_are_refused_and_redirects_not_followed() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let reply = if n == 0 {
+                let big = " ".repeat(MAX_BODY_BYTES + 1);
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{big}",
+                    big.len()
+                )
+            } else {
+                "HTTP/1.1 302 Found\r\nlocation: /elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+            };
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, reply.as_bytes()).await;
+        }
+    });
+    let client = quick_retries(&base);
+    let endpoint = Endpoint::Search(Realm::Poe2);
+    let response = client.send(endpoint, client.http.get(&base)).await.unwrap();
+    let refused: Result<serde_json::Value, _> = json_body(response).await;
+    assert!(
+        matches!(refused, Err(TradeError::InvalidResponse(_))),
+        "{refused:?}"
+    );
+    let response = client.send(endpoint, client.http.get(&base)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND, "not followed");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 }

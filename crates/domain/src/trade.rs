@@ -49,10 +49,20 @@ impl TradeLink {
         if url.len() > MAX_LINK_LEN {
             return Err(NotATradeSearch);
         }
-        let rest = strip_prefix_ignore_case(url, "https://")
-            .or_else(|| strip_prefix_ignore_case(url, "http://"))
+        let (https, rest) = strip_prefix_ignore_case(url, "https://")
+            .map(|r| (true, r))
+            .or_else(|| strip_prefix_ignore_case(url, "http://").map(|r| (false, r)))
             .ok_or(NotATradeSearch)?;
-        let (host, path_and_query) = rest.split_once('/').ok_or(NotATradeSearch)?;
+        let authority_end = rest.find(['/', '?', '#']).ok_or(NotATradeSearch)?;
+        let (authority, path_and_query) = rest.split_at(authority_end);
+        let path_and_query = path_and_query.strip_prefix('/').ok_or(NotATradeSearch)?;
+        // Anything before an `@` is userinfo, not the host.
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = match host_port.rsplit_once(':') {
+            Some((host, port)) if port == if https { "443" } else { "80" } => host,
+            Some(_) => return Err(NotATradeSearch),
+            None => host_port,
+        };
         let host = host.to_ascii_lowercase();
         if host != "pathofexile.com" && !host.ends_with(".pathofexile.com") {
             return Err(NotATradeSearch);
@@ -80,8 +90,16 @@ impl TradeLink {
             // As a path segment these would climb out of the search endpoint.
             .filter(|l| !matches!(l.as_str(), "." | ".."))
             .ok_or(NotATradeSearch)?;
-        let id = segments.next().filter(|s| !s.is_empty());
-        let rest = (segments.next(), segments.next());
+        let tail: Vec<&str> = segments.collect();
+        // `live` is a view of the search, never its id.
+        let id = tail
+            .first()
+            .copied()
+            .filter(|s| !s.is_empty() && *s != "live");
+        let after = &tail[usize::from(id.is_some())..];
+        if !matches!(after, [] | ["" | "live"] | ["live", ""]) {
+            return Err(NotATradeSearch);
+        }
         let query = if let Some(id) = id {
             let valid = id.len() <= MAX_SEARCH_ID_LEN
                 && id
@@ -90,15 +108,8 @@ impl TradeLink {
             if !valid {
                 return Err(NotATradeSearch);
             }
-            match rest {
-                (None, _) | (Some("" | "live"), None) | (Some("live"), Some("")) => {}
-                _ => return Err(NotATradeSearch),
-            }
             LinkQuery::Id(id.to_string())
         } else {
-            if rest != (None, None) {
-                return Err(NotATradeSearch);
-            }
             LinkQuery::Json(query_parameter(query_string, "q").ok_or(NotATradeSearch)?)
         };
         Ok(Self {
@@ -209,6 +220,9 @@ mod tests {
     fn accepts_live_searches_fragments_and_other_hosts() {
         for url in [
             "https://www.pathofexile.com/trade2/search/poe2/Standard/abc/live",
+            "https://www.pathofexile.com:443/trade2/search/poe2/Standard/abc",
+            "http://www.pathofexile.com:80/trade2/search/poe2/Standard/abc",
+            "https://someone:pw@www.pathofexile.com/trade2/search/poe2/Standard/abc",
             "https://www.pathofexile.com/trade2/search/poe2/Standard/abc/",
             "https://www.pathofexile.com/trade2/search/poe2/Standard/abc/live/",
             "https://www.pathofexile.com/trade2/search/poe2/Standard/abc#x",
@@ -248,6 +262,15 @@ mod tests {
     }
 
     #[test]
+    fn live_is_not_an_id() {
+        let url = "https://www.pathofexile.com/trade/search/Standard/live?q=%7B%7D";
+        assert_eq!(
+            parse(url),
+            Ok((Realm::Poe1, "Standard".into(), LinkQuery::Json("{}".into())))
+        );
+    }
+
+    #[test]
     fn an_id_wins_over_a_query() {
         assert_eq!(
             parse("https://www.pathofexile.com/trade/search/Standard/abc?q=%7B%7D"),
@@ -263,6 +286,12 @@ mod tests {
             "https://poe.ninja/poe2/economy",
             "https://evilpathofexile.com/trade2/search/poe2/Standard/abc",
             "https://www.pathofexile.com.evil.test/trade2/search/poe2/Standard/abc",
+            "https://www.pathofexile.com@evil.test/trade2/search/poe2/Standard/abc",
+            "https://www.pathofexile.com:8443/trade2/search/poe2/Standard/abc",
+            "http://www.pathofexile.com:443/trade2/search/poe2/Standard/abc",
+            "https://www.pathofexile.com?x=/trade2/search/poe2/Standard/abc",
+            "https://www.pathofexile.com/trade/search/Standard/live",
+            "https://www.pathofexile.com/trade/search/Standard/live/live",
             "https://www.pathofexile.com/trade2/search/Standard/abc",
             "https://www.pathofexile.com/trade2/search/poe1/Standard/abc",
             "https://www.pathofexile.com/trade/exchange/Standard/abc",

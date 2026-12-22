@@ -36,6 +36,14 @@ use listings::{FetchResult, SearchResult};
 pub use queue::QueuedTradeSearch;
 use queue::Upstream;
 
+/// How long a policy is held after the site answers 401 or 403.
+const BLOCKED_PAUSE: Duration = Duration::from_hours(1);
+/// The most of a response body that is read: real ones are a few KiB.
+const MAX_BODY_BYTES: usize = 1 << 20;
+/// The longest search id the site may hand back. It goes into the fetch URL,
+/// where a query up to 64 KiB (ADR 0001) makes a long one; the site's own
+/// limit on URLs applies beyond this.
+const MAX_QUERY_ID_LEN: usize = 32 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// The fetch endpoint takes at most 10 ids.
 const FETCH_LISTINGS: usize = 10;
@@ -84,6 +92,8 @@ impl PoeTradeClient {
         let http = reqwest::Client::builder()
             .user_agent(agent)
             .timeout(REQUEST_TIMEOUT)
+            // The site doesn't redirect its API; one that does is not followed.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| TradeError::Unavailable(e.to_string()))?;
         Ok(Self {
@@ -158,12 +168,7 @@ impl PoeTradeClient {
             .send()
             .await
             .map_err(|e| TradeError::Unavailable(e.to_string()))?;
-        // A block (the IP, the User-Agent) is treated like a 429: the whole
-        // policy pauses, rather than every queued request meeting the same 403.
-        let too_many = matches!(
-            response.status(),
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        );
+        let too_many = response.status() == StatusCode::TOO_MANY_REQUESTS;
         let pause = limiter().observe(
             endpoint,
             sent_at,
@@ -180,6 +185,17 @@ impl PoeTradeClient {
         }
         if too_many {
             return Err(refused(pause.unwrap_or(DEFAULT_RETRY)));
+        }
+        // A block (the IP, the User-Agent) pauses the whole policy for long,
+        // and is reported as a wait too long for the queue to hold and send
+        // again, rather than every queued request meeting the same 403.
+        if matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            tracing::warn!(status = %response.status(), ?endpoint, "trade site blocked a request; pausing");
+            limiter().pause(endpoint, Instant::now(), BLOCKED_PAUSE);
+            return Err(refused(BLOCKED_PAUSE));
         }
         if response.status().is_server_error() {
             return Err(TradeError::Unavailable(format!(
@@ -207,12 +223,14 @@ impl PoeTradeClient {
             return Ok(None);
         }
         // Ids go into the URL as they are, so a response can't smuggle in a path.
-        if !ids.iter().chain([&found.id.as_str()]).all(|id| {
+        let plain = |id: &str| {
             !id.is_empty()
                 && id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        }) {
+        };
+        if !ids.iter().all(|id| plain(id)) || !plain(&found.id) || found.id.len() > MAX_QUERY_ID_LEN
+        {
             return Err(TradeError::InvalidResponse("odd listing ids".into()));
         }
         let url = format!(
@@ -233,6 +251,14 @@ impl PoeTradeClient {
 impl Upstream for PoeTradeClient {
     async fn run(&self, search: &Search) -> Result<SearchListings, TradeError> {
         self.listings(search, TradePriority::Background).await
+    }
+
+    fn sustained_searches_per_hour(&self) -> Option<f64> {
+        let limiter = self.limiter.lock().unwrap_or_else(PoisonError::into_inner);
+        Realm::ALL
+            .into_iter()
+            .filter_map(|realm| limiter.sustained_per_hour(Endpoint::Search(realm)))
+            .min_by(f64::total_cmp)
     }
 
     fn limit_state(&self) -> Option<limits::LimitState> {
@@ -258,7 +284,8 @@ impl TradeSearch for PoeTradeClient {
         let response = self.send(Endpoint::Search(realm), request).await?;
         if response.status() == StatusCode::BAD_REQUEST {
             // The site no longer accepts the query, e.g. an unknown stat.
-            let body = response.text().await.unwrap_or_default();
+            let body = body_bytes(response).await.unwrap_or_default();
+            let body = String::from_utf8_lossy(&body[..body.len().min(512)]).into_owned();
             tracing::info!(search = search.public_id_hex(), %body, "trade site rejected a search");
             return Err(TradeError::SearchExpired);
         }
@@ -296,10 +323,26 @@ async fn json_body<T: serde::de::DeserializeOwned>(
             TradeError::InvalidResponse(what)
         });
     }
-    response
-        .json()
+    let body = body_bytes(response).await?;
+    serde_json::from_slice(&body).map_err(|e| TradeError::InvalidResponse(e.to_string()))
+}
+
+/// The body, refused when it is longer than `MAX_BODY_BYTES`.
+async fn body_bytes(mut response: reqwest::Response) -> Result<Vec<u8>, TradeError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| TradeError::InvalidResponse(e.to_string()))
+        .map_err(|e| TradeError::Unavailable(e.to_string()))?
+    {
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err(TradeError::InvalidResponse(
+                "the response is too large".into(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
