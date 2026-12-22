@@ -10,6 +10,8 @@ use crate::config::ApiConfig;
 
 const HOUR: i64 = 3_600;
 const DAY: i64 = 86_400;
+/// Views of dormant searches one client may have counted an hour (ADR 0003).
+const WAKES_PER_CLIENT_HOUR: usize = 10;
 /// Idle clients are dropped when the map grows past this.
 const PURGE_AT: usize = 4_096;
 
@@ -19,6 +21,8 @@ struct Windows {
     per_client: HashMap<ClientKey, VecDeque<i64>>,
     global: VecDeque<i64>,
     interactive: VecDeque<i64>,
+    /// Views of dormant searches, which wake them, by client within the last hour.
+    wakes: HashMap<ClientKey, VecDeque<i64>>,
 }
 
 pub struct Limits {
@@ -31,7 +35,8 @@ pub struct Limits {
 
 /// When the limit that refused will have room, in seconds.
 fn wait_for(times: &VecDeque<i64>, limit: u32, window: i64, now: i64) -> Option<u64> {
-    let limit = limit as usize;
+    // A limit of 0 would index past the end; treat it as 1.
+    let limit = (limit as usize).max(1);
     let in_window = times.iter().filter(|t| **t > now - window).count();
     if in_window < limit {
         return None;
@@ -93,6 +98,22 @@ impl Limits {
         Ok(())
     }
 
+    /// Whether this client's view of a dormant search may count (and wake it).
+    pub fn take_wake(&self, client: ClientKey, now: i64) -> bool {
+        let mut w = self.lock();
+        if w.wakes.len() > PURGE_AT {
+            w.wakes
+                .retain(|_, t| t.back().is_some_and(|t| *t > now - HOUR));
+        }
+        let own = w.wakes.entry(client).or_default();
+        drop_before(own, now - HOUR);
+        if own.len() >= WAKES_PER_CLIENT_HOUR {
+            return false;
+        }
+        own.push_back(now);
+        true
+    }
+
     /// Give the place back: the search turned out to be tracked already.
     pub fn refund_registration(&self, client: ClientKey, now: i64) {
         let mut w = self.lock();
@@ -101,6 +122,7 @@ impl Limits {
         {
             own.remove(i);
         }
+        // Same-second entries are alike; another client's may go, which loosens the breaker by one.
         if let Some(i) = w.global.iter().rposition(|t| *t == now) {
             w.global.remove(i);
         }
@@ -172,6 +194,24 @@ mod tests {
         assert!(l.reserve_registration(client(1), 5).is_ok());
         l.refund_registration(client(1), 5);
         assert!(l.reserve_registration(client(1), 6).is_ok());
+    }
+
+    #[test]
+    fn a_client_wakes_ten_dormant_searches_an_hour() {
+        let l = limits(1, 1, 1, 1);
+        for t in 0..10 {
+            assert!(l.take_wake(client(1), t));
+        }
+        assert!(!l.take_wake(client(1), 11));
+        assert!(l.take_wake(client(2), 11));
+        assert!(l.take_wake(client(1), HOUR + 1));
+    }
+
+    #[test]
+    fn a_zero_limit_refuses_instead_of_panicking() {
+        let l = limits(0, 0, 0, 0);
+        assert!(l.reserve_registration(client(1), 0).is_ok());
+        assert!(l.reserve_registration(client(1), 1).is_err());
     }
 
     #[test]

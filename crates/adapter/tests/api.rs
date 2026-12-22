@@ -621,6 +621,7 @@ async fn history_rejects_ranges_that_would_not_cache_or_would_not_fit() {
         format!("?from={}&to={}", T0, T0 - HOUR), // backwards
         format!("?from={T0}&to={T0}"),         // empty
         format!("?from={}&to={}", T0 - 2_000 * HOUR, T0), // too many buckets
+        format!("?from={}&to={}", i64::MIN, i64::MAX - (i64::MAX % HOUR)), // overflowing span
         "?resolution=2h".to_string(),
         "?from=yesterday".to_string(),
         "?unit=gold".to_string(),
@@ -1023,4 +1024,28 @@ fn the_spec_is_deterministic_with_sorted_keys_and_a_constant_version() {
         serde_json::to_string_pretty(&value).unwrap() + "\n",
         spec_json()
     );
+}
+
+#[tokio::test]
+async fn a_client_wakes_at_most_ten_dormant_searches_an_hour() {
+    let api = start(vec![]).await;
+    let dormant = api.seed(Realm::Poe2, "Standard", "Old", T0).await;
+    let active = api.seed(Realm::Poe2, "Standard", "New", T0).await;
+    sqlx::query("UPDATE searches SET state = 'dormant' WHERE id = ?")
+        .bind(dormant.id.0)
+        .execute(&api.pool)
+        .await
+        .unwrap();
+    for _ in 0..12 {
+        api.get(&format!("/api/v1/searches/{}", dto_id(&dormant)))
+            .await;
+    }
+    for _ in 0..12 {
+        api.get(&format!("/api/v1/searches/{}/listings", dto_id(&active)))
+            .await;
+    }
+    let views = api.demand.views.lock().unwrap().clone();
+    let of = |id: SearchId| views.iter().filter(|(s, _)| *s == id).count();
+    assert_eq!(of(dormant.id), 10, "the wake cap stops the rest");
+    assert_eq!(of(active.id), 12, "an active search's views are not capped");
 }

@@ -9,6 +9,7 @@ use axum::response::Response;
 use serde::Deserialize;
 use utoipa::IntoParams;
 
+use poe_trade_tracker_application::port::demand::ClientKey;
 use poe_trade_tracker_application::port::search_repo::{DueSearch, SearchRecord};
 use poe_trade_tracker_application::port::trade_search::TradePriority;
 use poe_trade_tracker_domain::league::League;
@@ -194,7 +195,7 @@ pub async fn get(
     Q(params): Q<SearchParams>,
 ) -> Result<Response, ApiError> {
     let record = find(&state, &id).await?;
-    state.demand.record_view(record.id, client);
+    count_view(&state, &record, client);
     let latest = state.snapshots.latest_many(&[record.id]).await?;
     let body = dto::Search::new(
         &record,
@@ -228,7 +229,7 @@ pub async fn listings(
     Q(params): Q<UnitParam>,
 ) -> Result<Response, ApiError> {
     let record = find(&state, &id).await?;
-    state.demand.record_view(record.id, client);
+    count_view(&state, &record, client);
     let snapshot = state
         .snapshots
         .latest_many(&[record.id])
@@ -255,6 +256,14 @@ pub async fn listings(
             .collect(),
     };
     cache::json(&headers, StatusCode::OK, &body, Cache::Short)
+}
+
+/// A view feeds demand, except that a client may only wake so many dormant searches an hour.
+fn count_view(state: &ApiState, record: &SearchRecord, client: ClientKey) {
+    if record.state == SearchState::Dormant && !state.limits.take_wake(client, state.clock.now()) {
+        return;
+    }
+    state.demand.record_view(record.id, client);
 }
 
 pub(super) async fn find(state: &ApiState, id: &str) -> Result<SearchRecord, ApiError> {

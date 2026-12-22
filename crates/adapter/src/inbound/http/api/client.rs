@@ -30,13 +30,22 @@ impl ClientResolver {
 
     #[must_use]
     pub fn resolve(&self, headers: &HeaderMap, peer: IpAddr) -> ClientKey {
-        let forwarded = self
+        // A dual-stack listener reports an IPv4 peer as `::ffff:a.b.c.d`.
+        let peer = peer.to_canonical();
+        let Some(name) = self
             .header
             .as_ref()
             .filter(|_| self.trusted.iter().any(|net| net.contains(peer)))
-            .and_then(|name| headers.get(name))
+        else {
+            return ClientKey::from_ip(peer);
+        };
+        let forwarded = headers
+            .get(name)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<IpAddr>().ok());
+        if forwarded.is_none() {
+            tracing::warn!(header = %name, "trusted proxy sent no usable client address; keying on the proxy");
+        }
         ClientKey::from_ip(forwarded.unwrap_or(peer))
     }
 }
@@ -90,6 +99,16 @@ mod tests {
         assert_eq!(
             r.resolve(&headers("203.0.113.9"), stranger),
             ClientKey::from_ip(stranger)
+        );
+    }
+
+    #[test]
+    fn a_mapped_ipv4_peer_is_matched_against_ipv4_proxies() {
+        let r = resolver("10.0.0.0/8");
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(
+            r.resolve(&headers("203.0.113.9"), "::ffff:10.1.1.1".parse().unwrap()),
+            ClientKey::from_ip(ip)
         );
     }
 

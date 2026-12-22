@@ -84,7 +84,10 @@ pub async fn history(
     if from >= to {
         return Err(ApiError::param("from must be before to"));
     }
-    if (to - from) / size > MAX_POINTS {
+    if to
+        .checked_sub(from)
+        .is_none_or(|span| span / size > MAX_POINTS)
+    {
         return Err(ApiError::param(format!(
             "at most {MAX_POINTS} buckets a request; ask for a coarser resolution or a shorter range"
         )));
