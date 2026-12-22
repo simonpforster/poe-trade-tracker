@@ -1,0 +1,267 @@
+use async_trait::async_trait;
+use sqlx::SqlitePool;
+
+use poe_trade_tracker_application::port::RepoError;
+use poe_trade_tracker_application::port::search_repo::{
+    BrowseSort, Cursor, Demand, DueSearch, MAX_PAGE, Page, Registration, SearchId, SearchRecord,
+    SearchRepository,
+};
+use poe_trade_tracker_domain::Realm;
+use poe_trade_tracker_domain::league::League;
+use poe_trade_tracker_domain::search::{PUBLIC_ID_BYTES, Search};
+use poe_trade_tracker_domain::state::SearchState;
+
+use super::league_repo::ensure;
+use super::{corrupt, db_err, to_u32};
+
+pub struct SqliteSearchRepository {
+    pool: SqlitePool,
+}
+
+impl SqliteSearchRepository {
+    #[must_use]
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+/// What every search read selects; only ever put in front of fixed text.
+pub(super) const COLUMNS: &str = "s.id, s.public_id, s.hash, s.query, s.label, s.state,
+    s.interval_s, s.next_due, s.created_at, s.last_view, s.demand_score, l.realm, l.name";
+
+/// The scheduler's query. Its `WHERE` repeats the `searches_due` partial
+/// index's predicate exactly, which SQLite needs to use that index.
+pub(super) const NEXT_DUE_SQL: &str = "SELECT s.id, s.public_id, s.hash, s.query, s.label, s.state,
+    s.interval_s, s.next_due, s.created_at, s.last_view, s.demand_score, l.realm, l.name
+    FROM searches s JOIN leagues l ON l.id = s.league_id
+    WHERE s.state IN ('pending', 'active') AND s.next_due <= ?
+    ORDER BY s.next_due LIMIT ?";
+
+#[derive(sqlx::FromRow)]
+struct SearchRow {
+    id: i64,
+    public_id: Vec<u8>,
+    hash: Vec<u8>,
+    query: String,
+    label: String,
+    state: String,
+    interval_s: i64,
+    next_due: i64,
+    created_at: i64,
+    last_view: i64,
+    demand_score: i64,
+    realm: String,
+    name: String,
+}
+
+impl SearchRow {
+    fn record(&self) -> Result<SearchRecord, RepoError> {
+        Ok(SearchRecord {
+            id: SearchId(self.id),
+            public_id: self
+                .public_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| corrupt("public id", self.id))?,
+            realm: Realm::parse(&self.realm).ok_or_else(|| corrupt("realm", &self.realm))?,
+            league: League::new(&self.name).map_err(|_| corrupt("league", &self.name))?,
+            query: self.query.clone(),
+            label: self.label.clone(),
+            state: SearchState::parse(&self.state).ok_or_else(|| corrupt("state", &self.state))?,
+            interval_s: to_u32("interval", self.interval_s)?,
+            next_due: self.next_due,
+            created_at: self.created_at,
+            last_view: self.last_view,
+            demand_score: self.demand_score,
+        })
+    }
+
+    /// The search to run, which must hash to the id it is stored under.
+    fn due(&self) -> Result<DueSearch, RepoError> {
+        let record = self.record()?;
+        let query = serde_json::from_str(&record.query).map_err(|_| corrupt("query", self.id))?;
+        let search = Search::new(record.realm, record.league, query)
+            .map_err(|e| corrupt("query", e.kind()))?;
+        if search.hash().as_slice() != self.hash.as_slice() {
+            return Err(corrupt("query no longer hashes to its id", self.id));
+        }
+        Ok(DueSearch {
+            id: record.id,
+            search,
+            state: record.state,
+            interval_s: record.interval_s,
+            next_due: record.next_due,
+        })
+    }
+}
+
+#[async_trait]
+impl SearchRepository for SqliteSearchRepository {
+    async fn register(
+        &self,
+        search: &Search,
+        interval_s: u32,
+        now: i64,
+    ) -> Result<Registration, RepoError> {
+        let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
+        let league = ensure(&mut tx, search.realm(), search.league(), now)
+            .await
+            .map_err(|e| db_err(&e))?;
+        let state = if league.ended_at.is_some() {
+            SearchState::Ended
+        } else {
+            SearchState::Pending
+        };
+        let inserted = sqlx::query(
+            "INSERT INTO searches
+                 (public_id, hash, league_id, canon_version, query, label, created_at, state,
+                  interval_s, next_due, last_view)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (hash) DO NOTHING",
+        )
+        .bind(search.public_id().as_slice())
+        .bind(search.hash().as_slice())
+        .bind(league.id)
+        .bind(i64::from(search.canon_version()))
+        .bind(search.canonical())
+        .bind(search.label())
+        .bind(now)
+        .bind(state.as_str())
+        .bind(i64::from(interval_s))
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db_err(&e))?;
+        let row = sqlx::query_as::<_, SearchRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM searches s JOIN leagues l ON l.id = s.league_id
+             WHERE s.hash = ?"
+        )))
+        .bind(search.hash().as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| db_err(&e))?;
+        tx.commit().await.map_err(|e| db_err(&e))?;
+        Ok(Registration {
+            search: row.record()?,
+            created: inserted.rows_affected() == 1,
+        })
+    }
+
+    async fn find(
+        &self,
+        public_id: &[u8; PUBLIC_ID_BYTES],
+    ) -> Result<Option<SearchRecord>, RepoError> {
+        sqlx::query_as::<_, SearchRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM searches s JOIN leagues l ON l.id = s.league_id
+             WHERE s.public_id = ?"
+        )))
+        .bind(public_id.as_slice())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| db_err(&e))?
+        .map(|row| row.record())
+        .transpose()
+    }
+
+    async fn next_due(&self, now: i64, limit: u32) -> Result<Vec<DueSearch>, RepoError> {
+        sqlx::query_as::<_, SearchRow>(NEXT_DUE_SQL)
+            .bind(now)
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| db_err(&e))?
+            .iter()
+            .map(SearchRow::due)
+            .collect()
+    }
+
+    async fn browse(
+        &self,
+        realm: Realm,
+        league: &League,
+        sort: BrowseSort,
+        after: Option<Cursor>,
+        limit: u32,
+    ) -> Result<Page<SearchRecord>, RepoError> {
+        let limit = limit.clamp(1, MAX_PAGE);
+        let column = match sort {
+            BrowseSort::Popular => "demand_score",
+            BrowseSort::Recent => "created_at",
+        };
+        // Only a column name from the match above and a fixed clause are
+        // interpolated; every value is bound.
+        let keyset = if after.is_some() {
+            format!("AND (s.{column}, s.id) < (?, ?)")
+        } else {
+            String::new()
+        };
+        let sql = format!(
+            "SELECT {COLUMNS} FROM searches s JOIN leagues l ON l.id = s.league_id
+             WHERE s.league_id = (SELECT id FROM leagues WHERE realm = ? AND name = ?) {keyset}
+             ORDER BY s.{column} DESC, s.id DESC LIMIT ?"
+        );
+        let mut query = sqlx::query_as::<_, SearchRow>(sqlx::AssertSqlSafe(sql))
+            .bind(realm.as_str())
+            .bind(league.as_str());
+        if let Some(cursor) = after {
+            query = query.bind(cursor.key).bind(cursor.id);
+        }
+        let mut rows = query
+            .bind(i64::from(limit) + 1)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| db_err(&e))?;
+        let more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let items = rows
+            .iter()
+            .map(SearchRow::record)
+            .collect::<Result<Vec<_>, _>>()?;
+        let next = match (more, items.last()) {
+            (true, Some(last)) => Some(Cursor {
+                key: match sort {
+                    BrowseSort::Popular => last.demand_score,
+                    BrowseSort::Recent => last.created_at,
+                },
+                id: last.id.0,
+            }),
+            _ => None,
+        };
+        Ok(Page { items, next })
+    }
+
+    async fn record_demand(&self, day: i64, demand: &[Demand], now: i64) -> Result<(), RepoError> {
+        let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
+        for d in demand {
+            sqlx::query(
+                "INSERT INTO search_demand (search_id, day, clients) VALUES (?, ?, ?)
+                 ON CONFLICT (search_id, day) DO UPDATE SET clients = MAX(clients, excluded.clients)",
+            )
+            .bind(d.search.0)
+            .bind(day)
+            .bind(i64::from(d.clients))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db_err(&e))?;
+            sqlx::query(
+                "UPDATE searches SET last_view = MAX(last_view, ?1),
+                     demand_score = (SELECT COALESCE(SUM(clients), 0) FROM search_demand
+                                     WHERE search_id = searches.id AND day > ?2 - 7 AND day <= ?2)
+                 WHERE id = ?3",
+            )
+            .bind(now)
+            .bind(day)
+            .bind(d.search.0)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db_err(&e))?;
+        }
+        sqlx::query("DELETE FROM search_demand WHERE day < ? - 7")
+            .bind(day)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db_err(&e))?;
+        tx.commit().await.map_err(|e| db_err(&e))
+    }
+}
