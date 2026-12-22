@@ -9,11 +9,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 # The toolchain file decides the compiler; the base image only saves a download.
 COPY rust-toolchain.toml ./
-# aws-lc-sys (rustls, through reqwest) builds with cmake.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends cmake \
- && rm -rf /var/lib/apt/lists/* \
- && rustup toolchain install
+RUN rustup toolchain install
 COPY Cargo.toml Cargo.lock ./
 COPY crates/domain/Cargo.toml crates/domain/
 COPY crates/application/Cargo.toml crates/application/
