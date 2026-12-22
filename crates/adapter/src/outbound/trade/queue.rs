@@ -1,0 +1,387 @@
+//! The queue in front of the trade site (poe-queue ADR 0015): every request waits its
+//! turn, in order, and one worker sends them one at a time, so the site's
+//! limits are kept by construction. Identical requests wait once.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::{Notify, oneshot, watch};
+use tokio::time::Instant;
+
+use poe_trade_tracker_application::port::trade_search::{
+    SearchListings, TradeError, TradePriority, TradeSearch,
+};
+use poe_trade_tracker_domain::search::Search;
+
+use super::limits::LimitState;
+use super::with_jitter;
+
+/// How often a request waits for a rate limit to lift before giving up.
+const MAX_LIMIT_HOLDS: u32 = 3;
+/// The longest the queue holds itself for a rate limit. A longer one (a
+/// penalty of minutes or hours) is reported to the caller instead, who tries
+/// again later, as nobody should wait that long behind it.
+const MAX_HOLD: Duration = Duration::from_secs(120);
+/// How often queue statistics are logged, while requests keep coming.
+const STATS_EVERY: Duration = Duration::from_secs(60);
+
+type Reply = Result<SearchListings, TradeError>;
+
+/// What the queue sends: the trade client, or a stand-in in tests.
+#[async_trait]
+pub trait Upstream: Send + Sync + 'static {
+    async fn run(&self, request: &Search) -> Reply;
+    /// The fullest rate-limit window, for logs.
+    fn limit_state(&self) -> Option<LimitState>;
+}
+
+/// Interactive requests go first; each lane is first come, first served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Interactive,
+    Background,
+}
+
+impl Lane {
+    fn of(priority: TradePriority) -> Self {
+        match priority {
+            TradePriority::Interactive => Self::Interactive,
+            TradePriority::Background => Self::Background,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Background => "background",
+        }
+    }
+}
+
+struct Pending {
+    waiters: Vec<oneshot::Sender<Reply>>,
+    queued_at: Instant,
+    lane: Lane,
+}
+
+#[derive(Default)]
+struct State {
+    /// Requests not yet taken by the worker, oldest first.
+    interactive: VecDeque<Search>,
+    background: VecDeque<Search>,
+    /// Every request waiting or running, with who waits for it.
+    pending: HashMap<Search, Pending>,
+    paused_until: Option<Instant>,
+    waited_ms: Vec<u64>,
+    stopped: bool,
+}
+
+struct Shared<U> {
+    upstream: U,
+    capacity: usize,
+    state: Mutex<State>,
+    wake: Notify,
+}
+
+impl<U: Upstream> Shared<U> {
+    /// Log a refused or given up request with what the queue looks like.
+    fn warn_refused(&self, reason: &str, lane: Lane, message: &str) {
+        let (depth, oldest, paused) = {
+            let state = self.state();
+            let (depth, oldest) = depth_and_oldest(&state);
+            (depth, oldest, paused_for(&state))
+        };
+        let limit = self.upstream.limit_state();
+        tracing::warn!(
+            reason,
+            lane = lane.name(),
+            queue_depth = depth,
+            oldest_age_ms = oldest,
+            rule = limit.as_ref().map_or("none", |l| l.rule.as_str()),
+            rule_state = limit.as_ref().map_or("none", |l| l.state.as_str()),
+            paused_for_secs = paused,
+            "{message}"
+        );
+    }
+}
+
+impl State {
+    /// Fail everything waiting: dropping the waiters tells their callers.
+    fn clear_pending(&mut self) {
+        self.interactive.clear();
+        self.background.clear();
+        self.pending.clear();
+        self.paused_until = None;
+    }
+}
+
+impl<U> Shared<U> {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A [`TradeSearch`] that sends its requests through the queue.
+pub struct QueuedTradeSearch<U: 'static = super::PoeTradeClient> {
+    shared: Arc<Shared<U>>,
+    /// Stops the worker when set, or when dropped.
+    stop: watch::Sender<bool>,
+}
+
+impl QueuedTradeSearch {
+    /// Start the worker. Needs a running tokio runtime.
+    #[must_use]
+    pub fn new(client: super::PoeTradeClient, capacity: usize) -> Self {
+        Self::with_upstream(client, capacity)
+    }
+}
+
+impl<U: Upstream> QueuedTradeSearch<U> {
+    pub fn with_upstream(upstream: U, capacity: usize) -> Self {
+        let shared = Arc::new(Shared {
+            upstream,
+            capacity: capacity.max(1),
+            state: Mutex::new(State::default()),
+            wake: Notify::new(),
+        });
+        let (stop, stopped) = watch::channel(false);
+        tokio::spawn(supervise(shared.clone(), stopped));
+        Self { shared, stop }
+    }
+
+    /// Stop sending: what waits fails as unavailable, and so does anything
+    /// asked later.
+    pub fn shutdown(&self) {
+        let _ = self.stop.send(true);
+    }
+
+    async fn submit(&self, request: Search, priority: TradePriority) -> Reply {
+        let shared = &self.shared;
+        let lane = Lane::of(priority);
+        let stopped = || Err(TradeError::Unavailable("trade queue stopped".into()));
+        let reply = {
+            let mut state = shared.state();
+            if state.stopped {
+                return stopped();
+            }
+            let (tx, rx) = oneshot::channel();
+            // Background requests leave a quarter of the queue to people.
+            let room = match lane {
+                Lane::Interactive => shared.capacity,
+                Lane::Background => shared.capacity - shared.capacity / 4,
+            };
+            if let Some(pending) = state.pending.get_mut(&request) {
+                pending.waiters.push(tx);
+                // Someone now wants what a refresh was going to fetch.
+                if lane == Lane::Interactive && pending.lane == Lane::Background {
+                    pending.lane = Lane::Interactive;
+                    if state.background.contains(&request) {
+                        state.background.retain(|r| *r != request);
+                        state.interactive.push_back(request);
+                    }
+                }
+            } else if state.pending.len() >= room {
+                drop(state);
+                shared.warn_refused("full", lane, "trade request refused");
+                return Err(TradeError::QueueFull);
+            } else {
+                match lane {
+                    Lane::Interactive => state.interactive.push_back(request.clone()),
+                    Lane::Background => state.background.push_back(request.clone()),
+                }
+                state.pending.insert(
+                    request,
+                    Pending {
+                        waiters: vec![tx],
+                        queued_at: Instant::now(),
+                        lane,
+                    },
+                );
+                shared.wake.notify_one();
+            }
+            rx
+        };
+        reply.await.unwrap_or_else(|_| stopped())
+    }
+}
+
+fn depth_and_oldest(state: &State) -> (usize, u64) {
+    let oldest = state
+        .pending
+        .values()
+        .map(|p| p.queued_at)
+        .min()
+        .map_or(0, |at| millis(at.elapsed()));
+    (state.pending.len(), oldest)
+}
+
+fn paused_for(state: &State) -> u64 {
+    state.paused_until.map_or(0, |until| {
+        until.saturating_duration_since(Instant::now()).as_secs()
+    })
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The next request that someone still waits for, interactive ones first.
+async fn take<U: Upstream>(shared: &Shared<U>) -> (Search, Lane) {
+    loop {
+        {
+            let mut state = shared.state();
+            while let Some(request) = state
+                .interactive
+                .pop_front()
+                .or_else(|| state.background.pop_front())
+            {
+                let Some(pending) = state.pending.get_mut(&request) else {
+                    continue;
+                };
+                // Callers that gave up (a page closed, a task dropped) don't
+                // cost the site a request.
+                pending.waiters.retain(|w| !w.is_closed());
+                if pending.waiters.is_empty() {
+                    state.pending.remove(&request);
+                    continue;
+                }
+                let lane = pending.lane;
+                return (request, lane);
+            }
+        }
+        shared.wake.notified().await;
+    }
+}
+
+/// Keep the worker alive: if a request panics, the ones waiting fail and the
+/// worker starts again, rather than every price stalling. Stops it on shutdown.
+async fn supervise<U: Upstream>(shared: Arc<Shared<U>>, mut stop: watch::Receiver<bool>) {
+    loop {
+        let mut worker = tokio::spawn(work(shared.clone()));
+        tokio::select! {
+            result = &mut worker => {
+                if result.is_ok() {
+                    return;
+                }
+                tracing::error!("trade queue worker panicked; failing its requests and restarting");
+                shared.state().clear_pending();
+            }
+            // Also when the queue is dropped.
+            _ = stop.wait_for(|stopping| *stopping) => {
+                worker.abort();
+                let mut state = shared.state();
+                state.stopped = true;
+                state.clear_pending();
+                return;
+            }
+        }
+    }
+}
+
+fn nobody_waits<U>(shared: &Shared<U>, request: &Search) -> bool {
+    shared
+        .state()
+        .pending
+        .get(request)
+        .is_none_or(|p| p.waiters.iter().all(oneshot::Sender::is_closed))
+}
+
+async fn work<U: Upstream>(shared: Arc<Shared<U>>) {
+    let mut reported = Instant::now();
+    loop {
+        let (request, lane) = take(&shared).await;
+        let reply = send(&shared, &request, lane).await;
+        let (waiters, waited, depth) = {
+            let mut state = shared.state();
+            let Some(pending) = state.pending.remove(&request) else {
+                continue;
+            };
+            let waited = millis(pending.queued_at.elapsed());
+            state.waited_ms.push(waited);
+            (pending.waiters, waited, state.pending.len())
+        };
+        tracing::debug!(
+            lane = lane.name(),
+            waited_ms = waited,
+            queue_depth = depth,
+            "trade request done"
+        );
+        if let Some(reply) = reply {
+            for waiter in waiters {
+                let _ = waiter.send(reply.clone());
+            }
+        }
+        if reported.elapsed() >= STATS_EVERY {
+            reported = Instant::now();
+            report(&shared);
+        }
+    }
+}
+
+fn report<U>(shared: &Shared<U>) {
+    let mut state = shared.state();
+    let mut waits = std::mem::take(&mut state.waited_ms);
+    waits.sort_unstable();
+    tracing::debug!(
+        lane = "all",
+        queue_depth = state.pending.len(),
+        requests = waits.len(),
+        wait_p50_ms = waits.get(waits.len() / 2).copied().unwrap_or(0),
+        wait_max_ms = waits.last().copied().unwrap_or(0),
+        "trade queue statistics"
+    );
+}
+
+/// Run one request, waiting out rate limits.
+/// `None` when nobody waits for it any more.
+async fn send<U: Upstream>(shared: &Shared<U>, request: &Search, lane: Lane) -> Option<Reply> {
+    let mut holds = 0;
+    loop {
+        let reply = shared.upstream.run(request).await;
+        if nobody_waits(shared, request) {
+            return None;
+        }
+        match reply {
+            Err(TradeError::RateLimited { retry_after_secs })
+                if holds < MAX_LIMIT_HOLDS && Duration::from_secs(retry_after_secs) <= MAX_HOLD =>
+            {
+                holds += 1;
+                pause(shared, Duration::from_secs(retry_after_secs), lane).await;
+            }
+            reply => return Some(reply),
+        }
+    }
+}
+
+/// Hold the whole queue until a rate limit lifts.
+async fn pause<U: Upstream>(shared: &Shared<U>, wait: Duration, lane: Lane) {
+    let wait = with_jitter(wait);
+    shared.state().paused_until = Instant::now().checked_add(wait);
+    let limit = shared.upstream.limit_state();
+    tracing::info!(
+        lane = lane.name(),
+        paused_for_secs = wait.as_secs(),
+        rule = limit.as_ref().map_or("none", |l| l.rule.as_str()),
+        rule_state = limit.as_ref().map_or("none", |l| l.state.as_str()),
+        "trade queue paused by a rate limit"
+    );
+    tokio::time::sleep(wait).await;
+    shared.state().paused_until = None;
+    tracing::info!(lane = lane.name(), "trade queue resumed");
+}
+
+#[async_trait]
+impl<U: Upstream> TradeSearch for QueuedTradeSearch<U> {
+    async fn listings(
+        &self,
+        search: &Search,
+        priority: TradePriority,
+    ) -> Result<SearchListings, TradeError> {
+        self.submit(search.clone(), priority).await
+    }
+}
+
+#[cfg(test)]
+mod tests;

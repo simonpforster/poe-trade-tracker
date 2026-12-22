@@ -10,7 +10,17 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("PORT", "8080"),
     ("POE2SCOUT_URL", "https://api.poe2scout.com"),
     ("RATES_REFRESH_SECS", "900"),
+    ("TRADE_URL", "https://www.pathofexile.com"),
+    ("TRADE_CONTACT", ""),
+    ("TRADE_MIN_INTERVAL", "250ms"),
+    ("TRADE_RATE_MARGIN", "10"),
+    ("TRADE_QUEUE_SIZE", "200"),
 ];
+
+/// The most of a rate-limit window `TRADE_RATE_MARGIN` can keep free.
+const MAX_RATE_MARGIN_PERCENT: u8 = 50;
+/// The longest `TRADE_MIN_INTERVAL`: far past any useful value.
+const MAX_MIN_INTERVAL: Duration = Duration::from_mins(10);
 
 /// A day: longer would leave rates stale, and keeps the cache's max age from overflowing.
 const MAX_REFRESH_SECS: u64 = 86_400;
@@ -32,6 +42,22 @@ pub struct AppConfig {
     pub poe2scout_url: String,
     /// How often the in-memory current rates are refreshed.
     pub rates_refresh: Duration,
+    pub trade: TradeConfig,
+}
+
+/// How the app talks to the trade site.
+#[derive(Debug, Clone)]
+pub struct TradeConfig {
+    /// The site's address; tests point it at a stub.
+    pub url: String,
+    /// Added to the User-Agent, as GGG asks of API clients.
+    pub contact: Option<String>,
+    /// At least this long between any two requests.
+    pub min_interval: Duration,
+    /// The share of every rate-limit window kept free, in percent.
+    pub rate_margin_percent: u8,
+    /// Requests that can wait for the site, across both lanes.
+    pub queue_size: usize,
 }
 
 impl Default for AppConfig {
@@ -112,12 +138,15 @@ impl AppConfig {
             ));
         }
 
-        match (ip, port, refresh) {
-            (Some(ip), Some(port), Some(refresh)) if problems.is_empty() => Ok(Self {
+        let trade = trade_config(&value, &get, &mut problems);
+
+        match (ip, port, refresh, trade) {
+            (Some(ip), Some(port), Some(refresh), Some(trade)) if problems.is_empty() => Ok(Self {
                 bind: SocketAddr::new(ip, port),
                 database_path: value("DATABASE_PATH").into(),
                 poe2scout_url: scout_url.trim().to_string(),
                 rates_refresh: Duration::from_secs(refresh),
+                trade,
             }),
             _ => Err(ConfigError(problems)),
         }
@@ -134,11 +163,98 @@ impl AppConfig {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "bind={} database={}",
+            "bind={} database={} trade_url={} trade_contact={} trade_min_interval={:?} trade_rate_margin={}% trade_queue_size={}",
             self.bind,
-            self.database_path.display()
+            self.database_path.display(),
+            self.trade.url,
+            if self.trade.contact.is_some() {
+                "set"
+            } else {
+                "unset"
+            },
+            self.trade.min_interval,
+            self.trade.rate_margin_percent,
+            self.trade.queue_size
         )
     }
+}
+
+/// The `TRADE_*` settings, noting each invalid one in `problems`.
+fn trade_config(
+    value: &impl Fn(&str) -> String,
+    get: &impl Fn(&str) -> Option<String>,
+    problems: &mut Vec<String>,
+) -> Option<TradeConfig> {
+    let url = value("TRADE_URL");
+    let url = parse_url(&url);
+    if url.is_none() {
+        problems.push(
+                "TRADE_URL must be an http or https address like https://example.com, without credentials, query or fragment".into(),
+            );
+    }
+    let interval = value("TRADE_MIN_INTERVAL");
+    let min_interval = parse_duration(interval.trim());
+    if min_interval.is_none() {
+        problems.push(format!(
+                "TRADE_MIN_INTERVAL must be a whole number and one lowercase unit (ms, s or m) like 250ms, at most 10m, got {interval:?}"
+            ));
+    }
+    let margin = value("TRADE_RATE_MARGIN");
+    let rate_margin_percent = margin
+        .trim()
+        .trim_end_matches('%')
+        .trim_end()
+        .parse::<u8>()
+        .ok()
+        .filter(|p| *p <= MAX_RATE_MARGIN_PERCENT);
+    if rate_margin_percent.is_none() {
+        problems.push(format!(
+                "TRADE_RATE_MARGIN must be a whole percentage up to {MAX_RATE_MARGIN_PERCENT}, like 10 or 10%, got {margin:?}"
+            ));
+    }
+    let size = value("TRADE_QUEUE_SIZE");
+    let queue_size = size.trim().parse::<usize>().ok().filter(|n| *n > 0);
+    if queue_size.is_none() {
+        problems.push(format!(
+            "TRADE_QUEUE_SIZE must be a whole number above 0, got {size:?}"
+        ));
+    }
+
+    Some(TradeConfig {
+        url: url?,
+        contact: get("TRADE_CONTACT").map(|c| c.trim().to_string()),
+        min_interval: min_interval?,
+        rate_margin_percent: rate_margin_percent?,
+        queue_size: queue_size?,
+    })
+}
+
+/// `250ms`, `10s` or `2m`: one number and one lowercase unit, above zero
+/// for the intervals this is used for, and at most [`MAX_MIN_INTERVAL`].
+fn parse_duration(raw: &str) -> Option<Duration> {
+    let split = raw.find(|c: char| !c.is_ascii_digit())?;
+    let (digits, unit) = raw.split_at(split);
+    let n: u64 = digits.parse().ok()?;
+    let duration = match unit {
+        "ms" => Duration::from_millis(n),
+        "s" => Duration::from_secs(n),
+        "m" => Duration::from_secs(n.checked_mul(60)?),
+        _ => return None,
+    };
+    (duration <= MAX_MIN_INTERVAL).then_some(duration)
+}
+
+fn parse_url(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    let rest = raw.trim().split_once("://")?.1;
+    let ok = matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|h| !h.is_empty())
+        && !rest.starts_with('/')
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    ok.then(|| url.as_str().trim_end_matches('/').to_string())
 }
 
 #[cfg(test)]
@@ -157,13 +273,30 @@ mod tests {
     #[test]
     fn defaults_match_the_settings_table() {
         let config = AppConfig::from_lookup(lookup(&[])).unwrap();
-        let [(_, db), (_, host), (_, port), (_, scout), (_, refresh)] = SETTINGS else {
+        let [
+            (_, db),
+            (_, host),
+            (_, port),
+            (_, scout),
+            (_, refresh),
+            (_, trade_url),
+            (_, _contact),
+            (_, _interval),
+            (_, _margin),
+            (_, _queue),
+        ] = SETTINGS
+        else {
             panic!("update this test with SETTINGS")
         };
         assert_eq!(config.bind.to_string(), format!("{host}:{port}"));
         assert_eq!(config.database_path, PathBuf::from(db));
         assert_eq!(config.poe2scout_url, *scout);
         assert_eq!(config.rates_refresh.as_secs().to_string(), *refresh);
+        assert_eq!(config.trade.url, *trade_url);
+        assert_eq!(config.trade.contact, None);
+        assert_eq!(config.trade.min_interval, Duration::from_millis(250));
+        assert_eq!(config.trade.rate_margin_percent, 10);
+        assert_eq!(config.trade.queue_size, 200);
     }
 
     #[test]
@@ -220,5 +353,54 @@ mod tests {
         ]))
         .unwrap_err();
         assert_eq!(err.problems().len(), 4);
+    }
+
+    #[test]
+    fn reads_trade_settings() {
+        let config = AppConfig::from_lookup(lookup(&[
+            ("TRADE_URL", "http://127.0.0.1:9/"),
+            ("TRADE_CONTACT", " me@example.test "),
+            ("TRADE_MIN_INTERVAL", "2s"),
+            ("TRADE_RATE_MARGIN", "25%"),
+            ("TRADE_QUEUE_SIZE", "5"),
+        ]))
+        .unwrap();
+        let trade = config.trade;
+        assert_eq!(trade.url, "http://127.0.0.1:9");
+        assert_eq!(trade.contact.as_deref(), Some("me@example.test"));
+        assert_eq!(trade.min_interval, Duration::from_secs(2));
+        assert_eq!(trade.rate_margin_percent, 25);
+        assert_eq!(trade.queue_size, 5);
+        let zero = AppConfig::from_lookup(lookup(&[("TRADE_MIN_INTERVAL", "0ms")])).unwrap();
+        assert_eq!(zero.trade.min_interval, Duration::ZERO);
+    }
+
+    #[test]
+    fn rejects_invalid_trade_settings() {
+        for (name, bad) in [
+            ("TRADE_URL", "ftp://x"),
+            ("TRADE_URL", "https://user:pw@x"),
+            ("TRADE_URL", "https://x?q=1"),
+            ("TRADE_URL", "nonsense"),
+            ("TRADE_MIN_INTERVAL", "250"),
+            ("TRADE_MIN_INTERVAL", "1h"),
+            ("TRADE_MIN_INTERVAL", "11m"),
+            ("TRADE_MIN_INTERVAL", "-1s"),
+            ("TRADE_RATE_MARGIN", "51"),
+            ("TRADE_RATE_MARGIN", "-1"),
+            ("TRADE_RATE_MARGIN", "2.5"),
+            ("TRADE_QUEUE_SIZE", "0"),
+            ("TRADE_QUEUE_SIZE", "many"),
+        ] {
+            let err = AppConfig::from_lookup(lookup(&[(name, bad)])).unwrap_err();
+            assert!(err.to_string().contains(name), "{name}={bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_summary_does_not_show_the_contact() {
+        let config =
+            AppConfig::from_lookup(lookup(&[("TRADE_CONTACT", "private@example.test")])).unwrap();
+        assert!(!config.summary().contains("private"));
     }
 }
