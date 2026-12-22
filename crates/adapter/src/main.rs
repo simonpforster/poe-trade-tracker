@@ -13,6 +13,14 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(7);
 
 #[tokio::main]
 async fn main() {
+    // `poe-trade-tracker openapi` prints the API spec; scripts/gen-openapi.sh writes it to openapi.json.
+    if std::env::args().nth(1).as_deref() == Some("openapi") {
+        print!(
+            "{}",
+            poe_trade_tracker_adapter::inbound::http::api::spec_json()
+        );
+        return;
+    }
     dotenvy::dotenv().ok();
 
     let filter = match std::env::var("RUST_LOG") {
@@ -72,7 +80,13 @@ async fn main() {
     });
 
     let mut graceful = stopping.clone();
-    let server = axum::serve(listener, app.router.clone()).with_graceful_shutdown(async move {
+    let server = axum::serve(
+        listener,
+        app.router
+            .clone()
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
         let _ = graceful.wait_for(|s| *s).await;
     });
     let drain_deadline = async {
