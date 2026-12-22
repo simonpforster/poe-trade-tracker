@@ -1,0 +1,99 @@
+//! `GET /track` and `POST /track`: register a search from a trade link or pasted query
+//! JSON, then go to its page. The rules are the API's (`register_search`): idempotent,
+//! per-client limits, the first snapshot through the interactive lane.
+
+use askama::Template;
+use axum::Form;
+use axum::extract::State;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
+
+use poe_trade_tracker_domain::Realm;
+use poe_trade_tracker_domain::league::League;
+use poe_trade_tracker_domain::search::Search;
+
+use super::common::{Client, PageError, PagesState, hex};
+use crate::inbound::http::api::{RegisterError, register_search};
+
+/// The form as the pages show it, kept as typed when it comes back with an error.
+#[derive(Default)]
+pub struct FormView {
+    pub input: String,
+    pub realm: String,
+    pub league: String,
+    pub error: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "pages/track.html")]
+struct TrackPage {
+    form: FormView,
+}
+
+#[derive(serde::Deserialize)]
+pub struct TrackForm {
+    input: String,
+    realm: Option<String>,
+    league: Option<String>,
+}
+
+pub async fn form() -> Result<Response, PageError> {
+    render(StatusCode::OK, FormView::default(), None)
+}
+
+fn render(
+    status: StatusCode,
+    form: FormView,
+    retry_after: Option<u64>,
+) -> Result<Response, PageError> {
+    let mut response = (status, axum::response::Html(TrackPage { form }.render()?)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(wait) = retry_after
+        && let Ok(value) = HeaderValue::from_str(&wait.to_string())
+    {
+        headers.insert(header::RETRY_AFTER, value);
+    }
+    Ok(response)
+}
+
+pub async fn submit(
+    State(state): State<PagesState>,
+    Client(client): Client,
+    Form(posted): Form<TrackForm>,
+) -> Result<Response, PageError> {
+    let realm = posted.realm.as_deref().and_then(Realm::parse);
+    let league = posted.league.as_deref().and_then(|l| League::new(l).ok());
+    let view = |error: String| FormView {
+        input: posted.input.clone(),
+        realm: posted.realm.clone().unwrap_or_default(),
+        league: posted.league.clone().unwrap_or_default(),
+        error: Some(error),
+    };
+    let search = match Search::from_input(&posted.input, realm.zip(league)) {
+        Ok(search) => search,
+        Err(error) => return render(StatusCode::BAD_REQUEST, view(error.to_string()), None),
+    };
+    match register_search(&state, client, &search).await {
+        Ok((record, _)) => {
+            Ok(Redirect::to(&format!("/s/{}?new=1", hex(&record.public_id))).into_response())
+        }
+        Err(RegisterError::RateLimited(wait)) => render(
+            StatusCode::TOO_MANY_REQUESTS,
+            view(format!(
+                "You have registered too many new searches. Try again in {}.",
+                wait_text(wait)
+            )),
+            Some(wait),
+        ),
+        Err(RegisterError::Repo(error)) => Err(error.into()),
+    }
+}
+
+fn wait_text(seconds: u64) -> String {
+    match seconds {
+        s if s < 90 => format!("{s} seconds"),
+        s if s < 5_400 => format!("{} minutes", s.div_ceil(60)),
+        s => format!("{} hours", s.div_ceil(3_600)),
+    }
+}

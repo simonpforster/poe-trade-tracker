@@ -6,3 +6,10 @@ source .githooks/lib.sh
 
 step "tests" cargo test --workspace --locked
 
+
+# Tier 3: browser tests, once their dependencies are installed (see e2e/).
+if [ -d e2e/node_modules ]; then
+  step "browser tests" bash -c 'cd e2e && npx playwright test --reporter=line'
+else
+  printf '→ browser tests… skipped (run npm ci and npx playwright install chromium in e2e/)\n' >&2
+fi

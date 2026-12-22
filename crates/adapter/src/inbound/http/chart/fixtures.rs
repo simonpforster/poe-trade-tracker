@@ -1,4 +1,4 @@
-//! Deterministic series for the demo page and the golden tests.
+//! Deterministic series for the golden tests.
 
 use std::f64::consts::TAU;
 

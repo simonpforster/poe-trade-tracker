@@ -5,7 +5,7 @@
 //! `templates/base.html` (classes `c-*`), so light and dark mode need no work here.
 
 mod change;
-pub mod demo;
+#[cfg(test)]
 mod fixtures;
 mod num;
 mod render;
@@ -14,7 +14,8 @@ mod thin;
 mod ticks;
 
 pub use change::{Change, change_pct, describe};
-pub use render::{compare, line, sparkline};
+pub use num::{fnv, price};
+pub use render::{MAX_COMPARED, compare, line, sparkline};
 pub use segments::{Segments, segment};
 pub use thin::thin;
 pub use ticks::{Tick, nice_ticks, time_ticks, widen};

@@ -163,6 +163,16 @@ impl SnapshotRepository for MemSnapshots {
         Ok(Vec::new())
     }
 
+    async fn history_many(
+        &self,
+        _searches: &[SearchId],
+        _from: i64,
+        _to: i64,
+        _resolution: Resolution,
+    ) -> Result<HashMap<SearchId, Vec<HistoryPoint>>, RepoError> {
+        Ok(HashMap::new())
+    }
+
     async fn latest_many(
         &self,
         _searches: &[SearchId],

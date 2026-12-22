@@ -8,6 +8,7 @@ use axum::response::Response;
 use serde::Deserialize;
 use utoipa::IntoParams;
 
+use poe_trade_tracker_application::port::RepoError;
 use poe_trade_tracker_application::port::demand::ClientKey;
 use poe_trade_tracker_application::port::search_repo::{DueSearch, SearchRecord};
 use poe_trade_tracker_application::port::trade_search::TradePriority;
@@ -85,18 +86,57 @@ pub async fn register(
         _ => ApiError::new(Kind::InvalidBody, "the body could not be read"),
     })?;
     let search = parse_registration(&body)?;
-    let now = state.clock.now();
+    let (record, created) = register_search(&state, client, &search)
+        .await
+        .map_err(|error| match error {
+            RegisterError::RateLimited(wait) => ApiError::rate_limited(wait),
+            RegisterError::Repo(error) => error.into(),
+        })?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    answer(&state, &headers, status, &record).await
+}
 
+/// Why a registration was refused.
+pub enum RegisterError {
+    /// This client or the service registered too many; seconds until there is room.
+    RateLimited(u64),
+    Repo(RepoError),
+}
+
+impl From<RepoError> for RegisterError {
+    fn from(error: RepoError) -> Self {
+        Self::Repo(error)
+    }
+}
+
+/// Register `search` for `client`, the one way in for the API and the pages: a tracked
+/// search is returned as it is (not counted against any limit); a new one is stored and,
+/// within the interactive share of the trade budget, priced before returning. The flag is
+/// whether it is new.
+///
+/// # Errors
+///
+/// Returns the wait when a registration limit is reached, or the storage error.
+pub async fn register_search(
+    state: &ApiState,
+    client: ClientKey,
+    search: &Search,
+) -> Result<(SearchRecord, bool), RegisterError> {
+    let now = state.clock.now();
     if let Some(record) = state.searches.find(&search.public_id()).await? {
-        return answer(&state, &headers, StatusCode::OK, &record).await;
+        return Ok((record, false));
     }
     state
         .limits
         .reserve_registration(client, now)
-        .map_err(ApiError::rate_limited)?;
+        .map_err(RegisterError::RateLimited)?;
     let registration = match state
         .searches
-        .register(&search, NEW_SEARCH_INTERVAL_S, now)
+        .register(search, NEW_SEARCH_INTERVAL_S, now)
         .await
     {
         Ok(r) => r,
@@ -108,7 +148,7 @@ pub async fn register(
     if !registration.created {
         // Someone registered it between our lookup and now.
         state.limits.refund_registration(client, now);
-        return answer(&state, &headers, StatusCode::OK, &registration.search).await;
+        return Ok((registration.search, false));
     }
 
     let mut record = registration.search;
@@ -139,7 +179,7 @@ pub async fn register(
             Err(_) => tracing::warn!("first snapshot took too long; the search stays pending"),
         }
     }
-    answer(&state, &headers, StatusCode::CREATED, &record).await
+    Ok((record, true))
 }
 
 async fn answer(

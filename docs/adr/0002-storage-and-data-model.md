@@ -193,7 +193,7 @@ Where the first build differs from the proposal above:
 - `next_due` skips a stored search that can't be rebuilt (unreadable query, or a hash that no longer matches), logs it at error level with its id (plus one summary line with the count per pass) and moves its `next_due` a day out, so one bad row never stalls the scheduler or fills every pass. A page shorter than `limit` doesn't mean nothing else is due; if moving a row fails, that is logged and the good rows are still returned. Rebuilding with the row's own `canon_version` isn't possible yet: there is only one.
 - `record_demand` skips ids that don't exist.
 - `connect_database` logs `PRAGMA auto_vacuum` at startup and warns when it isn't incremental: a database created before the option was set has to be recreated, because it can't change without a `VACUUM`.
-- The `no_rates` fill job is built (all or nothing: one listing history can't price leaves the snapshot a gap). Not built yet: reads from `archive_series` (the table exists), and the sparkline in the batch read.
+- The `no_rates` fill job is built (all or nothing: one listing history can't price leaves the snapshot a gap). The batch read has `history_many` (several searches' buckets, one query) for sparklines. Not built yet: reads from `archive_series` (the table exists).
 
 ## Consequences
 

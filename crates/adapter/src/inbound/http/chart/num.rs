@@ -54,6 +54,7 @@ pub fn trim(v: f64, decimals: usize) -> String {
 }
 
 /// A price for prose: three or so significant figures.
+#[must_use]
 pub fn price(v: f64) -> String {
     let a = v.abs();
     let decimals = if a >= 100.0 {
@@ -89,6 +90,7 @@ fn decimals(step: f64) -> usize {
 }
 
 /// A short stable id for a text (FNV-1a).
+#[must_use]
 pub fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)

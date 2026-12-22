@@ -191,7 +191,8 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
         },
         &config.api,
     );
-    let router = inbound::http::router(pool, api)
+    let pages = inbound::http::pages::PagesState::new(api.clone());
+    let router = inbound::http::router(pool, api, pages)
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .layer(CatchPanicLayer::new());
