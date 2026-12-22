@@ -558,10 +558,11 @@ async fn concurrent_callers_share_a_failure_too() {
 #[tokio::test]
 async fn a_429_pause_applies_to_requests_already_waiting() {
     let (url, stub) = serve().await;
-    let scout = Arc::new(Poe2ScoutClient::with_interval(&url, Duration::from_millis(300)).unwrap());
+    let scout = Arc::new(Poe2ScoutClient::with_interval(&url, Duration::from_millis(700)).unwrap());
     stub.rate_limited.store(true, Ordering::SeqCst);
 
     // The first request gets the 429; the second is already waiting for its turn.
+    // Its turn (700ms) must come after the client has handled the 429, and before the pause ends (1s).
     let first = tokio::spawn({
         let scout = Arc::clone(&scout);
         async move { scout.current(Realm::Poe2, "Standard").await }
