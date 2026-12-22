@@ -20,6 +20,9 @@ use crate::trade::{LinkQuery, TradeLink};
 /// rules.
 pub const CANON_VERSION: u32 = 1;
 
+/// The longest label; the query it comes from can be 64 KiB.
+const MAX_LABEL_CHARS: usize = 80;
+
 /// A decoded query, or a pasted one, larger than this is refused rather than
 /// inflated.
 pub const MAX_QUERY_BYTES: u64 = 64 * 1024;
@@ -30,7 +33,7 @@ const MAX_EXACT_F64: f64 = 9_007_199_254_740_992.0;
 /// Nested deeper than this is no real query (and `serde_json` stops at 128).
 const MAX_DEPTH: usize = 128;
 /// The hash's public prefix, in bytes.
-const PUBLIC_ID_BYTES: usize = 16;
+pub const PUBLIC_ID_BYTES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SearchError {
@@ -174,6 +177,23 @@ impl Search {
     #[must_use]
     pub fn hash(&self) -> &[u8; 32] {
         &self.hash
+    }
+
+    /// A public name for the search, derived from its query (never typed by
+    /// a caller): the item's name and base type, or the search text.
+    #[must_use]
+    pub fn label(&self) -> String {
+        let query = self.query();
+        let named: Vec<&str> = ["name", "type", "term"]
+            .iter()
+            .filter_map(|key| query.get(key)?.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if named.is_empty() {
+            return format!("Search {}", &self.public_id_hex()[..8]);
+        }
+        named.join(" ").chars().take(MAX_LABEL_CHARS).collect()
     }
 
     /// The first 16 bytes of the hash, which name the search publicly.
@@ -330,6 +350,40 @@ mod tests {
 
     fn canonical_of(query: &Value) -> String {
         search(Realm::Poe2, query).unwrap().canonical().to_string()
+    }
+
+    #[test]
+    fn the_label_comes_from_the_query_and_is_bounded() {
+        let named = search(
+            Realm::Poe2,
+            &json!({"query": {"name": "Headhunter", "type": "Leather Belt"}}),
+        )
+        .unwrap();
+        assert_eq!(named.label(), "Headhunter Leather Belt");
+        let bare = search(Realm::Poe2, &json!({"query": {"stats": []}})).unwrap();
+        assert_eq!(
+            bare.label(),
+            format!("Search {}", &bare.public_id_hex()[..8])
+        );
+        let long = search(Realm::Poe2, &json!({"query": {"term": "x".repeat(500)}})).unwrap();
+        assert_eq!(long.label().chars().count(), 80);
+    }
+
+    #[test]
+    fn a_stored_search_rebuilds_to_the_same_identity() {
+        let one = search(
+            Realm::Poe1,
+            &json!({"query": {"type": "Divine Orb", "stats": [{"type": "and", "filters": []}]}}),
+        )
+        .unwrap();
+        let again = Search::new(
+            one.realm(),
+            one.league().clone(),
+            serde_json::from_str(one.canonical()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(again.hash(), one.hash());
+        assert_eq!(again.canonical(), one.canonical());
     }
 
     #[test]
