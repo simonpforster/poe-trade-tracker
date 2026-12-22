@@ -178,6 +178,15 @@ Notes:
 | **Bulk export** | A league's rows streamed to Parquet by a job that runs after the league ends (and for a current league, as a nightly snapshot of closed days if the owner wants it), without sellers. Read-only transaction on the live file; never blocks the writer under WAL. |
 | **Demand counters** | Views are noted in memory as distinct clients per search per day and flushed in a batch every minute into `search_demand`, `last_view` and `demand_score` (definition in ADR 0003), so a read never causes a write transaction. Losing the day's in-memory set on a crash undercounts, which is fine. |
 
+### As built
+
+Where the first build differs from the proposal above:
+
+- `snapshots (search_id, taken_at)` is a named unique index, `snapshots_search_time`, not a table constraint, so the plan tests can assert on it.
+- `listings.listed_at` is nullable (the site may omit `indexed`), and `listing_id` holds the site's id as its bytes (64 hex characters in practice), so any id the site sends is stored as it came.
+- A search registered into an ended league starts `ended`; a snapshot never moves an `ended` search back to `active`.
+- Not built yet: the `no_rates` fill job, reads from `archive_series` (the table exists), the sparkline in the batch read, and the demand flush that decays scores of searches nobody viewed.
+
 ## Consequences
 
 - One file, one writer, one sidecar. Cheap to run, and the restore path is simple.
