@@ -98,15 +98,16 @@ pub struct App {
 
 impl App {
     pub async fn shutdown(self) {
-        self.trade.shutdown();
+        // The loops go first, so none is left waiting on a queue that is gone.
         drop(self.stop);
-        if let Err(error) = self.refresher.await {
-            tracing::error!(%error, "the rate refresher ended abnormally");
-        }
         for job in self.jobs {
             if let Err(error) = job.await {
                 tracing::error!(%error, "a background job ended abnormally");
             }
+        }
+        self.trade.shutdown();
+        if let Err(error) = self.refresher.await {
+            tracing::error!(%error, "the rate refresher ended abnormally");
         }
     }
 }
@@ -220,10 +221,11 @@ fn spawn_jobs(config: &AppConfig, s: &Services, stop: &watch::Sender<()>) -> Vec
             s.trade.clone(),
             s.clock.clone(),
         ));
-        handles.push(tokio::spawn(background::run_scheduler(
-            scheduler,
+        handles.push(background::supervise(
+            "scheduler",
             stop.subscribe(),
-        )));
+            move |stop| background::run_scheduler(scheduler.clone(), stop),
+        ));
     }
     if let Some(every) = jobs.demand_flush {
         let flush = Arc::new(DemandFlush::new(
@@ -231,11 +233,11 @@ fn spawn_jobs(config: &AppConfig, s: &Services, stop: &watch::Sender<()>) -> Vec
             s.searches.clone(),
             s.clock.clone(),
         ));
-        handles.push(tokio::spawn(background::run_demand_flush(
-            flush,
-            every,
+        handles.push(background::supervise(
+            "demand flush",
             stop.subscribe(),
-        )));
+            move |stop| background::run_demand_flush(flush.clone(), every, stop),
+        ));
     }
     if let Some(job) = jobs.no_rates_fill {
         let fill = Arc::new(NoRatesFill::new(
@@ -245,14 +247,14 @@ fn spawn_jobs(config: &AppConfig, s: &Services, stop: &watch::Sender<()>) -> Vec
             FillConfig {
                 deadline_s: i64::try_from(job.deadline.as_secs()).unwrap_or(i64::MAX),
                 batch: job.batch,
-                retry_after_s: 3_600,
+                retry_after_s: i64::try_from(job.retry.as_secs()).unwrap_or(i64::MAX),
             },
         ));
-        handles.push(tokio::spawn(background::run_fill(
-            fill,
-            job.every,
+        handles.push(background::supervise(
+            "no_rates fill",
             stop.subscribe(),
-        )));
+            move |stop| background::run_fill(fill.clone(), job.every, stop),
+        ));
     }
     if let Some(job) = jobs.league_sync {
         let trade: Arc<dyn TradeLeagues> = s.trade.clone();
@@ -264,11 +266,11 @@ fn spawn_jobs(config: &AppConfig, s: &Services, stop: &watch::Sender<()>) -> Vec
             s.clock.clone(),
             i64::try_from(job.end_after.as_secs()).unwrap_or(i64::MAX),
         ));
-        handles.push(tokio::spawn(background::run_league_sync(
-            sync,
-            job.every,
+        handles.push(background::supervise(
+            "league sync",
             stop.subscribe(),
-        )));
+            move |stop| background::run_league_sync(sync.clone(), job.every, stop),
+        ));
     }
     handles
 }

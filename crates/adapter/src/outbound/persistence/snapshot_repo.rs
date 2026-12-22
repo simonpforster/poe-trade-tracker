@@ -419,12 +419,13 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
         let updated = sqlx::query(
             "UPDATE snapshots SET outcome = 'priced', median = ?, cheapest = ?,
-                 base_per_divine = ?, unconverted = 0
+                 base_per_divine = ?, unconverted = ?
              WHERE id = ? AND outcome = 'no_rates'",
         )
         .bind(filled.median)
         .bind(filled.cheapest)
         .bind(filled.base_per_divine)
+        .bind(i64::from(filled.unconverted))
         .bind(id.0)
         .execute(&mut *tx)
         .await

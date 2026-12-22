@@ -395,6 +395,8 @@ impl PriceSearch for RecordingPricing {
 pub struct StubLeagues {
     pub trade: Mutex<HashMap<Realm, Result<Vec<String>, TradeError>>>,
     pub scout: Mutex<HashMap<Realm, Vec<String>>>,
+    /// Makes the rate source's list fail.
+    pub scout_down: Mutex<bool>,
 }
 
 impl StubLeagues {
@@ -403,6 +405,7 @@ impl StubLeagues {
         Self {
             trade: Mutex::default(),
             scout: Mutex::default(),
+            scout_down: Mutex::default(),
         }
     }
 }
@@ -426,6 +429,9 @@ impl TradeLeagues for StubLeagues {
 #[async_trait]
 impl CurrentLeagues for StubLeagues {
     async fn current_leagues(&self, realm: Realm) -> Result<Vec<String>, RateError> {
+        if *lock(&self.scout_down) {
+            return Err(RateError::Unavailable("down".into()));
+        }
         Ok(lock(&self.scout).get(&realm).cloned().unwrap_or_default())
     }
 }

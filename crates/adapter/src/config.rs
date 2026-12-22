@@ -22,6 +22,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("NO_RATES_FILL_SECS", "300"),
     ("NO_RATES_FILL_DEADLINE_HOURS", "168"),
     ("NO_RATES_FILL_BATCH", "5"),
+    ("NO_RATES_FILL_RETRY_SECS", "3600"),
     ("LEAGUE_SYNC_ENABLED", "true"),
     ("LEAGUE_SYNC_SECS", "3600"),
     ("LEAGUE_END_AFTER_DAYS", "3"),
@@ -75,6 +76,8 @@ pub struct FillJob {
     pub deadline: Duration,
     /// Snapshots tried per run.
     pub batch: u32,
+    /// Wait before trying a snapshot history couldn't price again.
+    pub retry: Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -333,6 +336,7 @@ fn jobs_config(value: &impl Fn(&str) -> String, problems: &mut Vec<String>) -> O
     let fill_secs = count("NO_RATES_FILL_SECS", 86_400);
     let deadline_hours = count("NO_RATES_FILL_DEADLINE_HOURS", MAX_JOB_SECS / 3_600);
     let batch = count("NO_RATES_FILL_BATCH", 100);
+    let retry_secs = count("NO_RATES_FILL_RETRY_SECS", 7 * 86_400);
     let sync_secs = count("LEAGUE_SYNC_SECS", 86_400);
     let end_days = count("LEAGUE_END_AFTER_DAYS", MAX_JOB_SECS / 86_400);
     Some(JobsConfig {
@@ -342,6 +346,7 @@ fn jobs_config(value: &impl Fn(&str) -> String, problems: &mut Vec<String>) -> O
             every: Duration::from_secs(fill_secs?),
             deadline: Duration::from_hours(deadline_hours?),
             batch: u32::try_from(batch?).ok()?,
+            retry: Duration::from_secs(retry_secs?),
         }),
         league_sync: league_sync?.then_some(LeagueSyncJob {
             every: Duration::from_secs(sync_secs?),
@@ -412,6 +417,7 @@ mod tests {
             (_, _fill_secs),
             (_, _deadline),
             (_, _batch),
+            (_, _retry),
             (_, _sync),
             (_, _sync_secs),
             (_, _end_days),

@@ -28,15 +28,23 @@ impl League {
         Ok(Self(name.to_string()))
     }
 
-    /// Standard and Hardcore and their variants never end (ADR 0001).
+    /// Standard, Hardcore, Ruthless and their SSF variants never end (ADR 0001): every
+    /// word of the name is one of those, and at least one is not just `ssf`.
     #[must_use]
     pub fn is_permanent(&self) -> bool {
         let name = self.0.to_lowercase();
-        name.contains("standard")
-            || matches!(
-                name.as_str(),
-                "hardcore" | "hc" | "ssf hardcore" | "hardcore ssf" | "hc ssf" | "ssf hc"
-            )
+        let mut words = name.split_whitespace().peekable();
+        let mut core = false;
+        let known = words.peek().is_some()
+            && words.all(|w| match w {
+                "standard" | "hardcore" | "hc" | "ruthless" => {
+                    core = true;
+                    true
+                }
+                "ssf" => true,
+                _ => false,
+            });
+        known && core
     }
 
     #[must_use]
@@ -56,11 +64,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn standard_and_hardcore_are_permanent() {
-        for name in ["Standard", "Hardcore", "SSF Standard", "Hardcore SSF"] {
+    fn permanent_leagues_are_only_made_of_permanent_words() {
+        for name in [
+            "Standard",
+            "Hardcore",
+            "SSF Standard",
+            "Hardcore SSF",
+            "Ruthless",
+            "Hardcore Ruthless",
+            "HC SSF Ruthless",
+        ] {
             assert!(League::new(name).unwrap().is_permanent(), "{name}");
         }
-        for name in ["Fate of the Vaal", "Hardcore Fate of the Vaal"] {
+        for name in [
+            "Fate of the Vaal",
+            "Hardcore Fate of the Vaal",
+            "HC Conquerors of Wraeclast",
+            "Conquerors of Wraeclast",
+            "SSF",
+        ] {
             assert!(!League::new(name).unwrap().is_permanent(), "{name}");
         }
     }

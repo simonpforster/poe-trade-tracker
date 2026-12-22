@@ -104,16 +104,18 @@ impl NoRatesFill {
         Ok(report)
     }
 
-    /// `Ok(None)` when history can't price every listing.
+    /// `Ok(None)` when history can't price the snapshot.
     async fn price(
         &self,
         snapshot: &UnpricedSnapshot,
     ) -> Result<Option<FilledSnapshot>, RateError> {
         let mut wanted = Vec::new();
-        for listing in snapshot.listings.iter().filter(|l| l.rate.is_none()) {
-            let Some(currency) = CurrencyId::new(&listing.currency) else {
-                return Ok(None);
-            };
+        for currency in snapshot
+            .listings
+            .iter()
+            .filter(|l| l.rate.is_none())
+            .filter_map(|l| CurrencyId::new(&l.currency))
+        {
             if !wanted.contains(&currency) {
                 wanted.push(currency);
             }
@@ -129,17 +131,28 @@ impl NoRatesFill {
             Ok(None) | Err(RateError::UnknownLeague(_) | RateError::Stale(_)) => return Ok(None),
             Err(error) => return Err(error),
         };
-        // A listing no history rate covers keeps the snapshot a gap: its place among
-        // the site's cheapest is no longer known (ADR 0002).
+        // When no listing had a rate, the stored rank is the site's order, so the rule of
+        // `PricingService` applies exactly: a listing with no rate among the site's first
+        // five blocks the median. With some rates stored the site order is lost, and any
+        // listing history can't price leaves the snapshot a gap (ADR 0002).
+        let site_order = snapshot.listings.iter().all(|l| l.rate.is_none());
         let mut converted = Vec::with_capacity(snapshot.listings.len());
+        let mut unconverted = Vec::new();
         for listing in &snapshot.listings {
             let rate = listing
                 .rate
                 .or_else(|| CurrencyId::new(&listing.currency).and_then(|c| table.rate(&c)));
-            let Some(rate) = rate else {
-                return Ok(None);
-            };
-            converted.push((listing.rank, rate, listing.amount * rate));
+            match rate {
+                Some(rate) => converted.push((listing.rank, rate, listing.amount * rate)),
+                None if site_order => unconverted.push(listing.rank),
+                None => return Ok(None),
+            }
+        }
+        if unconverted
+            .iter()
+            .any(|rank| *rank as usize <= HEADLINE_LISTINGS)
+        {
+            return Ok(None);
         }
         converted.sort_by(|a, b| a.2.total_cmp(&b.2));
         let prices: Vec<f64> = converted.iter().map(|p| p.2).collect();
@@ -151,9 +164,11 @@ impl NoRatesFill {
             median,
             cheapest,
             base_per_divine: table.base_per_divine(),
+            unconverted: u32::try_from(unconverted.len()).unwrap_or(u32::MAX),
             listings: converted
                 .iter()
-                .map(|(rank, rate, _)| (*rank, *rate))
+                .map(|(rank, rate, _)| (*rank, Some(*rate)))
+                .chain(unconverted.iter().map(|rank| (*rank, None)))
                 .collect(),
         }))
     }

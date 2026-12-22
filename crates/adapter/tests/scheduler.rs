@@ -8,7 +8,7 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use poe_trade_tracker_adapter::background::{every, run_scheduler};
+use poe_trade_tracker_adapter::background::{every, run_scheduler, supervise};
 use poe_trade_tracker_adapter::connect_database;
 use poe_trade_tracker_adapter::outbound::persistence::{
     SqliteLeagueRepository, SqliteSearchRepository, SqliteSnapshotRepository,
@@ -376,7 +376,8 @@ async fn unpriced_snapshots_are_filled_once_and_reranked() {
         median: 30.0,
         cheapest: 7.0,
         base_per_divine: 300.0,
-        listings: vec![(1, 1.0), (3, 10.0), (2, 300.0)],
+        unconverted: 0,
+        listings: vec![(1, Some(1.0)), (3, Some(10.0)), (2, Some(300.0))],
     };
     assert!(d.snapshots.fill(new, &filled).await.unwrap());
     assert!(
@@ -454,4 +455,119 @@ async fn ending_a_league_sets_its_searches_to_ended() {
         .unwrap()
         .unwrap();
     assert_eq!((record.id, record.state), (id, SearchState::Ended));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_loop_is_logged_and_started_again() {
+    let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let (stop, rx) = watch::channel(());
+    let counter = runs.clone();
+    let task = supervise("test", rx, move |stop| {
+        let counter = counter.clone();
+        async move {
+            let run = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(run >= 2, "a panic on purpose");
+            let mut stop = stop;
+            let _ = stop.changed().await;
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 3);
+    drop(stop);
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panic_inside_a_scheduler_step_does_not_end_the_scheduler() {
+    use async_trait::async_trait;
+    use poe_trade_tracker_application::port::trade_search::TradePriority;
+    use poe_trade_tracker_application::usecase::pricing::{
+        PriceSearch, PricedSnapshot, PricingError,
+    };
+
+    struct Panics(std::sync::atomic::AtomicU32);
+    #[async_trait]
+    impl PriceSearch for Panics {
+        async fn price(
+            &self,
+            _: &DueSearch,
+            _: TradePriority,
+        ) -> Result<PricedSnapshot, PricingError> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(n > 0, "a panic on purpose");
+            Ok(PricedSnapshot {
+                id: SnapshotId(1),
+                outcome: Outcome::Priced,
+                total: 0,
+                median: None,
+                cheapest: None,
+            })
+        }
+    }
+    let clock = Arc::new(TokioClock::new());
+    let mem = Arc::new(MemSearches::default());
+    mem.add(due(1, 0));
+    let pricing = Arc::new(Panics(std::sync::atomic::AtomicU32::new(0)));
+    let scheduler = Arc::new(Scheduler::new(
+        mem,
+        pricing.clone(),
+        Arc::new(FixedBudget::of(90.0)),
+        clock,
+    ));
+    let (stop, rx) = watch::channel(());
+    let task = supervise("scheduler", rx, move |stop| {
+        run_scheduler(scheduler.clone(), stop)
+    });
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(
+        pricing.0.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "it ran again after the panic"
+    );
+    drop(stop);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn wakes_are_capped_at_30_an_hour_and_the_rest_wait_for_a_later_flush() {
+    let d = db().await;
+    let day = T0.div_euclid(86_400);
+    let mut ids = Vec::new();
+    for n in 0..35 {
+        let id = d
+            .searches
+            .register(&search(&format!("S{n}")), 900, T0)
+            .await
+            .unwrap()
+            .search
+            .id;
+        d.searches.set_dormant(id).await.unwrap();
+        ids.push(id);
+    }
+    let views: Vec<Demand> = ids
+        .iter()
+        .map(|id| Demand {
+            search: *id,
+            clients: 1,
+        })
+        .collect();
+    d.searches
+        .record_demand(day, &views, T0 + 10)
+        .await
+        .unwrap();
+    assert_eq!(d.searches.next_due(T0 + 20, 100).await.unwrap().len(), 30);
+    // Still inside the hour: no more wakes.
+    d.searches
+        .record_demand(day, &views, T0 + 1_800)
+        .await
+        .unwrap();
+    assert_eq!(
+        d.searches.next_due(T0 + 1_900, 100).await.unwrap().len(),
+        30
+    );
+    // The window has passed: the rest wake.
+    d.searches
+        .record_demand(day, &views, T0 + 4_000)
+        .await
+        .unwrap();
+    assert_eq!(d.searches.active_scores().await.unwrap().len(), 35);
 }

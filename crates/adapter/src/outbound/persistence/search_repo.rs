@@ -37,6 +37,21 @@ pub(super) const NEXT_DUE_SQL: &str = "SELECT s.id, s.public_id, s.hash, s.query
     WHERE s.state IN ('pending', 'active') AND s.next_due <= ?
     ORDER BY s.next_due LIMIT ?";
 
+/// Dormant searches woken an hour, over all clients (ADR 0003 §4; the per-IP limit is the
+/// view path's).
+const MAX_WAKES_PER_HOUR: i64 = 30;
+const WAKE_WINDOW_S: i64 = 3_600;
+
+/// Wake one dormant search (`now`, id, window start, cap) unless the cap is spent.
+pub(super) const WAKE_SQL: &str =
+    "UPDATE searches SET state = 'active', next_due = ?1, interval_s = 86400
+    WHERE id = ?2 AND state = 'dormant'
+      AND (SELECT COUNT(*) FROM search_wakes WHERE at > ?3) < ?4";
+
+/// The demand score of every pending and active search.
+pub(super) const ACTIVE_SCORES_SQL: &str =
+    "SELECT demand_score FROM searches WHERE state IN ('pending', 'active')";
+
 /// A browse page's query. Only fixed text is interpolated; every value is bound
 /// (realm, league, [key, id], limit, in that order).
 pub(super) fn browse_sql(sort: BrowseSort, with_cursor: bool) -> String {
@@ -280,16 +295,23 @@ impl SearchRepository for SqliteSearchRepository {
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| db_err(&e))?;
-                // A view wakes a dormant search; it is due at once, at the slowest tier.
-                sqlx::query(
-                    "UPDATE searches SET state = 'active', next_due = ?, interval_s = 86400
-                     WHERE id = ? AND state = 'dormant'",
-                )
-                .bind(now)
-                .bind(d.search.0)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| db_err(&e))?;
+                // A view wakes a dormant search, due at once at the slowest tier, within
+                // the global cap; over it the search stays dormant for a later flush.
+                let woken = sqlx::query(WAKE_SQL)
+                    .bind(now)
+                    .bind(d.search.0)
+                    .bind(now.saturating_sub(WAKE_WINDOW_S))
+                    .bind(MAX_WAKES_PER_HOUR)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| db_err(&e))?;
+                if woken.rows_affected() > 0 {
+                    sqlx::query("INSERT INTO search_wakes (at) VALUES (?)")
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| db_err(&e))?;
+                }
             }
         }
         // Also the searches nobody viewed today, whose old days leave the window.
@@ -302,6 +324,11 @@ impl SearchRepository for SqliteSearchRepository {
         .execute(&mut *tx)
         .await
         .map_err(|e| db_err(&e))?;
+        sqlx::query("DELETE FROM search_wakes WHERE at <= ?")
+            .bind(now.saturating_sub(WAKE_WINDOW_S))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db_err(&e))?;
         sqlx::query("DELETE FROM search_demand WHERE day < ? - 7")
             .bind(day)
             .execute(&mut *tx)
@@ -311,7 +338,7 @@ impl SearchRepository for SqliteSearchRepository {
     }
 
     async fn active_scores(&self) -> Result<Vec<i64>, RepoError> {
-        sqlx::query_scalar("SELECT demand_score FROM searches WHERE state IN ('pending', 'active')")
+        sqlx::query_scalar(ACTIVE_SCORES_SQL)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| db_err(&e))

@@ -106,8 +106,11 @@ pub struct FilledSnapshot {
     pub median: f64,
     pub cheapest: f64,
     pub base_per_divine: f64,
-    /// `(old rank, rate)` in the new rank order, cheapest converted price first.
-    pub listings: Vec<(u32, f64)>,
+    /// Listings the history couldn't convert (in no median).
+    pub unconverted: u32,
+    /// `(old rank, rate)` in the new rank order: converted ones cheapest first, then
+    /// the unconverted ones (no rate) in their old order.
+    pub listings: Vec<(u32, Option<f64>)>,
 }
 
 /// The most ids [`SnapshotRepository::latest_many`] takes.

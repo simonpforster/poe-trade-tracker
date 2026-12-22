@@ -2,6 +2,7 @@
 //! again. The adapter owns the clock tick; [`Scheduler::step`] is one slot of it.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -123,6 +124,8 @@ pub struct Scheduler {
     clock: Arc<dyn Clock>,
     /// Failures in a row per search, for the backoff. Lost on restart, which is fine.
     failures: Mutex<HashMap<SearchId, u32>>,
+    /// The last stretch factor logged, as bits, so a change is logged once.
+    stretch_logged: AtomicU64,
 }
 
 impl Scheduler {
@@ -139,6 +142,7 @@ impl Scheduler {
             budget,
             clock,
             failures: Mutex::new(HashMap::new()),
+            stretch_logged: AtomicU64::new(1.0_f64.to_bits()),
         }
     }
 
@@ -197,12 +201,7 @@ impl Scheduler {
     async fn price(&self, mut search: DueSearch) -> Result<Step, RepoError> {
         let scores = self.searches.active_scores().await?;
         let stretch = stretch_factor(&scores, self.scheduled_per_hour());
-        if stretch > 1.0 {
-            tracing::warn!(
-                stretch,
-                "demand exceeds the budget: every interval is stretched"
-            );
-        }
+        self.note_stretch(stretch);
         search.interval_s = stretched_interval_s(Tier::for_score(search.demand_score), stretch);
         let id = search.id;
         match self.pricing.price(&search, TradePriority::Background).await {
@@ -220,12 +219,28 @@ impl Scheduler {
                 self.searches.defer(id, at).await?;
                 Ok(Step::Duplicate(id))
             }
-            Err(PricingError::Repo(error)) => Err(error),
-            Err(PricingError::Trade(error)) => self.retry_later(id, &error).await,
+            // The site was searched but the snapshot wasn't stored: wait, don't search
+            // again on the next slot.
+            Err(PricingError::Repo(error)) => {
+                tracing::error!(search = id.0, %error, "a snapshot couldn't be stored");
+                self.retry_later(id, &error.to_string(), None).await
+            }
+            Err(PricingError::Trade(error)) => {
+                let limited = match error {
+                    TradeError::RateLimited { retry_after_secs } => Some(retry_after_secs),
+                    _ => None,
+                };
+                self.retry_later(id, &error.to_string(), limited).await
+            }
         }
     }
 
-    async fn retry_later(&self, id: SearchId, error: &TradeError) -> Result<Step, RepoError> {
+    async fn retry_later(
+        &self,
+        id: SearchId,
+        reason: &str,
+        rate_limited_for: Option<u64>,
+    ) -> Result<Step, RepoError> {
         let attempts = {
             let mut failures = self.failures();
             if failures.len() >= MAX_TRACKED_FAILURES {
@@ -238,14 +253,14 @@ impl Scheduler {
         let backoff = BACKOFF_BASE_S
             .saturating_mul(1_u64 << (attempts - 1).min(6))
             .min(BACKOFF_MAX_S);
-        let (retry_in_s, pause) = match error {
-            TradeError::RateLimited { retry_after_secs } => {
-                let wait = (*retry_after_secs).min(BACKOFF_MAX_S);
+        let (retry_in_s, pause) = match rate_limited_for {
+            Some(secs) => {
+                let wait = secs.min(BACKOFF_MAX_S);
                 (backoff.max(wait), Some(Duration::from_secs(wait)))
             }
-            _ => (backoff, None),
+            None => (backoff, None),
         };
-        tracing::warn!(search = id.0, %error, attempts, retry_in_s, "refresh failed; trying again later");
+        tracing::warn!(search = id.0, %reason, attempts, retry_in_s, "refresh failed; trying again later");
         let at = self
             .clock
             .now()
@@ -256,6 +271,27 @@ impl Scheduler {
             retry_in_s,
             pause,
         })
+    }
+
+    /// Log the stretch factor when it changes noticeably, not on every slot.
+    fn note_stretch(&self, stretch: f64) {
+        let before = f64::from_bits(
+            self.stretch_logged
+                .swap(stretch.to_bits(), Ordering::Relaxed),
+        );
+        if (stretch - before).abs() <= 0.01 * before {
+            return;
+        }
+        self.stretch_logged
+            .store(stretch.to_bits(), Ordering::Relaxed);
+        if stretch > 1.0 {
+            tracing::warn!(
+                stretch,
+                "demand exceeds the budget: every interval is stretched"
+            );
+        } else {
+            tracing::info!("demand fits the budget again: intervals are not stretched");
+        }
     }
 
     fn failures(&self) -> std::sync::MutexGuard<'_, HashMap<SearchId, u32>> {

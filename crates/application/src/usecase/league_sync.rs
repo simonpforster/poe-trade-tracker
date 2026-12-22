@@ -76,9 +76,10 @@ impl LeagueSync {
 
         let current: HashSet<String> = match self.scout.current_leagues(realm).await {
             Ok(names) => names.into_iter().collect(),
+            // Without the cross-check a league isn't ended: it is only a missing entry.
             Err(error) => {
-                tracing::info!(realm = realm.as_str(), %error, "rate source league list unavailable");
-                HashSet::new()
+                tracing::warn!(realm = realm.as_str(), %error, "rate source league list unavailable; ending nothing");
+                return Ok(Vec::new());
             }
         };
         let mut ended = Vec::new();

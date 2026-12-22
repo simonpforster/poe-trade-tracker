@@ -389,7 +389,11 @@ async fn the_fill_prices_from_history_and_reranks() {
     assert_eq!(f.median, 30.0);
     assert_eq!(f.cheapest, 7.0);
     assert_eq!(f.base_per_divine, 300.0);
-    assert_eq!(f.listings, [(2, 1.0), (3, 10.0), (1, 300.0)]);
+    assert_eq!(
+        f.listings,
+        [(2, Some(1.0)), (3, Some(10.0)), (1, Some(300.0))]
+    );
+    assert_eq!(f.unconverted, 0);
     // Frozen: not offered again.
     assert_eq!(fill.run().await.unwrap().filled, 0);
 }
@@ -529,4 +533,78 @@ async fn nothing_ends_on_an_empty_list_or_one_the_rate_source_still_calls_curren
     r.lists.scout.lock().unwrap().clear();
     r.sync.run().await.unwrap();
     assert!(ended(&r, "Fate"));
+}
+
+#[tokio::test]
+async fn with_no_stored_rates_the_site_order_rule_applies_exactly() {
+    // Site order: 7 chaos, 8 chaos, 9 chaos, 1 exalted, 2 exalted, then a mirror (6th).
+    let mut rows: Vec<_> = (0..5)
+        .map(|n| {
+            (
+                if n < 3 {
+                    7.0 + f64::from(n)
+                } else {
+                    f64::from(n - 2)
+                },
+                if n < 3 { "chaos" } else { "exalted" },
+                None,
+            )
+        })
+        .collect();
+    rows.push((1.0, "mirror", None));
+    let (fill, snapshots) = filler(
+        StubRateSource::with(Realm::Poe2, 300.0, &[("chaos", 10.0)]),
+        unpriced(&rows),
+    );
+    assert_eq!(fill.run().await.unwrap().filled, 1);
+    let (_, f) = snapshots.filled.lock().unwrap()[0].clone();
+    assert_eq!(f.unconverted, 1);
+    assert_eq!(
+        f.listings.last(),
+        Some(&(6, None)),
+        "unconverted listings go last"
+    );
+    assert_eq!(f.median, 70.0, "5 cheapest: 1, 2, 70, 80, 90");
+}
+
+#[tokio::test]
+async fn an_unrated_listing_among_the_sites_first_five_keeps_the_gap() {
+    let snap = unpriced(&[
+        (1.0, "exalted", None),
+        (1.0, "mirror", None),
+        (2.0, "exalted", None),
+    ]);
+    let (fill, snapshots) = filler(StubRateSource::with(Realm::Poe2, 300.0, &[]), snap);
+    assert_eq!(fill.run().await.unwrap().skipped, 1);
+    assert_eq!(snapshots.filled.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn a_storage_failure_after_the_search_defers_it_too() {
+    let r = rig(90.0);
+    r.searches.add(search(1, 0));
+    r.pricing
+        .script
+        .lock()
+        .unwrap()
+        .push_back(Err(PricingError::Repo(RepoError::Database("busy".into()))));
+    let step = r.scheduler.step().await;
+    assert!(
+        matches!(step, Step::Retry { retry_in_s: 60, .. }),
+        "{step:?}"
+    );
+    assert_eq!(r.scheduler.step().await, Step::Idle);
+}
+
+#[tokio::test]
+async fn nothing_ends_while_the_rate_source_list_is_down() {
+    let r = league_rig();
+    list(&r, Realm::Poe2, &["Fate", "Dawn"]);
+    r.sync.run().await.unwrap();
+    r.clock.set(NOW + 10 * 86_400);
+    list(&r, Realm::Poe2, &["Dawn"]);
+    *r.lists.scout_down.lock().unwrap() = true;
+    let none = r.sync.run().await.unwrap();
+    assert_eq!(none.len(), 0);
+    assert!(!ended(&r, "Fate"));
 }
