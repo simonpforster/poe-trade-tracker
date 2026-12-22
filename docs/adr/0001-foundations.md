@@ -45,7 +45,7 @@ A search is identified by its query, not by its URL. Registration does this:
 1. Take the id from the link (or accept a query object directly, see "PoE1 search ids").
 2. Decode it (base64url, gunzip, capped at 64 KiB, must be a JSON object; poe-queue ADR 0012).
 3. Normalise: set `status` to `securable`, drop `sort`, sort all object keys recursively. Array order is kept, because it can matter (stat groups).
-4. Hash `realm + league + canonical JSON` with SHA-256. The hash is the search's public id.
+4. Hash `realm \0 league \0 canon_version \0 canonical JSON` with SHA-256 (NUL-separated, so the fields can't run together). The first 16 bytes, in hex, are the search's public id; the full hash is stored but not exposed.
 5. Store the canonical query once.
 
 Different URLs for the same search (`/live`, a query string, a differently ordered key, a `sort` change) collapse to one tracked search. Registering it again is a no-op that returns the existing search.
@@ -56,7 +56,7 @@ Leagues are matched case-sensitively as the site spells them, after percent-deco
 
 ### 6. Raw listings are kept
 
-Each snapshot keeps **at least the 10 cheapest** listings (one fetch page): amount and currency as listed, listing id, indexed (listed) time, item id and the **seller account name**. Prices are stored as listed and converted when read (ADR 0002), so old points can be re-priced when rates improve.
+Each snapshot keeps **at least the 10 cheapest** listings (one fetch page): amount and currency as listed, listing id, indexed (listed) time, item id and the **seller account name**. Prices are stored as listed and converted when read (ADR 0002), so a better rate source can be applied to old points under a new rates version.
 
 Seller names are stored, "just in case", but they are **kept out of the public API and out of the dumps** unless the owner decides otherwise. Republishing sellers in bulk is a GDPR and ToS concern, and a seller name is personal data. Storing them still needs a retention rule; that is **Open**: propose deleting the seller column from listings older than a league's end plus 90 days, or never, owner to decide.
 
