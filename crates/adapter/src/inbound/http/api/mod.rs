@@ -31,6 +31,8 @@ use poe_trade_tracker_application::usecase::pricing::PriceSearch;
 use crate::config::ApiConfig;
 use error::{ApiError, Kind};
 
+pub(crate) use dto::{Unit, hex};
+pub(crate) use extract::parse_id;
 pub use openapi::{API_VERSION, spec_json};
 pub use searches::{RegisterError, register_search};
 

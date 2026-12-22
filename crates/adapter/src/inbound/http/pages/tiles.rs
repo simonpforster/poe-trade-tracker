@@ -11,9 +11,8 @@ use poe_trade_tracker_application::port::snapshot_repo::LatestSnapshot;
 use poe_trade_tracker_domain::snapshot::{Outcome, Resolution};
 use poe_trade_tracker_domain::state::SearchState;
 
-use super::common::{
-    Cache, MAX_TILES, PageError, PagesState, Unit, chart_points, hex, page, parse_id,
-};
+use super::common::{Cache, MAX_TILES, PageError, PagesState, Unit, chart_points, hex, page};
+use crate::inbound::http::api::parse_id;
 use crate::inbound::http::chart::{Point, Series, Spec, TimeRange, change_pct, price, sparkline};
 
 const DAY: i64 = 86_400;
@@ -177,7 +176,7 @@ pub async fn fragment(
             continue;
         }
         // A stale entry in the visitor's list must not block the others.
-        let Some(id) = parse_id(text) else {
+        let Ok(id) = parse_id(text) else {
             continue;
         };
         if !ids.contains(&id) {

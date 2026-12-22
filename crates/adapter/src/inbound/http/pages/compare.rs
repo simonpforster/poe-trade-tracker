@@ -9,9 +9,10 @@ use poe_trade_tracker_application::port::league_repo::LeagueRecord;
 use poe_trade_tracker_application::port::search_repo::SearchRecord;
 
 use super::common::{
-    Cache, Choice, PageError, PagesState, Range, Unit, Window, chart_points, hex, page, parse_id,
+    Cache, Choice, PageError, PagesState, Range, Unit, Window, chart_points, hex, page,
     range_choices, realm_name, suffix_ids, unit_choices,
 };
+use crate::inbound::http::api::parse_id;
 use crate::inbound::http::chart::{MAX_COMPARED, Series, Spec, compare};
 
 #[derive(serde::Deserialize)]
@@ -48,7 +49,7 @@ pub async fn compare_page(
     let mut unit = Unit::parse(params.unit.as_deref())?;
     let mut ids = Vec::new();
     for text in params.ids.as_deref().unwrap_or("").split(',') {
-        let id = parse_id(text).ok_or_else(|| {
+        let id = parse_id(text).map_err(|_| {
             PageError::BadRequest("ids are 32 hex characters, comma separated".into())
         })?;
         if !ids.contains(&id) {
@@ -104,7 +105,7 @@ pub async fn compare_page(
     };
     let narrow = Spec::compact(label, time);
 
-    let joined = ids.iter().map(hex).collect::<Vec<_>>().join(",");
+    let joined = ids.iter().map(|id| hex(id)).collect::<Vec<_>>().join(",");
     let href = |range: Range, unit: Unit| {
         format!(
             "/compare?ids={joined}&range={}&unit={}",

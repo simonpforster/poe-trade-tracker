@@ -14,12 +14,13 @@ use poe_trade_tracker_application::port::demand::ClientKey;
 use poe_trade_tracker_application::port::league_repo::LeagueRecord;
 use poe_trade_tracker_application::port::search_repo::SearchRecord;
 use poe_trade_tracker_domain::Realm;
-use poe_trade_tracker_domain::search::PUBLIC_ID_BYTES;
 use poe_trade_tracker_domain::snapshot::{HistoryPoint, Outcome, Resolution};
 use poe_trade_tracker_domain::state::SearchState;
 
 use crate::inbound::http::api::ApiState;
 use crate::inbound::http::chart::{self, Point};
+
+pub(crate) use crate::inbound::http::api::{Unit, hex};
 
 /// The most searches a tile list or a compare page shows.
 pub const MAX_TILES: usize = 24;
@@ -191,37 +192,6 @@ pub fn count_view(state: &PagesState, record: &SearchRecord, client: ClientKey) 
     state.demand.record_view(record.id, client);
 }
 
-pub fn hex(id: &[u8; PUBLIC_ID_BYTES]) -> String {
-    use std::fmt::Write as _;
-    id.iter().fold(String::new(), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
-}
-
-/// 32 lowercase hex characters.
-pub fn parse_id(text: &str) -> Option<[u8; PUBLIC_ID_BYTES]> {
-    if text.len() != PUBLIC_ID_BYTES * 2 {
-        return None;
-    }
-    let mut id = [0u8; PUBLIC_ID_BYTES];
-    for (byte, pair) in id.iter_mut().zip(text.as_bytes().chunks(2)) {
-        let digit = |b: u8| match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            _ => None,
-        };
-        *byte = digit(pair[0])? << 4 | digit(pair[1])?;
-    }
-    Some(id)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Unit {
-    Base,
-    Divine,
-}
-
 impl Unit {
     pub fn parse(text: Option<&str>) -> Result<Self, PageError> {
         match text {
@@ -243,16 +213,6 @@ impl Unit {
             (Self::Divine, _) => "div",
             (Self::Base, Realm::Poe1) => "chaos",
             (Self::Base, Realm::Poe2) => "ex",
-        }
-    }
-
-    /// A base-currency price in this unit, with the divine rate frozen with it.
-    pub fn value(self, base: Option<f64>, per_divine: Option<f64>) -> Option<f64> {
-        match self {
-            Self::Base => base,
-            Self::Divine => base
-                .zip(per_divine.filter(|r| *r > 0.0))
-                .map(|(price, rate)| price / rate),
         }
     }
 }
@@ -367,7 +327,7 @@ pub fn chart_points(history: &[HistoryPoint], unit: Unit) -> Vec<Point> {
     history
         .iter()
         .map(|h| {
-            let convert = |v: Option<f64>| unit.value(v, h.base_per_divine);
+            let convert = |v: Option<f64>| unit.convert(v, h.base_per_divine);
             Point {
                 t: h.t,
                 median: convert(h.median),
