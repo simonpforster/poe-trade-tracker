@@ -791,11 +791,21 @@ async fn hex_listing_ids_are_stored_as_32_bytes_and_read_back() {
         .collect();
     assert_eq!(read, [hex, odd]);
 
-    // A 32-byte id that isn't hex would read back as decoded hex, so it is refused.
-    let clash = vec![listing_to_store("0123456789abcdefghijklmnopqrstuv")];
-    let refused = f.snapshots.append(&stored(id, T0 + 1, clash), next).await;
-    assert!(matches!(refused, Err(RepoError::Invalid(_))));
-    assert_eq!(count(&f.pool, "snapshots").await, 1);
+    // A 32-byte id that isn't hex would read back as decoded hex: its row is dropped, the rest kept.
+    let clash = vec![
+        listing_to_store("0123456789abcdefghijklmnopqrstuv"),
+        listing_to_store("kept"),
+    ];
+    f.snapshots
+        .append(&stored(id, T0 + 1, clash), next)
+        .await
+        .unwrap();
+    let read = f.snapshots.latest_listings(id).await.unwrap();
+    let shown: Vec<_> = read
+        .iter()
+        .map(|l| (l.rank, l.listing_id.as_str()))
+        .collect();
+    assert_eq!(shown, [(1, "kept")]);
     let uppercase = vec![listing_to_store(&hex.to_uppercase())];
     f.snapshots
         .append(&stored(id, T0 + 2, uppercase), next)

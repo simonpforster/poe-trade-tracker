@@ -168,11 +168,18 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         snapshot: &SnapshotToStore,
         update: SearchUpdate,
     ) -> Result<SnapshotId, RepoError> {
-        let keys = snapshot
+        // An id that can't be stored drops its row; the snapshot's other rows are kept.
+        let kept: Vec<(&ListingToStore, Vec<u8>)> = snapshot
             .listings
             .iter()
-            .map(|l| encode_listing_id(&l.listing_id))
-            .collect::<Result<Vec<_>, _>>()?;
+            .filter_map(|l| match encode_listing_id(&l.listing_id) {
+                Ok(key) => Some((l, key)),
+                Err(error) => {
+                    tracing::warn!(%error, search = snapshot.search.0, "dropping a listing from a snapshot");
+                    None
+                }
+            })
+            .collect();
         let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO snapshots
@@ -200,7 +207,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
             }
         })?;
 
-        for (index, (listing, key)) in snapshot.listings.iter().zip(&keys).enumerate() {
+        for (index, (listing, key)) in kept.iter().enumerate() {
             let seller_id = match &listing.seller {
                 Some(seller) => Some(seller_row(&mut tx, &seller.0).await?),
                 None => None,

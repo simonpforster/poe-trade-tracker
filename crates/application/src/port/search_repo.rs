@@ -115,6 +115,8 @@ pub trait SearchRepository: Send + Sync {
     ) -> Result<Option<SearchRecord>, RepoError>;
 
     /// Pending and active searches due at `now`, the longest overdue first.
+    /// A stored search that can't be rebuilt is logged and left out (and moved a day
+    /// out), so a page shorter than `limit` doesn't mean nothing else is due.
     async fn next_due(&self, now: i64, limit: u32) -> Result<Vec<DueSearch>, RepoError>;
 
     /// One league's searches, `limit` (at most [`MAX_PAGE`]) at a time.

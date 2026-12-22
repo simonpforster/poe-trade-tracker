@@ -191,21 +191,28 @@ impl SearchRepository for SqliteSearchRepository {
             .await
             .map_err(|e| db_err(&e))?;
         let mut due = Vec::with_capacity(rows.len());
+        let mut bad = 0_u32;
         for row in &rows {
             match row.due() {
                 Ok(search) => due.push(search),
                 Err(error) => {
                     // One unreadable row must not stall the rest. Push it a day out so
                     // it doesn't fill every pass; it stays for someone to look at.
-                    tracing::warn!(search = row.id, %error, "skipping a stored search that can't be run");
-                    sqlx::query("UPDATE searches SET next_due = ? WHERE id = ?")
+                    bad += 1;
+                    tracing::error!(search = row.id, %error, "a stored search can't be run");
+                    let moved = sqlx::query("UPDATE searches SET next_due = ? WHERE id = ?")
                         .bind(now.saturating_add(86_400))
                         .bind(row.id)
                         .execute(&self.pool)
-                        .await
-                        .map_err(|e| db_err(&e))?;
+                        .await;
+                    if let Err(error) = moved {
+                        tracing::error!(search = row.id, %error, "couldn't move a bad search aside");
+                    }
                 }
             }
+        }
+        if bad > 0 {
+            tracing::error!(bad, good = due.len(), "stored searches skipped this pass");
         }
         Ok(due)
     }
