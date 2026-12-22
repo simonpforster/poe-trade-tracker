@@ -1,0 +1,112 @@
+//! Number helpers. Pedantic clippy forbids lossy `as` casts, so conversions live here.
+
+pub fn f(n: i64) -> f64 {
+    f64::from(i32::try_from(n).unwrap_or(if n < 0 { i32::MIN } else { i32::MAX }))
+}
+
+pub fn fu(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// One decimal keeps coordinates short.
+pub fn r1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+pub fn median(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    Some(if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        f64::midpoint(values[mid - 1], values[mid])
+    })
+}
+
+pub fn trim(v: f64, decimals: usize) -> String {
+    let s = format!("{v:.decimals$}");
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        s
+    }
+}
+
+/// A price for prose: three or so significant figures.
+pub fn price(v: f64) -> String {
+    let a = v.abs();
+    let decimals = if a >= 100.0 {
+        0
+    } else if a >= 10.0 {
+        1
+    } else if a >= 1.0 {
+        2
+    } else {
+        3
+    };
+    trim(v, decimals)
+}
+
+/// An axis label: `step` fixes the decimals so every tick looks alike.
+pub fn tick_label(v: f64, step: f64) -> String {
+    if v.abs() >= 10_000.0 {
+        return format!("{}k", trim(v / 1000.0, 1));
+    }
+    let decimals = if step >= 1.0 {
+        0
+    } else {
+        // step is 1, 2 or 5 times a power of ten, so this is exact enough.
+        let mut d = 0;
+        let mut s = step;
+        while s < 0.999 && d < 6 {
+            s *= 10.0;
+            d += 1;
+        }
+        d
+    };
+    trim(v, decimals)
+}
+
+pub fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_of_odd_and_even() {
+        assert_eq!(median(&mut [3.0, 1.0, 2.0]), Some(2.0));
+        assert_eq!(median(&mut [4.0, 1.0, 2.0, 3.0]), Some(2.5));
+        assert_eq!(median(&mut []), None);
+    }
+
+    #[test]
+    fn prices_read_naturally() {
+        assert_eq!(price(312.4), "312");
+        assert_eq!(price(12.5), "12.5");
+        assert_eq!(price(3.0), "3");
+        assert_eq!(price(0.0456), "0.046");
+    }
+
+    #[test]
+    fn tick_labels_share_decimals() {
+        assert_eq!(tick_label(250.0, 50.0), "250");
+        assert_eq!(tick_label(0.5, 0.5), "0.5");
+        assert_eq!(tick_label(1.0, 0.5), "1");
+        assert_eq!(tick_label(0.25, 0.05), "0.25");
+        assert_eq!(tick_label(12_500.0, 2500.0), "12.5k");
+    }
+
+    #[test]
+    fn escapes_markup() {
+        assert_eq!(esc("a<b & \"c\""), "a&lt;b &amp; &quot;c&quot;");
+    }
+}

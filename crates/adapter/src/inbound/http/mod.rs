@@ -1,3 +1,4 @@
+pub mod chart;
 mod pages;
 
 use axum::Router;
@@ -8,6 +9,7 @@ use sqlx::SqlitePool;
 pub fn router(pool: SqlitePool) -> Router {
     Router::new()
         .route("/", get(pages::home))
+        .route("/charts/demo", get(chart::demo::page))
         .route("/healthz", get(healthz))
         .with_state(pool)
 }

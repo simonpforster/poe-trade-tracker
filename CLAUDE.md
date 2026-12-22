@@ -29,6 +29,7 @@ Dependencies always point inward: adapter → application → domain. Add the pa
 - `crates/adapter/src/config.rs` — settings from the environment (`HOST`, `PORT`, `DATABASE_PATH`, `POE2SCOUT_URL`, `RATES_REFRESH_SECS`, `TRADE_URL`, `TRADE_CONTACT`, `TRADE_MIN_INTERVAL`, `TRADE_RATE_MARGIN`, `TRADE_QUEUE_SIZE`; `RUST_LOG` is read by the log filter). Keep `.env.example` in step with `SETTINGS`
 - `crates/adapter/src/lib.rs` — `build_app` returns `App { router, rates, trade }`; `App::shutdown()` stops the rate refresh and the trade queue task
 - `crates/adapter/src/inbound/http/` — router (`mod.rs`: `GET /healthz`, `GET /`) and page handlers
+- `crates/adapter/src/inbound/http/chart/` — pure SVG chart rendering from plain `Point`/`Series` input: `line` (median, band, gaps, none-listed shading, expiry marker, axes, supply strip), `sparkline`, `compare` (2–5 series + legend), `describe` (text alternative), `thin` (bucket medians), `time_ticks`/`nice_ticks`. Colours are CSS classes `c-*` styled in `templates/base.html` (tokens `--c1`..`--c5` for series). `demo.rs` serves `GET /charts/demo` on fixtures. Golden SVGs live in `chart/golden/`; regenerate with `UPDATE_GOLDEN=1 cargo test -p poe-trade-tracker-adapter --lib` and review the diff
 - `crates/adapter/tests/` — Integration tests: real server + SQLite per test, over HTTP
 - `templates/base.html` — Base template with inline CSS and theme script; pages in `templates/pages/`
 - `migrations/` — SQLite migrations (run automatically on startup)
