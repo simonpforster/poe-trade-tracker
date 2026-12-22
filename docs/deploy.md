@@ -79,8 +79,11 @@ generation and needs free disk of up to the database's size, so do it only in a 
   current:** they change rarely, but a missing range makes the app see Cloudflare's address instead of the visitor's
   (everybody shares one per-IP limit). The file's copy is from 2026-12-22.
 - Job switches and intervals: `SCHEDULER_ENABLED`, `DEMAND_FLUSH_*`, `NO_RATES_FILL_*`, `LEAGUE_SYNC_*`. All on in the example.
-- If a reverse proxy or tunnel on the same host sits between Cloudflare and the app, the connection comes
-  from that proxy, so add its address to `TRUSTED_PROXIES` and make sure it passes `CF-Connecting-IP` through.
+- **The shipped default fits only a setup where Cloudflare's addresses reach the app directly** (`BIND_ADDRESS=0.0.0.0`,
+  firewall limited to Cloudflare). With a reverse proxy or tunnel on the same host, the connection comes from that proxy
+  (the Docker bridge gateway, often `172.x.0.1`, or `127.0.0.1`), which isn't trusted, so `CF-Connecting-IP` is ignored
+  and every visitor shares one per-IP limit. Add the address the app sees to `TRUSTED_PROXIES` (check with the app's
+  debug logs or `docker network inspect`) and make sure the proxy passes `CF-Connecting-IP` through.
 
 ## 4. Cloudflare in front
 
@@ -114,7 +117,8 @@ Proxy (orange cloud) the hostname to the VPS, then:
 
 ### What to monitor
 
-- `docker compose ps`: all of `litestream` and `app` running, `app` *healthy*. Health is `GET /healthz` (a database
+- `docker compose ps`: all of `litestream` and `app` running (**a crash-looping `litestream` leaves the app healthy
+  and unreplicated**: no backup until it is fixed), `app` *healthy*. Health is `GET /healthz` (a database
   read), run inside the container every 30 s.
 - **Replication lag** (the alert is deferred, so check by hand or script): the litestream logs show sync errors,
   and `docker compose exec litestream litestream ltx -config /etc/litestream.yml /app/data/poe-trade-tracker.db`
@@ -136,7 +140,7 @@ and one file. Reserve about 3× the database for the WAL, Litestream's local sta
 ### Logs
 
 ```bash
-docker compose logs -f app            # RUST_LOG, e.g. RUST_LOG=info,poe_trade_tracker_adapter=debug in .env.prod
+docker compose logs -f app            # level set by RUST_LOG in .env.prod (apply with `up -d`)
 docker compose logs --since 1h litestream restore
 ```
 
@@ -148,7 +152,7 @@ Docker keeps logs with its `json-file` driver and no rotation by default: set
 ```bash
 $EDITOR deploy/.env.prod          # APP_VERSION=<new version>; check the Cloudflare ranges and release notes
 docker compose pull
-docker compose up -d              # recreates only what changed; migrations run on start-up
+docker compose up -d              # also needed after any .env.prod change: restart does not re-read it; recreates only what changed; migrations run on start-up
 ```
 
 Migrations are forward only: to go back, restore a backup (below), don't just run an older image.
@@ -172,7 +176,7 @@ the same `up -d` as the first deployment. `restore` finds no database and a repl
 
 ```bash
 docker compose stop app litestream
-docker compose run --rm --no-deps --entrypoint sh restore -c 'rm -f /app/data/poe-trade-tracker.db*; exec /restore.sh'
+docker compose run --rm --no-deps --entrypoint sh restore -c 'rm -rf /app/data/poe-trade-tracker.db* /app/data/.poe-trade-tracker.db-litestream; exec /restore.sh'
 docker compose up -d
 ```
 

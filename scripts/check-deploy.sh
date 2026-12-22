@@ -9,8 +9,12 @@ litestream_image=$(sed -n 's/^ *image: \(litestream\/litestream:.*\)$/\1/p' depl
 [ -n "$litestream_image" ] || { echo "no pinned litestream image in deploy/docker-compose.prod.yml" >&2; exit 1; }
 case "$litestream_image" in *@sha256:*) ;; *) echo "litestream image is not pinned by digest" >&2; exit 1 ;; esac
 
-for key in $(grep -oE '^[A-Z][A-Z0-9_]*=' .env.example | tr -d = | grep -vxE 'DATABASE_PATH|HOST|PORT'); do
+for key in $(grep -oE "^#? ?[A-Z][A-Z0-9_]*=" .env.example | tr -d "#= " | grep -vxE "DATABASE_PATH|HOST|PORT"); do
   grep -q "^$key=" deploy/.env.prod.example || { echo "$key is in .env.example but not deploy/.env.prod.example" >&2; exit 1; }
+done
+
+for var in $(grep -oE '\$\{[A-Z0-9_]+\}' deploy/litestream.yml | tr -d '${}'); do
+  grep -q "^$var=" deploy/.env.r2.example || { echo "$var is used by litestream.yml but not in deploy/.env.r2.example" >&2; exit 1; }
 done
 
 dir=$(mktemp -d)
