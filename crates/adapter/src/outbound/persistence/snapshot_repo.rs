@@ -10,11 +10,9 @@ use poe_trade_tracker_application::port::snapshot_repo::{
     FilledSnapshot, LatestSnapshot, ListingToStore, MAX_BATCH, SearchUpdate, SnapshotId,
     SnapshotRepository, SnapshotToStore, StoredListing, UnpricedSnapshot,
 };
-use poe_trade_tracker_domain::Realm;
-use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::snapshot::{HistoryPoint, Outcome, Resolution, SnapshotPoint, thin};
 
-use super::{corrupt, db_err, to_u32};
+use super::{DbResult, corrupt, realm_and_league, to_u32};
 
 pub struct SqliteSnapshotRepository {
     pool: SqlitePool,
@@ -32,10 +30,14 @@ pub(super) const HISTORY_SQL: &str = "SELECT id, taken_at, outcome, total, media
     base_per_divine, unconverted FROM snapshots
     WHERE search_id = ? AND taken_at >= ? AND taken_at < ? ORDER BY taken_at";
 
+fn placeholders(count: usize) -> String {
+    vec!["?"; count].join(",")
+}
+
 /// Several searches' snapshots in a time range: `search_id IN (?s)`, so the unique key
 /// serves each search as a range seek.
 pub(super) fn history_many_sql(count: usize) -> String {
-    let marks = vec!["?"; count].join(",");
+    let marks = placeholders(count);
     format!(
         "SELECT search_id, id, taken_at, outcome, total, median, cheapest,
                 base_per_divine, unconverted FROM snapshots
@@ -47,10 +49,7 @@ pub(super) fn history_many_sql(count: usize) -> String {
 /// The newest snapshot of each of the searches in `?`s: a seek per search on
 /// the unique key, not a scan of its history.
 pub(super) fn latest_sql(count: usize) -> String {
-    let mut marks = String::new();
-    for n in 0..count {
-        let _ = write!(marks, "{}?", if n == 0 { "" } else { "," });
-    }
+    let marks = placeholders(count);
     format!(
         "SELECT sn.search_id, sn.id, sn.taken_at, sn.outcome, sn.total, sn.median, sn.cheapest,
                 sn.base_per_divine, sn.unconverted
@@ -88,6 +87,16 @@ fn encode_listing_id(id: &str) -> Result<Vec<u8>, RepoError> {
     Ok(bytes.to_vec())
 }
 
+/// Whether a batch has nothing to read; an error when it is over [`MAX_BATCH`].
+fn batch_is_empty(searches: &[SearchId]) -> Result<bool, RepoError> {
+    if searches.len() > MAX_BATCH {
+        return Err(RepoError::Invalid(format!(
+            "at most {MAX_BATCH} searches at a time"
+        )));
+    }
+    Ok(searches.is_empty())
+}
+
 fn decode_listing_id(stored: &[u8]) -> Option<String> {
     if stored.len() == 32 {
         return Some(stored.iter().fold(String::new(), |mut out, b| {
@@ -103,12 +112,12 @@ async fn seller_row(tx: &mut SqliteConnection, account: &str) -> Result<i64, Rep
         .bind(account)
         .execute(&mut *tx)
         .await
-        .map_err(|e| db_err(&e))?;
+        .db()?;
     sqlx::query_scalar("SELECT id FROM sellers WHERE account = ?")
         .bind(account)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| db_err(&e))
+        .db()
 }
 
 /// The listing's row, created if new. A known listing is only written when it
@@ -132,12 +141,41 @@ async fn listing_row(
     .bind(listing.listed_at)
     .execute(&mut *tx)
     .await
-    .map_err(|e| db_err(&e))?;
+    .db()?;
     sqlx::query_scalar("SELECT id FROM listings WHERE listing_id = ?")
         .bind(key)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| db_err(&e))
+        .db()
+}
+
+/// One row of `snapshot_listings`, to insert.
+struct SnapshotListing<'a> {
+    snapshot_id: i64,
+    rank: usize,
+    listing_ref: i64,
+    amount: f64,
+    currency: &'a str,
+    rate: Option<f64>,
+}
+
+impl SnapshotListing<'_> {
+    async fn insert(&self, tx: &mut SqliteConnection) -> Result<(), RepoError> {
+        sqlx::query(
+            "INSERT INTO snapshot_listings (snapshot_id, rank, listing_ref, amount, currency, rate)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(self.snapshot_id)
+        .bind(i64::try_from(self.rank).unwrap_or(i64::MAX))
+        .bind(self.listing_ref)
+        .bind(self.amount)
+        .bind(self.currency)
+        .bind(self.rate)
+        .execute(tx)
+        .await
+        .db()?;
+        Ok(())
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -153,8 +191,16 @@ struct PointRow {
 }
 
 impl PointRow {
-    fn outcome(&self) -> Result<Outcome, RepoError> {
-        Outcome::parse(&self.outcome).ok_or_else(|| corrupt("outcome", &self.outcome))
+    fn point(&self) -> Result<SnapshotPoint, RepoError> {
+        Ok(SnapshotPoint {
+            taken_at: self.taken_at,
+            outcome: Outcome::parse(&self.outcome)
+                .ok_or_else(|| corrupt("outcome", &self.outcome))?,
+            total: to_u32("total", self.total)?,
+            median: self.median,
+            cheapest: self.cheapest,
+            base_per_divine: self.base_per_divine,
+        })
     }
 }
 
@@ -173,6 +219,20 @@ struct ListingRow {
     amount: f64,
     currency: String,
     rate: Option<f64>,
+}
+
+impl ListingRow {
+    fn stored(self) -> Result<StoredListing, RepoError> {
+        Ok(StoredListing {
+            rank: to_u32("rank", self.rank)?,
+            listing_id: decode_listing_id(&self.listing_id)
+                .ok_or_else(|| corrupt("listing id", self.rank))?,
+            listed_at: self.listed_at,
+            amount: self.amount,
+            currency: self.currency,
+            rate: self.rate,
+        })
+    }
 }
 
 /// `no_rates` snapshots by age, with where they were taken.
@@ -198,24 +258,15 @@ impl SqliteSnapshotRepository {
         .bind(row.id)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| db_err(&e))?
+        .db()?
         .into_iter()
-        .map(|l| {
-            Ok(StoredListing {
-                rank: to_u32("rank", l.rank)?,
-                listing_id: decode_listing_id(&l.listing_id)
-                    .ok_or_else(|| corrupt("listing id", l.rank))?,
-                listed_at: l.listed_at,
-                amount: l.amount,
-                currency: l.currency,
-                rate: l.rate,
-            })
-        })
-        .collect::<Result<Vec<_>, RepoError>>()?;
+        .map(ListingRow::stored)
+        .collect::<Result<Vec<_>, _>>()?;
+        let (realm, league) = realm_and_league(&row.realm, &row.name)?;
         Ok(UnpricedSnapshot {
             id: SnapshotId(row.id),
-            realm: Realm::parse(&row.realm).ok_or_else(|| corrupt("realm", &row.realm))?,
-            league: League::new(&row.name).map_err(|_| corrupt("league", &row.name))?,
+            realm,
+            league,
             taken_at: row.taken_at,
             listings,
         })
@@ -241,7 +292,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
                 }
             })
             .collect();
-        let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
+        let mut tx = self.pool.begin().await.db()?;
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO snapshots
                  (search_id, taken_at, outcome, total, median, cheapest, base_per_divine, unconverted)
@@ -264,7 +315,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
                     snapshot.search.0, snapshot.taken_at
                 ))
             } else {
-                db_err(&e)
+                RepoError::Database(e.to_string())
             }
         })?;
 
@@ -274,19 +325,15 @@ impl SnapshotRepository for SqliteSnapshotRepository {
                 None => None,
             };
             let listing_ref = listing_row(&mut tx, listing, key, seller_id).await?;
-            sqlx::query(
-                "INSERT INTO snapshot_listings (snapshot_id, rank, listing_ref, amount, currency, rate)
-                 VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(id)
-            .bind(i64::try_from(index + 1).unwrap_or(i64::MAX))
-            .bind(listing_ref)
-            .bind(listing.amount)
-            .bind(&listing.currency)
-            .bind(listing.rate)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| db_err(&e))?;
+            let row = SnapshotListing {
+                snapshot_id: id,
+                rank: index + 1,
+                listing_ref,
+                amount: listing.amount,
+                currency: &listing.currency,
+                rate: listing.rate,
+            };
+            row.insert(&mut tx).await?;
         }
 
         // Only pending moves to the given state (and any search to expired). A search
@@ -304,11 +351,11 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         .bind(snapshot.search.0)
         .execute(&mut *tx)
         .await
-        .map_err(|e| db_err(&e))?;
+        .db()?;
         if updated.rows_affected() != 1 {
             return Err(corrupt("no such search", snapshot.search.0));
         }
-        tx.commit().await.map_err(|e| db_err(&e))?;
+        tx.commit().await.db()?;
         Ok(SnapshotId(id))
     }
 
@@ -325,20 +372,11 @@ impl SnapshotRepository for SqliteSnapshotRepository {
             .bind(to)
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| db_err(&e))?;
+            .db()?;
         let points = rows
             .iter()
-            .map(|row| {
-                Ok(SnapshotPoint {
-                    taken_at: row.taken_at,
-                    outcome: row.outcome()?,
-                    total: to_u32("total", row.total)?,
-                    median: row.median,
-                    cheapest: row.cheapest,
-                    base_per_divine: row.base_per_divine,
-                })
-            })
-            .collect::<Result<Vec<_>, RepoError>>()?;
+            .map(PointRow::point)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(thin(&points, resolution))
     }
 
@@ -349,12 +387,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         to: i64,
         resolution: Resolution,
     ) -> Result<HashMap<SearchId, Vec<HistoryPoint>>, RepoError> {
-        if searches.len() > MAX_BATCH {
-            return Err(RepoError::Invalid(format!(
-                "at most {MAX_BATCH} searches at a time"
-            )));
-        }
-        if searches.is_empty() {
+        if batch_is_empty(searches)? {
             return Ok(HashMap::new());
         }
         // Only `?` marks are interpolated; the ids are bound.
@@ -363,25 +396,13 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         for id in searches {
             query = query.bind(id.0);
         }
-        let rows = query
-            .bind(from)
-            .bind(to)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| db_err(&e))?;
+        let rows = query.bind(from).bind(to).fetch_all(&self.pool).await.db()?;
         let mut grouped: HashMap<SearchId, Vec<SnapshotPoint>> = HashMap::new();
         for row in &rows {
             grouped
                 .entry(SearchId(row.search_id))
                 .or_default()
-                .push(SnapshotPoint {
-                    taken_at: row.point.taken_at,
-                    outcome: row.point.outcome()?,
-                    total: to_u32("total", row.point.total)?,
-                    median: row.point.median,
-                    cheapest: row.point.cheapest,
-                    base_per_divine: row.point.base_per_divine,
-                });
+                .push(row.point.point()?);
         }
         Ok(grouped
             .into_iter()
@@ -393,12 +414,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         &self,
         searches: &[SearchId],
     ) -> Result<HashMap<SearchId, LatestSnapshot>, RepoError> {
-        if searches.len() > MAX_BATCH {
-            return Err(RepoError::Invalid(format!(
-                "at most {MAX_BATCH} searches at a time"
-            )));
-        }
-        if searches.is_empty() {
+        if batch_is_empty(searches)? {
             return Ok(HashMap::new());
         }
         // Only `?` marks are interpolated; the ids are bound.
@@ -410,17 +426,18 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         query
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| db_err(&e))?
+            .db()?
             .into_iter()
             .map(|row| {
+                let point = row.point.point()?;
                 let latest = LatestSnapshot {
                     id: SnapshotId(row.point.id),
-                    taken_at: row.point.taken_at,
-                    outcome: row.point.outcome()?,
-                    total: to_u32("total", row.point.total)?,
-                    median: row.point.median,
-                    cheapest: row.point.cheapest,
-                    base_per_divine: row.point.base_per_divine,
+                    taken_at: point.taken_at,
+                    outcome: point.outcome,
+                    total: point.total,
+                    median: point.median,
+                    cheapest: point.cheapest,
+                    base_per_divine: point.base_per_divine,
                     unconverted: to_u32("unconverted", row.point.unconverted)?,
                 };
                 Ok((SearchId(row.search_id), latest))
@@ -440,19 +457,9 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         .bind(search.0)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| db_err(&e))?
+        .db()?
         .into_iter()
-        .map(|row| {
-            Ok(StoredListing {
-                rank: to_u32("rank", row.rank)?,
-                listing_id: decode_listing_id(&row.listing_id)
-                    .ok_or_else(|| corrupt("listing id", row.rank))?,
-                listed_at: row.listed_at,
-                amount: row.amount,
-                currency: row.currency,
-                rate: row.rate,
-            })
-        })
+        .map(ListingRow::stored)
         .collect()
     }
 
@@ -462,7 +469,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
             .bind(i64::from(limit))
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| db_err(&e))?;
+            .db()?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             // One unreadable row must not stall the ones behind it.
@@ -475,7 +482,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
     }
 
     async fn fill(&self, id: SnapshotId, filled: &FilledSnapshot) -> Result<bool, RepoError> {
-        let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
+        let mut tx = self.pool.begin().await.db()?;
         let updated = sqlx::query(
             "UPDATE snapshots SET outcome = 'priced', median = ?, cheapest = ?,
                  base_per_divine = ?, unconverted = ?
@@ -488,7 +495,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         .bind(id.0)
         .execute(&mut *tx)
         .await
-        .map_err(|e| db_err(&e))?;
+        .db()?;
         if updated.rows_affected() == 0 {
             return Ok(false);
         }
@@ -498,33 +505,29 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         .bind(id.0)
         .fetch_all(&mut *tx)
         .await
-        .map_err(|e| db_err(&e))?;
+        .db()?;
         sqlx::query("DELETE FROM snapshot_listings WHERE snapshot_id = ?")
             .bind(id.0)
             .execute(&mut *tx)
             .await
-            .map_err(|e| db_err(&e))?;
+            .db()?;
         for (index, (old_rank, rate)) in filled.listings.iter().enumerate() {
             let Some((_, listing_ref, amount, currency)) =
                 old.iter().find(|(rank, ..)| *rank == i64::from(*old_rank))
             else {
                 return Err(corrupt("no such listing rank", old_rank));
             };
-            sqlx::query(
-                "INSERT INTO snapshot_listings (snapshot_id, rank, listing_ref, amount, currency, rate)
-                 VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(id.0)
-            .bind(i64::try_from(index + 1).unwrap_or(i64::MAX))
-            .bind(listing_ref)
-            .bind(amount)
-            .bind(currency)
-            .bind(rate)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| db_err(&e))?;
+            let row = SnapshotListing {
+                snapshot_id: id.0,
+                rank: index + 1,
+                listing_ref: *listing_ref,
+                amount: *amount,
+                currency,
+                rate: *rate,
+            };
+            row.insert(&mut tx).await?;
         }
-        tx.commit().await.map_err(|e| db_err(&e))?;
+        tx.commit().await.db()?;
         Ok(true)
     }
 }
