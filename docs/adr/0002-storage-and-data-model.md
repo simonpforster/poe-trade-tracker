@@ -178,6 +178,23 @@ Notes:
 | **Bulk export** | A league's rows streamed to Parquet by a job that runs after the league ends (and for a current league, as a nightly snapshot of closed days if the owner wants it), without sellers. Read-only transaction on the live file; never blocks the writer under WAL. |
 | **Demand counters** | Views are noted in memory as distinct clients per search per day and flushed in a batch every minute into `search_demand`, `last_view` and `demand_score` (definition in ADR 0003), so a read never causes a write transaction. Losing the day's in-memory set on a crash undercounts, which is fine. |
 
+### As built
+
+Where the first build differs from the proposal above:
+
+- `snapshots (search_id, taken_at)` is a named unique index, `snapshots_search_time`, not a table constraint, so the plan tests can assert on it.
+- `listings.listed_at` is nullable (the site may omit `indexed`), and `listing_id` holds the site's id as its bytes (64 hex characters in practice), so any id the site sends is stored as it came.
+- A search registered into an ended league starts `ended`; a snapshot never moves an `ended` or `dormant` search back to `active` (only `pending` becomes `active`; an `expired` outcome always sets `expired`). Each demand flush also recomputes the score of every search with a nonzero one, so scores age out.
+- **Coordinator decision (review round 1): what an unconvertible listing means.** The site sorts with its own conversion, so its first five results are the reference. If any listing with no rate (or an invalid currency) is among the site's first five, the snapshot is `no_rates` (rows kept, no median) and the fill job can repair it later. Otherwise it is priced from the convertible listings, and `snapshots.unconverted` counts the ones left out. Always `no_rates` on any gap would leave many snapshots unpriced, because Scout drops illiquid currencies.
+- `snapshot_listings.rank` is in converted-price order (unconverted listings last, in the site's order), not the site's order.
+- `listing_id`: a 64-character lowercase hex id is stored as its 32 decoded bytes; any other id as its text bytes, and a non-hex id of exactly 32 bytes can't be stored (its listing is dropped from the snapshot with a warning, the rest is kept), so a 32-byte blob always means decoded hex.
+- A known listing is only written again to fill a seller or `listed_at` that was missing. `listings_seller` is a partial index on `seller_id` (where not null) so a seller can be deleted on request without scanning.
+- Appending a second snapshot of one search at the same second returns `RepoError::Duplicate` and stores nothing.
+- `next_due` skips a stored search that can't be rebuilt (unreadable query, or a hash that no longer matches), logs it at error level with its id (plus one summary line with the count per pass) and moves its `next_due` a day out, so one bad row never stalls the scheduler or fills every pass. A page shorter than `limit` doesn't mean nothing else is due; if moving a row fails, that is logged and the good rows are still returned. Rebuilding with the row's own `canon_version` isn't possible yet: there is only one.
+- `record_demand` skips ids that don't exist.
+- `connect_database` logs `PRAGMA auto_vacuum` at startup and warns when it isn't incremental: a database created before the option was set has to be recreated, because it can't change without a `VACUUM`.
+- Not built yet: the `no_rates` fill job, reads from `archive_series` (the table exists), and the sparkline in the batch read.
+
 ## Consequences
 
 - One file, one writer, one sidecar. Cheap to run, and the restore path is simple.

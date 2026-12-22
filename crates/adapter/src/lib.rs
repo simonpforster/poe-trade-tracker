@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use sqlx::SqlitePool;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::sqlite::{
+    SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -15,10 +17,18 @@ use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 
 use config::AppConfig;
+use outbound::persistence::{
+    SqliteLeagueRepository, SqliteSearchRepository, SqliteSnapshotRepository,
+};
 use outbound::rates::{CachedRateSource, Poe2ScoutClient};
 use outbound::trade::{PoeTradeClient, QueuedTradeSearch};
+use poe_trade_tracker_application::port::clock::SystemClock;
+use poe_trade_tracker_application::port::league_repo::LeagueRepository;
 use poe_trade_tracker_application::port::rate_source::{RateError, RateSource};
+use poe_trade_tracker_application::port::search_repo::SearchRepository;
+use poe_trade_tracker_application::port::snapshot_repo::SnapshotRepository;
 use poe_trade_tracker_application::port::trade_search::TradeError;
+use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricingService};
 
 /// Open the `SQLite` database (creating it if missing) and run migrations.
 ///
@@ -31,7 +41,9 @@ pub async fn connect_database(path: impl AsRef<Path>) -> Result<SqlitePool, sqlx
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
-        .foreign_keys(true);
+        .foreign_keys(true)
+        // Only takes effect on a new file (ADR 0002); frees pages in steps, not with a blocking VACUUM.
+        .auto_vacuum(SqliteAutoVacuum::Incremental);
 
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
@@ -41,6 +53,19 @@ pub async fn connect_database(path: impl AsRef<Path>) -> Result<SqlitePool, sqlx
         .await?;
 
     sqlx::migrate!("../../migrations").run(&pool).await?;
+    // auto_vacuum can't change on an existing file without a VACUUM, so a database
+    // made before the option was set (a scaffold-era one) has to be recreated.
+    let (mode,): (i64,) = sqlx::query_as("PRAGMA auto_vacuum")
+        .fetch_one(&pool)
+        .await?;
+    if mode == 2 {
+        tracing::info!("database auto_vacuum is incremental");
+    } else {
+        tracing::warn!(
+            mode,
+            "database auto_vacuum is not incremental (2): recreate the file"
+        );
+    }
     Ok(pool)
 }
 
@@ -52,6 +77,11 @@ pub struct App {
     pub rates: Arc<dyn RateSource>,
     /// The queue in front of the trade site.
     pub trade: Arc<QueuedTradeSearch>,
+    pub searches: Arc<dyn SearchRepository>,
+    pub snapshots: Arc<dyn SnapshotRepository>,
+    pub leagues: Arc<dyn LeagueRepository>,
+    /// Price one search and store the snapshot; the scheduler's entry point.
+    pub pricing: Arc<dyn PriceSearch>,
     stop: watch::Sender<()>,
     refresher: JoinHandle<()>,
 }
@@ -105,6 +135,16 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
         async move { cache.run_refresh(interval, stop_rx).await }
     });
 
+    let searches = Arc::new(SqliteSearchRepository::new(pool.clone()));
+    let snapshots = Arc::new(SqliteSnapshotRepository::new(pool.clone()));
+    let leagues = Arc::new(SqliteLeagueRepository::new(pool.clone()));
+    let pricing = Arc::new(PricingService::new(
+        trade.clone(),
+        cache.clone(),
+        snapshots.clone(),
+        Arc::new(SystemClock),
+    ));
+
     let router = inbound::http::router(pool)
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
@@ -113,6 +153,10 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
         router,
         rates: cache,
         trade,
+        searches,
+        snapshots,
+        leagues,
+        pricing,
         stop,
         refresher,
     })

@@ -19,20 +19,24 @@ Dependencies always point inward: adapter → application → domain. Add the pa
 
 ## Key Files
 
-- `crates/domain/src/` — `Realm` (base currency per realm, names), `CurrencyId`, `RateTable` (rates in the base currency plus `base_per_divine`); `search.rs` is a search's identity: canonical query (securable, no sort, JCS + NFC), versioned SHA-256 hash, 16-byte public id; `trade.rs` parses trade links (both realms, `?q=` form); `league.rs`
+- `crates/domain/src/` — `Realm` (base currency per realm, names), `CurrencyId`, `RateTable` (rates in the base currency plus `base_per_divine`); `search.rs` is a search's identity: canonical query (securable, no sort, JCS + NFC), versioned SHA-256 hash, 16-byte public id; `trade.rs` parses trade links (both realms, `?q=` form); `league.rs`; `snapshot.rs` (`Outcome`, `Resolution`, `median`, `thin`: buckets a series for a chart) and `state.rs` (`SearchState`)
 - `crates/application/src/port/rate_source.rs` — `RateSource` outbound port: `current` and `at` (history, for filling `no_rates`)
+- `crates/application/src/port/{search_repo,snapshot_repo,league_repo}.rs` — repository ports (ADR 0002): register, next due, browse with keyset `Cursor`, demand; append snapshot with listings, history, `latest_many`; leagues. `SearchId`/`SnapshotId` are database keys, never public. A seller exists only on the write type `ListingToStore` (`SellerAccount`, redacted `Debug`); no read type has one
+- `crates/application/src/usecase/pricing.rs` — `PriceSearch` / `PricingService`: trade search, convert with the current rates (frozen per row), re-sort by converted price, median of the 5 cheapest, outcome, store. The scheduler's entry point
+- `crates/application/src/testing.rs` — stub `TradeSearch`, `RateSource`, `Clock` and an in-memory snapshot repo (public, so adapter tests use them)
 - `crates/application/src/port/trade_search.rs` — the `TradeSearch` port (listings, total, `TradeError`; `TradePriority` picks the queue lane)
 - `crates/adapter/src/outbound/rates/` — `Poe2ScoutClient` (PoE2 Scout for both realms: API realm `poe2` and `pc`; refuses stale leagues) and `CachedRateSource` (in-memory current rates, refreshed by a task `build_app` starts; `App::shutdown` stops it)
 - `crates/adapter/src/outbound/trade.rs` and `trade/` — trade site client (`/api/trade/*` and `/api/trade2/*`), `limits.rs` (rate limiter by `X-Rate-Limit-Policy`), `listings.rs`, `codec.rs`, `queue.rs` (one worker, interactive and background lanes, dedup, bounds, shutdown)
 - `crates/adapter/tests/trade_site.rs` and `tests/support/` — queue against a stub site that enforces its rate limits and counts its 429s
 - `scripts/live-probe.sh` — the one live check of ADR 0001 (needs the owner's approval; not run by tests)
 - `crates/adapter/src/config.rs` — settings from the environment (`HOST`, `PORT`, `DATABASE_PATH`, `POE2SCOUT_URL`, `RATES_REFRESH_SECS`, `TRADE_URL`, `TRADE_CONTACT`, `TRADE_MIN_INTERVAL`, `TRADE_RATE_MARGIN`, `TRADE_QUEUE_SIZE`; `RUST_LOG` is read by the log filter). Keep `.env.example` in step with `SETTINGS`
-- `crates/adapter/src/lib.rs` — `build_app` returns `App { router, rates, trade }`; `App::shutdown()` stops the rate refresh and the trade queue task
+- `crates/adapter/src/lib.rs` — `build_app` returns `App { router, rates, trade, searches, snapshots, leagues, pricing }`; `App::shutdown()` stops the rate refresh and the trade queue task
+- `crates/adapter/src/outbound/persistence/` — `SQLite` repositories; `plan_tests.rs` asserts with `EXPLAIN QUERY PLAN` that the due, history, latest and browse queries use their indexes. `tests/storage.rs`: the repositories and pricing over a real file
 - `crates/adapter/src/inbound/http/` — router (`mod.rs`: `GET /healthz`, `GET /`) and page handlers
 - `crates/adapter/src/inbound/http/chart/` — pure SVG chart rendering from plain `Point`/`Series` input: `line` (median, band, gaps, none-listed shading, expiry marker, axes, supply strip), `sparkline`, `compare` (2–5 series + legend), `describe` (text alternative), `thin` (bucket medians), `time_ticks`/`nice_ticks`. Colours are CSS classes `c-*` styled in `templates/base.html` (tokens `--c1`..`--c5` for series). `demo.rs` serves `GET /charts/demo` on fixtures. Golden SVGs live in `chart/golden/`; regenerate with `UPDATE_GOLDEN=1 cargo test -p poe-trade-tracker-adapter --lib` and review the diff
 - `crates/adapter/tests/` — Integration tests: real server + SQLite per test, over HTTP
 - `templates/base.html` — Base template with inline CSS and theme script; pages in `templates/pages/`
-- `migrations/` — SQLite migrations (run automatically on startup)
+- `migrations/` — SQLite migrations (run automatically on startup); `002_storage.sql` is ADR 0002's schema. The database is created with `auto_vacuum = INCREMENTAL` (`connect_database`)
 
 ## Building & Running
 
