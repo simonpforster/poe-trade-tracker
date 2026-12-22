@@ -182,8 +182,9 @@ docker compose up -d              # also needed after any .env.prod change: rest
 
 Migrations are forward only: to go back, restore a backup (below), don't just run an older image.
 Updating Litestream means changing the tag and digest in `deploy/docker-compose.prod.yml` in a commit.
-Dependabot's docker ecosystem is set up for `/deploy`, but whether it reads `docker-compose.prod.yml` (it
-looks for `docker-compose*.yml`) is **unverified**: if no pull request ever appears, bump the pin by hand.
+Dependabot's `docker-compose` ecosystem watches `/deploy`; its file matcher (from its source) accepts
+`docker-compose.prod.yml`, but that it proposes a bump for the tag-plus-digest pin is **unverified** until its first
+run: if no pull request ever appears, bump the pin by hand.
 
 ### Backup and restore
 

@@ -21,8 +21,9 @@ updates:
     patterns: ["*"]
     multi-ecosystem-group: toolchain
 
-  # The Litestream image pin in the production compose file (digest and tag).
-  - package-ecosystem: docker
+  # The Litestream image pin in the production compose file (digest and tag). The
+  # docker ecosystem only reads Dockerfiles; compose files have their own.
+  - package-ecosystem: docker-compose
     directory: /deploy
     schedule:
       interval: weekly
