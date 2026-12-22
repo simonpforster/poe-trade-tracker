@@ -76,7 +76,8 @@
     .bar h1,.bar h2{margin:0}
     .btn{font:inherit;font-size:var(--t-base);background:var(--bg-card);color:var(--fg);border:1px solid var(--input-border);border-radius:var(--r);padding:var(--s1) var(--s3);cursor:pointer}
     .btn:disabled{opacity:.5;cursor:default}
-    .btn.sm{padding:0 var(--s2);font-size:var(--t-sm)}
+    .btn.sm{padding:0 var(--s2);font-size:var(--t-sm);min-width:1.9rem}
+    .t-cmp{margin-right:auto;white-space:nowrap}
     .btn.primary{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
     .form{display:flex;flex-direction:column;gap:var(--s2)}
     .form .row{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s3);align-items:center}
@@ -91,7 +92,7 @@
     .t-meta{font-size:var(--t-sm)}
     .t-body{display:flex;align-items:center;gap:var(--s3)}
     .t-price{font-size:var(--t-lg)}
-    .t-tools{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center;margin-top:var(--s1);font-size:var(--t-sm)}
+    .t-tools{display:flex;gap:var(--s2);align-items:center;margin-top:var(--s1);font-size:var(--t-sm)}
     .chg{font-size:var(--t-sm);color:var(--fg-dim)}
     .badge{font-size:var(--t-sm);border:1px solid var(--border);border-radius:var(--r);padding:0 var(--s2);white-space:nowrap}
     .st-active{border-color:var(--price);color:var(--price)}.st-expired{border-color:var(--danger);color:var(--danger)}
@@ -106,22 +107,8 @@
     .ch-narrow{display:none}
     @media(max-width:600px){.ch-wide{display:none}.ch-narrow{display:block}.container{padding:var(--s3)}.tiles{grid-template-columns:1fr}}
   </style>
-  {#- The only inline script (poe-queue's ADR 0004). Keep its body constant, so a strict CSP can allow it by hash. #}
-  <script>
-    (function(){
-      var root=document.documentElement;
-      document.addEventListener('click',function(e){
-        if(!e.target.closest('.theme-toggle'))return;
-        var t=root.getAttribute('data-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');
-        t=t==='dark'?'light':'dark';
-        root.setAttribute('data-theme',t);
-        try{localStorage.setItem('theme',t)}catch(_){}
-      });
-      // Last: this throws where storage is blocked.
-      var t=localStorage.getItem('theme');
-      if(t)root.setAttribute('data-theme',t);
-    })();
-  </script>
+  {#- The only inline script (poe-queue's ADR 0004). Keep its body constant (templates/theme.js): the CSP allows it by hash. #}
+  <script>{% include "theme.js" %}</script>
   {% block head %}{% endblock %}
 </head>
 <body>

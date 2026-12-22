@@ -27,13 +27,12 @@
     var paint = function () {
       btn.textContent = find(load(), id) < 0 ? 'Watch' : 'Unwatch';
     };
-    // Coming from the track form: add it once, then drop the flag from the address.
-    var url = new URL(location.href);
-    if (url.searchParams.has('new')) {
+    // Coming from the track form (which set the flag): watch it once.
+    var fresh = false;
+    try { fresh = sessionStorage.getItem('ptt.new') === '1'; sessionStorage.removeItem('ptt.new'); } catch (_) {}
+    if (fresh) {
       var list = load();
       if (find(list, id) < 0 && list.length < MAX) { list.push({ id: id, label: '' }); save(list); }
-      url.searchParams.delete('new');
-      history.replaceState(null, '', url);
     }
     btn.hidden = false;
     paint();
@@ -124,6 +123,12 @@
       }
     });
   }
+
+  document.addEventListener('submit', function (e) {
+    if (e.target.matches('form[action="/track"]')) {
+      try { sessionStorage.setItem('ptt.new', '1'); } catch (_) {}
+    }
+  });
 
   watchButton();
   watchList();

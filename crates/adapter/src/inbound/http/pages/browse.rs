@@ -57,8 +57,11 @@ pub async fn browse(
     };
     let after = match params.after.as_deref() {
         None => None,
+        // The sort is part of the token: a score cursor means nothing in time order.
         Some(token) => Some(
-            Cursor::decode(token)
+            token
+                .strip_prefix(sort_tag(sort))
+                .and_then(Cursor::decode)
                 .ok_or_else(|| PageError::BadRequest("that page token isn't valid".into()))?,
         ),
     };
@@ -83,11 +86,22 @@ pub async fn browse(
         popular_href: base.clone(),
         recent_href: format!("{base}?sort=recent"),
         first_href: after.is_some().then(|| format!("{base}?sort={sort_param}")),
-        next_href: found
-            .next
-            .map(|c| format!("{base}?sort={sort_param}&after={}", c.encode())),
+        next_href: found.next.map(|c| {
+            format!(
+                "{base}?sort={sort_param}&after={}{}",
+                sort_tag(sort),
+                c.encode()
+            )
+        }),
         tiles,
         tools: false,
     };
     page(&headers, &body, Cache::Short)
+}
+
+fn sort_tag(sort: BrowseSort) -> &'static str {
+    match sort {
+        BrowseSort::Popular => "p.",
+        BrowseSort::Recent => "r.",
+    }
 }

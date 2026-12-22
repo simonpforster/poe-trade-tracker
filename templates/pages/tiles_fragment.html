@@ -15,11 +15,11 @@
 {% endif %}
 {% if tools %}
   <div class="t-tools">
-    {% if t.known %}<label class="dim"><input type="checkbox" class="t-sel" aria-label="Compare {{ t.label }}"> compare</label>{% endif %}
+    {% if t.known %}<label class="dim t-cmp"><input type="checkbox" class="t-sel" aria-label="Compare {{ t.label }}"> compare</label>{% endif %}
     <button type="button" class="btn sm" data-act="up" aria-label="Move up">↑</button>
     <button type="button" class="btn sm" data-act="down" aria-label="Move down">↓</button>
-    <button type="button" class="btn sm" data-act="rename">Rename</button>
-    <button type="button" class="btn sm" data-act="remove">Remove</button>
+    <button type="button" class="btn sm" data-act="rename" aria-label="Rename" title="Rename">✎</button>
+    <button type="button" class="btn sm" data-act="remove" aria-label="Remove" title="Remove">✕</button>
   </div>
 {% endif %}
 </li>

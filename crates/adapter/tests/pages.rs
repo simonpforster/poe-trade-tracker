@@ -309,7 +309,11 @@ async fn tiles_come_in_the_order_asked_with_sparkline_price_and_state() {
 #[tokio::test]
 async fn tiles_reject_bad_and_too_many_ids() {
     let site = site().await;
-    assert_eq!(site.get("/fragments/tiles?ids=nothex").await.0, 400);
+    assert_eq!(
+        site.get("/fragments/tiles?ids=nothex").await.0,
+        200,
+        "a stale entry is skipped"
+    );
     let many = (0..25)
         .map(|n| format!("{n:032x}"))
         .collect::<Vec<_>>()
@@ -518,6 +522,14 @@ async fn browse_pages_by_keyset_and_sorts() {
     assert!(recent.contains("Item 14"), "newest first");
     assert_eq!(site.get(&format!("{base}?sort=best")).await.0, 400);
     assert_eq!(site.get(&format!("{base}?after=zz")).await.0, 400);
+    let popular_token = next.split("after=").nth(1).unwrap();
+    assert_eq!(
+        site.get(&format!("{base}?sort=recent&after={popular_token}"))
+            .await
+            .0,
+        400,
+        "a cursor belongs to its sort"
+    );
     assert_eq!(site.get("/leagues/poe2/Nowhere").await.0, 404);
     assert_eq!(site.get("/leagues/pc/Standard").await.0, 404);
     assert!(
@@ -557,7 +569,7 @@ async fn tracking_a_link_registers_prices_once_and_redirects_to_the_page() {
     assert_eq!(response.status(), 303);
     let location = response.headers()["location"].to_str().unwrap().to_owned();
     assert!(
-        location.starts_with("/s/") && location.ends_with("?new=1"),
+        location.starts_with("/s/") && !location.contains('?'),
         "{location}"
     );
     assert_eq!(
@@ -674,4 +686,58 @@ fn urlencoded(fields: &[(&str, &str)]) -> String {
         .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
         .collect::<Vec<_>>()
         .join("&")
+}
+
+#[tokio::test]
+async fn comparing_a_league_range_covers_every_leagues_span() {
+    let site = site().await;
+    let a = site.seed(Realm::Poe2, VAAL, "Divine Orb", 100.0).await;
+    let b = site.seed(Realm::Poe2, "Standard", "Chaos Orb", 20.0).await;
+    let (status, _, body) = site
+        .get(&format!(
+            "/compare?ids={},{}&range=league",
+            hex(&a),
+            hex(&b)
+        ))
+        .await;
+    assert_eq!(status, 200);
+    assert!(body.contains("Divine Orb") && body.contains("Chaos Orb"));
+}
+
+#[tokio::test]
+async fn every_page_carries_a_csp_that_allows_the_theme_script_by_hash() {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+
+    let site = site().await;
+    let record = site.seed(Realm::Poe2, VAAL, "Divine Orb", 100.0).await;
+    let (_, headers, home) = site.get("/").await;
+    let inline = home
+        .split("<script>")
+        .nth(1)
+        .and_then(|rest| rest.split("</script>").next())
+        .expect("an inline script");
+    let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(inline.as_bytes()));
+    let csp = headers["content-security-policy"].to_str().unwrap();
+    assert!(
+        csp.contains(&format!("script-src 'self' 'sha256-{hash}'")),
+        "{csp}"
+    );
+    assert!(csp.contains("frame-ancestors 'none'") && csp.contains("default-src 'self'"));
+    assert_eq!(
+        home.matches("<script").count(),
+        2,
+        "the theme script and app.js only"
+    );
+
+    for path in [
+        format!("/s/{}", hex(&record)),
+        "/track".to_owned(),
+        "/leagues/poe2/Fate%20of%20the%20Vaal".to_owned(),
+        format!("/fragments/tiles?ids={}", hex(&record)),
+        "/s/nothing".to_owned(),
+    ] {
+        let (_, headers, _) = site.get(&path).await;
+        assert!(headers.contains_key("content-security-policy"), "{path}");
+    }
 }

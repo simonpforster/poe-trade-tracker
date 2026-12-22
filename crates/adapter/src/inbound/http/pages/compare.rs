@@ -5,6 +5,7 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 
+use poe_trade_tracker_application::port::league_repo::LeagueRecord;
 use poe_trade_tracker_application::port::search_repo::SearchRecord;
 
 use super::common::{
@@ -76,10 +77,7 @@ pub async fn compare_page(
     }
 
     let now = state.clock.now();
-    let league = state
-        .leagues
-        .find(records[0].realm, &records[0].league)
-        .await?;
+    let league = span_of_leagues(&state, &records).await?;
     let window = Window::new(range, now, league.as_ref());
     let search_ids: Vec<_> = records.iter().map(|r| r.id).collect();
     let history = state
@@ -143,4 +141,27 @@ fn legend(record: &SearchRecord, all: &[SearchRecord]) -> String {
     } else {
         record.label.clone()
     }
+}
+
+/// The span of every league compared, so `range=league` covers all the series: from the
+/// earliest start to the latest end (none while any of them still runs).
+async fn span_of_leagues(
+    state: &PagesState,
+    records: &[SearchRecord],
+) -> Result<Option<LeagueRecord>, PageError> {
+    let mut span: Option<LeagueRecord> = None;
+    for record in records {
+        let Some(found) = state.leagues.find(record.realm, &record.league).await? else {
+            continue;
+        };
+        span = Some(match span {
+            None => found,
+            Some(mut acc) => {
+                acc.first_seen = acc.first_seen.min(found.first_seen);
+                acc.ended_at = acc.ended_at.zip(found.ended_at).map(|(a, b)| a.max(b));
+                acc
+            }
+        });
+    }
+    Ok(span)
 }

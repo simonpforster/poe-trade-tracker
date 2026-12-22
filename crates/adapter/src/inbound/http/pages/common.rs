@@ -395,12 +395,18 @@ pub fn ago(now: i64, then: i64) -> String {
     }
 }
 
-/// Make the ids in a chart's markup unique, so a page can carry two renderings of it.
+/// Make the ids in a chart's markup unique, so a page can carry two renderings of it:
+/// the `id` attributes and the `aria-labelledby` references to them.
 pub fn suffix_ids(html: &str, suffix: &str) -> String {
     let mut out = html.to_owned();
-    for part in html.split("id=\"").skip(1) {
+    for part in html.split(" id=\"").skip(1) {
         if let Some(id) = part.split('"').next() {
-            out = out.replace(&format!("\"{id}\""), &format!("\"{id}{suffix}\""));
+            for attribute in ["id", "aria-labelledby"] {
+                out = out.replace(
+                    &format!(" {attribute}=\"{id}\""),
+                    &format!(" {attribute}=\"{id}{suffix}\""),
+                );
+            }
         }
     }
     out

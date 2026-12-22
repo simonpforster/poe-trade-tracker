@@ -176,9 +176,10 @@ pub async fn fragment(
         if text.is_empty() {
             continue;
         }
-        let id = parse_id(text).ok_or_else(|| {
-            PageError::BadRequest("ids are 32 hex characters, comma separated".into())
-        })?;
+        // A stale entry in the visitor's list must not block the others.
+        let Some(id) = parse_id(text) else {
+            continue;
+        };
         if !ids.contains(&id) {
             ids.push(id);
         }

@@ -1,10 +1,12 @@
 //! `GET /track` and `POST /track`: register a search from a trade link or pasted query
-//! JSON, then go to its page. The rules are the API's (`register_search`): idempotent,
+//! JSON, then go to its page (the script there watches it, if the form was submitted
+//! in this browser). The rules are the API's (`register_search`): idempotent,
 //! per-client limits, the first snapshot through the interactive lane.
 
 use askama::Template;
 use axum::Form;
 use axum::extract::State;
+use axum::extract::rejection::FormRejection;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 
@@ -60,8 +62,19 @@ fn render(
 pub async fn submit(
     State(state): State<PagesState>,
     Client(client): Client,
-    Form(posted): Form<TrackForm>,
+    posted: Result<Form<TrackForm>, FormRejection>,
 ) -> Result<Response, PageError> {
+    let Ok(Form(posted)) = posted else {
+        let error = "That form couldn't be read, or it is too large (the query is at most 64 KiB).";
+        return render(
+            StatusCode::BAD_REQUEST,
+            FormView {
+                error: Some(error.into()),
+                ..FormView::default()
+            },
+            None,
+        );
+    };
     let realm = posted.realm.as_deref().and_then(Realm::parse);
     let league = posted.league.as_deref().and_then(|l| League::new(l).ok());
     let view = |error: String| FormView {
@@ -76,7 +89,7 @@ pub async fn submit(
     };
     match register_search(&state, client, &search).await {
         Ok((record, _)) => {
-            Ok(Redirect::to(&format!("/s/{}?new=1", hex(&record.public_id))).into_response())
+            Ok(Redirect::to(&format!("/s/{}", hex(&record.public_id))).into_response())
         }
         Err(RegisterError::RateLimited(wait)) => render(
             StatusCode::TOO_MANY_REQUESTS,
