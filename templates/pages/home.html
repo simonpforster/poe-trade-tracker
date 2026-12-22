@@ -1,8 +1,8 @@
 {% extends "base.html" %}
 {% block title %}poe-trade-tracker{% endblock %}
-{% block head %}<script src="/static/app.js" defer></script>{% endblock %}
 {% block content %}
 <h1>Path of Exile prices, over time</h1>
+<p class="dim" id="no-storage" hidden>Your browser is blocking storage, so the watch list can't be saved. You can still open any search by its address.</p>
 <section id="watch" class="card" aria-label="Your watch list" hidden>
   <div class="bar"><h2>Your searches</h2><button type="button" class="btn" data-act="compare" disabled>Compare selected</button></div>
   <div id="tiles" aria-live="polite"></div>

@@ -16,10 +16,10 @@
 {% if tools %}
   <div class="t-tools">
     {% if t.known %}<label class="dim t-cmp"><input type="checkbox" class="t-sel" aria-label="Compare {{ t.label }}"> compare</label>{% endif %}
-    <button type="button" class="btn sm" data-act="up" aria-label="Move up">↑</button>
-    <button type="button" class="btn sm" data-act="down" aria-label="Move down">↓</button>
-    <button type="button" class="btn sm" data-act="rename" aria-label="Rename" title="Rename">✎</button>
-    <button type="button" class="btn sm" data-act="remove" aria-label="Remove" title="Remove">✕</button>
+    <button type="button" class="btn sm" data-act="up" aria-label="Move {{ t.label }} up">↑</button>
+    <button type="button" class="btn sm" data-act="down" aria-label="Move {{ t.label }} down">↓</button>
+    <button type="button" class="btn sm" data-act="rename" aria-label="Rename {{ t.label }}" title="Rename {{ t.label }}">✎</button>
+    <button type="button" class="btn sm" data-act="remove" aria-label="Remove {{ t.label }}" title="Remove {{ t.label }}">✕</button>
   </div>
 {% endif %}
 </li>

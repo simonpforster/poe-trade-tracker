@@ -109,7 +109,7 @@
   </style>
   {#- The only inline script (poe-queue's ADR 0004). Keep its body constant (templates/theme.js): the CSP allows it by hash. #}
   <script>{% include "theme.js" %}</script>
-  {% block head %}{% endblock %}
+  {% block scripts %}<script src="/static/app.js" defer></script>{% endblock %}
 </head>
 <body>
   <nav>

@@ -2,13 +2,24 @@
 // script is complete without it.
 (function () {
   'use strict';
-  var KEY = 'ptt.watch', MAX = 24, ID = /^[0-9a-f]{32}$/;
+  var KEY = 'ptt.watch', NEW = 'ptt.new', MAX = 24, ID = /^[0-9a-f]{32}$/, FRESH_MS = 30000;
 
+  // A write-read round trip: storage can be blocked, or full.
+  function storageWorks() {
+    try {
+      localStorage.setItem('ptt.probe', '1');
+      var ok = localStorage.getItem('ptt.probe') === '1';
+      localStorage.removeItem('ptt.probe');
+      return ok;
+    } catch (_) { return false; }
+  }
   function load() {
     try {
       var v = JSON.parse(localStorage.getItem(KEY) || '[]');
       return (Array.isArray(v) ? v : []).filter(function (e) {
-        return e && ID.test(e.id);
+        return e && typeof e.id === 'string' && ID.test(e.id);
+      }).map(function (e) {
+        return { id: e.id, label: typeof e.label === 'string' ? e.label : '' };
       }).slice(0, MAX);
     } catch (_) { return []; }
   }
@@ -19,18 +30,22 @@
     for (var i = 0; i < list.length; i++) if (list[i].id === id) return i;
     return -1;
   }
+  // Set when the track form is submitted: the search page it lands on watches it, if the
+  // flag is fresh. Pages that are not a search page clear it (a failed submit lands there).
+  function takeFresh() {
+    try {
+      var at = Number(sessionStorage.getItem(NEW));
+      sessionStorage.removeItem(NEW);
+      return at > 0 && Date.now() - at < FRESH_MS;
+    } catch (_) { return false; }
+  }
 
-  function watchButton() {
-    var btn = document.getElementById('watch-btn');
-    if (!btn) return;
+  function watchButton(btn) {
     var id = btn.dataset.id;
     var paint = function () {
       btn.textContent = find(load(), id) < 0 ? 'Watch' : 'Unwatch';
     };
-    // Coming from the track form (which set the flag): watch it once.
-    var fresh = false;
-    try { fresh = sessionStorage.getItem('ptt.new') === '1'; sessionStorage.removeItem('ptt.new'); } catch (_) {}
-    if (fresh) {
+    if (takeFresh()) {
       var list = load();
       if (find(list, id) < 0 && list.length < MAX) { list.push({ id: id, label: '' }); save(list); }
     }
@@ -45,17 +60,26 @@
       save(list);
       paint();
     });
+    window.addEventListener('storage', function (e) { if (e.key === KEY) paint(); });
   }
 
-  function watchList() {
-    var box = document.getElementById('watch');
-    if (!box) return;
+  function watchList(box) {
     var tiles = document.getElementById('tiles');
     var intro = document.getElementById('intro');
     var compare = box.querySelector('[data-act=compare]');
 
+    // The buttons name their search, so a screen reader can tell the tiles apart.
     function name(tile, label) {
-      tile.querySelector('.t-name').textContent = label || tile.dataset.label;
+      var text = label || tile.dataset.label;
+      tile.querySelector('.t-name').textContent = text;
+      var names = { up: 'Move ' + text + ' up', down: 'Move ' + text + ' down',
+        rename: 'Rename ' + text, remove: 'Remove ' + text };
+      Object.keys(names).forEach(function (act) {
+        var b = tile.querySelector('[data-act=' + act + ']');
+        if (b) { b.setAttribute('aria-label', names[act]); b.title = names[act]; }
+      });
+      var c = tile.querySelector('.t-sel');
+      if (c) c.setAttribute('aria-label', 'Compare ' + text);
     }
     function order() {
       return Array.prototype.map.call(tiles.querySelectorAll('.tile'), function (t) { return t.dataset.id; });
@@ -93,7 +117,7 @@
         tiles.innerHTML = html;
         Array.prototype.forEach.call(tiles.querySelectorAll('.tile'), function (t) {
           var i = find(list, t.dataset.id);
-          if (i >= 0 && list[i].label) name(t, list[i].label);
+          name(t, i >= 0 ? list[i].label : '');
         });
         sync();
       })
@@ -122,14 +146,24 @@
         if (i >= 0) { all[i].label = label; save(all); }
       }
     });
+    // Another tab changed the list: start again from what it saved.
+    window.addEventListener('storage', function (e) { if (e.key === KEY) location.reload(); });
   }
 
   document.addEventListener('submit', function (e) {
     if (e.target.matches('form[action="/track"]')) {
-      try { sessionStorage.setItem('ptt.new', '1'); } catch (_) {}
+      try { sessionStorage.setItem(NEW, String(Date.now())); } catch (_) {}
     }
   });
 
-  watchButton();
-  watchList();
+  var btn = document.getElementById('watch-btn');
+  var box = document.getElementById('watch');
+  if (!btn) takeFresh();
+  if (btn || box) {
+    if (!storageWorks()) {
+      var note = document.getElementById('no-storage');
+      if (note) note.hidden = false;
+    } else if (btn) watchButton(btn);
+    else watchList(box);
+  }
 })();

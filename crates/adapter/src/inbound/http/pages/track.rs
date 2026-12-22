@@ -7,7 +7,7 @@ use askama::Template;
 use axum::Form;
 use axum::extract::State;
 use axum::extract::rejection::FormRejection;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 
 use poe_trade_tracker_domain::Realm;
@@ -62,8 +62,14 @@ fn render(
 pub async fn submit(
     State(state): State<PagesState>,
     Client(client): Client,
+    headers: HeaderMap,
     posted: Result<Form<TrackForm>, FormRejection>,
 ) -> Result<Response, PageError> {
+    if !same_origin(&headers) {
+        return Err(PageError::Forbidden(
+            "This form must be sent from this site.",
+        ));
+    }
     let Ok(Form(posted)) = posted else {
         let error = "That form couldn't be read, or it is too large (the query is at most 64 KiB).";
         return render(
@@ -108,5 +114,21 @@ fn wait_text(seconds: u64) -> String {
         s if s < 90 => format!("{s} seconds"),
         s if s < 5_400 => format!("{} minutes", s.div_ceil(60)),
         s => format!("{} hours", s.div_ceil(3_600)),
+    }
+}
+
+/// Whether a POST came from this site's own page. Browsers say so with `Sec-Fetch-Site` and
+/// `Origin`; a request with neither (a script, curl) is no cross-site form and is allowed.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    if text("sec-fetch-site").is_some_and(|site| site == "cross-site") {
+        return false;
+    }
+    match (text("origin"), text("host")) {
+        (Some(origin), Some(host)) => origin
+            .split_once("://")
+            .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(host)),
+        (Some(_), None) => false,
+        (None, _) => true,
     }
 }

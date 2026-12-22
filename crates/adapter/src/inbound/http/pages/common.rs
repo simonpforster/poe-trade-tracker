@@ -50,6 +50,7 @@ impl std::ops::Deref for PagesState {
 /// Why a page can't be shown.
 pub enum PageError {
     NotFound(&'static str),
+    Forbidden(&'static str),
     BadRequest(String),
     Internal(String),
 }
@@ -77,6 +78,7 @@ impl IntoResponse for PageError {
     fn into_response(self) -> Response {
         let (status, title, text) = match self {
             Self::NotFound(what) => (StatusCode::NOT_FOUND, "Not found", what.to_owned()),
+            Self::Forbidden(why) => (StatusCode::FORBIDDEN, "Not allowed", why.to_owned()),
             Self::BadRequest(why) => (StatusCode::BAD_REQUEST, "Can't show that", why),
             Self::Internal(why) => {
                 tracing::error!(error = %why, "page failed");
@@ -305,38 +307,42 @@ pub struct Window {
 
 impl Window {
     pub fn new(range: Range, now: i64, league: Option<&LeagueRecord>) -> Self {
-        let (span, resolution) = match range {
-            Range::Day => (DAY, Resolution::Minutes15),
-            Range::Week => (7 * DAY, Resolution::Hour1),
-            Range::Month => (30 * DAY, Resolution::Hours6),
+        let (from, to, resolution) = match range {
+            Range::Day => Self::last(now, DAY, Resolution::Minutes15),
+            Range::Week => Self::last(now, 7 * DAY, Resolution::Hour1),
+            Range::Month => Self::last(now, 30 * DAY, Resolution::Hours6),
             Range::League => {
-                let start = league.map_or(now - 30 * DAY, |l| l.first_seen);
-                let span = (now - start).max(DAY);
-                let resolution = match span {
+                // An ended league's chart stops where it ended.
+                let end = league.and_then(|l| l.ended_at).unwrap_or(now);
+                let start = league
+                    .map_or(end - 30 * DAY, |l| l.first_seen)
+                    .min(end - DAY);
+                let resolution = match end - start {
                     s if s <= 2 * DAY => Resolution::Minutes15,
                     s if s <= 10 * DAY => Resolution::Hour1,
                     s if s <= 60 * DAY => Resolution::Hours6,
                     _ => Resolution::Day1,
                 };
-                (span, resolution)
+                let size = resolution.seconds();
+                (
+                    start.div_euclid(size) * size,
+                    end.div_euclid(size) * size + size,
+                    resolution,
+                )
             }
-        };
-        let size = resolution.seconds();
-        let end = match (range, league.and_then(|l| l.ended_at)) {
-            (Range::League, Some(ended)) => ended,
-            _ => now,
-        };
-        let to = end.div_euclid(size) * size + size;
-        let from = if range == Range::League {
-            (to - span - size).div_euclid(size) * size
-        } else {
-            to - span
         };
         Self {
             from,
             to,
             resolution,
         }
+    }
+
+    /// The last `span` seconds up to the end of the current bucket.
+    fn last(now: i64, span: i64, resolution: Resolution) -> (i64, i64, Resolution) {
+        let size = resolution.seconds();
+        let to = now.div_euclid(size) * size + size;
+        (to - span, to, resolution)
     }
 
     pub fn chart_range(self) -> chart::TimeRange {
@@ -444,4 +450,47 @@ pub fn unit_choices(current: Unit, href: impl Fn(Unit) -> String) -> Vec<Choice>
             current: u == current,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poe_trade_tracker_domain::league::League;
+
+    fn league(first_seen: i64, ended_at: Option<i64>) -> LeagueRecord {
+        LeagueRecord {
+            realm: Realm::Poe2,
+            league: League::new("Fate of the Vaal").unwrap(),
+            first_seen,
+            ended_at,
+            archived_at: None,
+            last_listed: None,
+        }
+    }
+
+    #[test]
+    fn an_ended_leagues_window_is_its_own_span_at_the_resolution_that_span_needs() {
+        let now = 1_800_000_000;
+        let (start, end) = (now - 100 * DAY, now - 95 * DAY);
+        let w = Window::new(Range::League, now, Some(&league(start, Some(end))));
+        assert_eq!(w.resolution, Resolution::Hour1, "five days, not a hundred");
+        let size = w.resolution.seconds();
+        assert!(w.from <= start && start - w.from < size);
+        assert!(w.to >= end && w.to - end <= size);
+    }
+
+    #[test]
+    fn a_running_leagues_window_ends_now() {
+        let now = 1_800_000_000;
+        let w = Window::new(Range::League, now, Some(&league(now - 20 * DAY, None)));
+        assert_eq!(w.resolution, Resolution::Hours6);
+        assert!(w.to >= now && w.to - now <= w.resolution.seconds());
+    }
+
+    #[test]
+    fn a_league_younger_than_a_day_still_shows_a_day() {
+        let now = 1_800_000_000;
+        let w = Window::new(Range::League, now, Some(&league(now - 600, None)));
+        assert!(w.to - w.from >= DAY);
+    }
 }

@@ -18,6 +18,7 @@ use poe_trade_tracker_adapter::outbound::persistence::{
     SqliteLeagueRepository, SqliteSearchRepository, SqliteSnapshotRepository,
 };
 use poe_trade_tracker_application::port::clock::SystemClock;
+use poe_trade_tracker_application::port::league_repo::LeagueRepository;
 use poe_trade_tracker_application::port::search_repo::{SearchRecord, SearchRepository};
 use poe_trade_tracker_application::port::snapshot_repo::{
     ListingToStore, SearchUpdate, SellerAccount, SnapshotRepository, SnapshotToStore,
@@ -37,12 +38,15 @@ use poe_trade_tracker_domain::state::SearchState;
 
 const SELLER: &str = "SecretSeller#4242";
 const BUDGET: usize = 14 * 1024;
+/// Uncompressed, so nothing balloons while compression hides it.
+const RAW_CEILING: usize = 60 * 1024;
 const VAAL: &str = "Fate of the Vaal";
 
 struct Site {
     base: String,
     searches: Arc<SqliteSearchRepository>,
     snapshots: Arc<SqliteSnapshotRepository>,
+    leagues: Arc<SqliteLeagueRepository>,
     demand: Arc<RecordingDemand>,
     trade: Arc<StubTradeSearch>,
     http: reqwest::Client,
@@ -88,7 +92,7 @@ async fn site_with(
         ApiPorts {
             searches: searches.clone(),
             snapshots: snapshots.clone(),
-            leagues,
+            leagues: leagues.clone(),
             pricing,
             demand: demand.clone(),
             clock,
@@ -104,6 +108,7 @@ async fn site_with(
         base,
         searches,
         snapshots,
+        leagues,
         demand,
         trade,
         http: reqwest::Client::builder()
@@ -227,6 +232,8 @@ async fn the_home_shell_is_small_cacheable_and_works_without_script() {
             .contains("max-age=300")
     );
     assert!(gzipped(&body) < BUDGET, "{} bytes gzipped", gzipped(&body));
+    assert!(body.len() < RAW_CEILING, "{} bytes raw", body.len());
+    assert!(body.len() < RAW_CEILING, "{} bytes raw", body.len());
 
     let etag = headers["etag"].to_str().unwrap().to_owned();
     let again = site
@@ -262,7 +269,7 @@ async fn the_script_is_served_and_the_demo_is_gone() {
             .contains("javascript")
     );
     assert!(body.contains("localStorage"));
-    assert!(body.len() < 6_000, "{} bytes", body.len());
+    assert!(body.len() < 10_000, "{} bytes", body.len());
     assert_eq!(site.get("/charts/demo").await.0, 404);
 }
 
@@ -740,4 +747,87 @@ async fn every_page_carries_a_csp_that_allows_the_theme_script_by_hash() {
         let (_, headers, _) = site.get(&path).await;
         assert!(headers.contains_key("content-security-policy"), "{path}");
     }
+}
+
+#[tokio::test]
+async fn an_ended_leagues_pages_chart_its_own_span() {
+    let site = site().await;
+    let a = site
+        .seed(Realm::Poe2, "Old League", "Divine Orb", 100.0)
+        .await;
+    let b = site
+        .seed(Realm::Poe2, "Old League", "Chaos Orb", 20.0)
+        .await;
+    site.leagues
+        .mark_ended(
+            Realm::Poe2,
+            &League::new("Old League").unwrap(),
+            now() - 3 * 86_400,
+        )
+        .await
+        .unwrap();
+    let (status, _, one) = site.get(&format!("/s/{}?range=league", hex(&a))).await;
+    assert_eq!(status, 200);
+    assert!(
+        one.contains("median"),
+        "the span holds the first five days of data"
+    );
+    let (status, _, two) = site
+        .get(&format!(
+            "/compare?ids={},{}&range=league",
+            hex(&a),
+            hex(&b)
+        ))
+        .await;
+    assert_eq!(status, 200);
+    assert!(two.contains("Divine Orb") && two.contains("Chaos Orb"));
+}
+
+impl Site {
+    async fn track_from(&self, headers: &[(&str, &str)]) -> reqwest::Response {
+        let mut request = self
+            .http
+            .post(format!("{}/track", self.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(urlencoded(&[("input", LINK)]));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.send().await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_cross_site_form_post_is_refused_and_registers_nothing() {
+    let site = site_with(vec![Ok(found()), Ok(found()), Ok(found())], |_| {}).await;
+    let own = site.base.clone();
+    for headers in [
+        vec![("sec-fetch-site", "cross-site")],
+        vec![("origin", "https://evil.example")],
+        vec![("origin", "null")],
+        vec![("origin", "http://127.0.0.1:1")],
+    ] {
+        let response = site.track_from(&headers).await;
+        assert_eq!(response.status(), 403, "{headers:?}");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
+    assert!(
+        site.trade.priorities.lock().unwrap().is_empty(),
+        "nothing was registered"
+    );
+
+    // Its own page, a same-origin fetch, or no browser headers at all (a script) are fine.
+    assert_eq!(
+        site.track_from(&[("origin", &own), ("sec-fetch-site", "same-origin")])
+            .await
+            .status(),
+        303
+    );
+    assert_eq!(
+        site.track_from(&[("sec-fetch-site", "none")])
+            .await
+            .status(),
+        303
+    );
+    assert_eq!(site.track_from(&[]).await.status(), 303);
 }

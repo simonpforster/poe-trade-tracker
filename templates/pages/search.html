@@ -1,14 +1,14 @@
 {% extends "base.html" %}
 {% block title %}{{ label }} · poe-trade-tracker{% endblock %}
-{% block head %}<script src="/static/app.js" defer></script>{% endblock %}
 {% block content %}
+<p class="dim" id="no-storage" hidden>Your browser is blocking storage, so the watch list can't be saved.</p>
 <div class="bar">
   <h1>{{ label }}</h1>
   <button type="button" class="btn" id="watch-btn" data-id="{{ id }}" data-label="{{ label }}" hidden>Watch</button>
 </div>
 <p class="dim">{{ league }} · {{ realm }} · <span class="badge st-{{ state }}">{{ state }}</span> {{ state_note }}</p>
-<div class="choices" aria-label="Range">{% for c in ranges %}<a href="{{ c.href }}"{% if c.current %} aria-current="true"{% endif %}>{{ c.text }}</a>{% endfor %}</div>
-<div class="choices" aria-label="Unit">{% for c in units %}<a href="{{ c.href }}"{% if c.current %} aria-current="true"{% endif %}>{{ c.text }}</a>{% endfor %}</div>
+<div class="choices" role="group" aria-label="Range">{% for c in ranges %}<a href="{{ c.href }}"{% if c.current %} aria-current="true"{% endif %}>{{ c.text }}</a>{% endfor %}</div>
+<div class="choices" role="group" aria-label="Unit">{% for c in units %}<a href="{{ c.href }}"{% if c.current %} aria-current="true"{% endif %}>{{ c.text }}</a>{% endfor %}</div>
 <div class="card">
   <div class="ch-wide">{{ wide|safe }}</div>
   <div class="ch-narrow">{{ narrow|safe }}</div>
