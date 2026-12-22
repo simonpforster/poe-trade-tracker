@@ -2,7 +2,7 @@
 
 ## Status
 
-**Part 1 (budget policy): Proposed, not decided.** The owner is reviewing it; the recommendation below is mine. **Part 2 (REST API v1): Proposed**, a sketch to build the first version from. The endpoints poe-queue needs are marked.
+**Part 1 (budget policy): Proposed, not decided.** The owner is reviewing it; the recommendation below is mine. **Part 2 (REST API v1): the endpoints are Proposed, a sketch to build from; the published spec and how it is produced are Decided** (owner requirement, 2026-12-22). The endpoints poe-queue needs are marked.
 
 ## Context
 
@@ -59,7 +59,7 @@ poe-queue's entries are real demand from real users, a small and predictable set
 
 ## Part 2: REST API v1 (sketch)
 
-JSON over HTTPS, `/api/v1`. A search's id is the hex of the first 16 bytes of its hash (32 characters); that is the only form. Realm and league are in the data, not the path, except where noted. Prices are returned in the requested `unit` (`divine`, `chaos` or `exalted`) and also as listed where it makes sense. **Seller names never appear.** Everything is public and read-only except registration. The OpenAPI document is generated from the handlers and served at `/api/v1/openapi.json`.
+JSON over HTTPS, `/api/v1`. A search's id is the hex of the first 16 bytes of its hash (32 characters); that is the only form. Realm and league are in the data, not the path, except where noted. Prices are returned in the requested `unit` (`divine`, `chaos` or `exalted`) and also as listed where it makes sense. **Seller names never appear.** Everything is public and read-only except registration. The OpenAPI document is generated from the code (next section).
 
 ```yaml
 openapi: 3.1.0
@@ -121,6 +121,18 @@ paths:
     get: { summary: Budget use, queue depth, paused state (a ban or restriction) }
 ```
 
+### The published spec (decided)
+
+The REST API ships with a spec, and the spec is the contract between this service and poe-queue, its first consumer.
+
+- **OpenAPI 3.1, generated from the Rust code**, so it can't drift: request and response types in the adapter crate derive their schemas, and each handler carries its path, parameters and response codes. I recommend **utoipa** (with its Axum integration): it is the most widely used generator for Axum, derives schemas from the same structs serde uses, and emits 3.1. The alternative, `aide`, infers more from handler signatures but has a smaller user base. The choice is cheap to reverse as long as the DTOs stay in the adapter crate; the domain doesn't depend on it. Neither crate's current version or 3.1 support was checked here; confirm when adding it.
+- **Served** at `/api/v1/openapi.json` (long ETag, short cache). It is the same document the tests and CI use.
+- **Docs page** at `/api/v1/docs`: rendered **on the server** from the spec with Askama, as plain HTML (operations grouped by tag, parameters, response shapes, the error types), no JavaScript and no third-party assets. That keeps poe-queue's small-page rules (poe-queue ADR 0004), where the usual renderers (Swagger UI, Redoc, Scalar) ship hundreds of kilobytes of script. There is no "try it" console; the examples are copyable `curl` lines. If the owner wants one later it can lazy-load a self-hosted renderer from the docs page without touching the API.
+- **Versioned with the API.** `info.version` is the API's semantic version, and the path prefix carries the major (`/api/v1`). Additive changes (new optional fields, endpoints, enum values documented as open) raise the minor. A breaking change (removing or renaming a field, narrowing a type, making a parameter required, changing semantics) requires a new major, served beside the old one for a deprecation period.
+- **CI guards the spec.** A command in the app's binary (e.g. `poe-trade-tracker openapi`) prints the generated spec; the repo commits it as `openapi.json`. A test and the CI job fail when the generated spec differs from the committed file, so every API change shows in the PR diff and its review. A second CI step compares the spec with the one on `main` using a breaking-change checker (for example `oasdiff`; tool not evaluated here) and fails on a breaking change inside the same major.
+- **Releases attach it.** The release workflow (release-please, same as poe-queue) uploads `openapi.json` to each GitHub release, so a consumer can pin to a released contract and poe-queue can generate or check its client against a tagged version.
+- **Contract tests.** Integration tests call the real server and validate a sample of responses (success and each documented error) against the generated schemas, since annotations on handlers can claim a status code the handler never returns.
+
 Shapes:
 
 - **Search:** `id`, `realm`, `league`, `label`, `state` (`pending` before its first snapshot, `active`, `dormant`, `expired`, `ended`), `refresh_interval_s`, `next_refresh_at`, `latest` (`taken_at`, `outcome`, `median`, `cheapest`, `total`, in the requested unit) and `degraded` (true when overdue for pinned searches). `query` is included on request (`?include=query`), since it is public anyway.
@@ -129,7 +141,7 @@ Shapes:
 
 **What poe-queue needs** (the marked endpoints): `POST /searches` and `/searches/batch` to register an entry's link (the response says whether it can be priced, so it can show "not a trade search" or "expired"), `GET /latest` for the value of every entry on a board in one call, and `GET /searches/{id}/history` for the entry's chart. It replaces `trade_link_prices` and `price_points` (poe-queue ADRs 0012 and 0016) with these reads. The statistic stays the median of the 5 cheapest instant buyout listings; poe-queue converts to its group's display unit with `unit=`.
 
-Versioning: additive changes stay in v1; a breaking change gets `/api/v2` and a deprecation period. Caching headers follow ADR 0002.
+Caching headers follow ADR 0002; versioning is in "The published spec" above.
 
 ## Consequences
 
