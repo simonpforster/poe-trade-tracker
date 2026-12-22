@@ -3,6 +3,10 @@
 # ---- Dependencies --------------------------------------------------------
 FROM rust:1.100.1-bookworm AS deps
 WORKDIR /src
+# aws-lc-sys (rustls) builds with cmake.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake \
+ && rm -rf /var/lib/apt/lists/*
 # The toolchain file decides the compiler; the base image only saves a download.
 COPY rust-toolchain.toml ./
 RUN rustup toolchain install
