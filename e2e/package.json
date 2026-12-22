@@ -1,0 +1,12 @@
+{
+  "name": "poe-trade-tracker-e2e",
+  "private": true,
+  "description": "Browser tests for poe-trade-tracker (Playwright)",
+  "scripts": {
+    "test": "playwright test",
+    "report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}

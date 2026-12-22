@@ -1,0 +1,28 @@
+{% if tiles.is_empty() %}<p class="dim">Nothing here yet.</p>{% else %}
+<ul class="tiles">
+{% for t in tiles %}
+<li class="tile" data-id="{{ t.id }}" data-label="{{ t.label }}">
+{% if t.known %}
+  <div class="t-head"><a class="t-name" href="/s/{{ t.id }}">{{ t.label }}</a><span class="badge st-{{ t.state }}">{{ t.state }}</span></div>
+  <div class="dim t-meta">{{ t.league }} · {{ t.realm }}</div>
+  <div class="t-body">{{ t.spark|safe }}
+    <div>{% if !t.price.is_empty() %}<span class="price t-price">{{ t.price }}</span> <span class="dim">{{ t.unit }}</span>{% else %}<span class="dim">{{ t.note }}</span>{% endif %}
+    {% if !t.change.is_empty() %}<div class="chg {{ t.direction }}">{{ t.change }}</div>{% endif %}</div>
+  </div>
+{% else %}
+  <div class="t-head"><span class="t-name">Unknown search</span></div>
+  <div class="dim t-meta">The service isn't tracking this one.</div>
+{% endif %}
+{% if tools %}
+  <div class="t-tools">
+    {% if t.known %}<label class="dim t-cmp"><input type="checkbox" class="t-sel" aria-label="Compare {{ t.label }}"> compare</label>{% endif %}
+    <button type="button" class="btn sm" data-act="up" aria-label="Move {{ t.label }} up">↑</button>
+    <button type="button" class="btn sm" data-act="down" aria-label="Move {{ t.label }} down">↓</button>
+    <button type="button" class="btn sm" data-act="rename" aria-label="Rename {{ t.label }}" title="Rename {{ t.label }}">✎</button>
+    <button type="button" class="btn sm" data-act="remove" aria-label="Remove {{ t.label }}" title="Remove {{ t.label }}">✕</button>
+  </div>
+{% endif %}
+</li>
+{% endfor %}
+</ul>
+{% endif %}

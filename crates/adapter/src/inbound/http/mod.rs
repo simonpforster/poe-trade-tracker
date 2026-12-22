@@ -1,20 +1,19 @@
 pub mod api;
 pub mod chart;
-mod pages;
+pub mod pages;
 
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::get;
 use sqlx::SqlitePool;
 
-pub fn router(pool: SqlitePool, api: api::ApiState) -> Router {
+pub fn router(pool: SqlitePool, api: api::ApiState, pages: pages::PagesState) -> Router {
     let api = api::router(api);
     Router::new()
-        .route("/", get(pages::home))
-        .route("/charts/demo", get(chart::demo::page))
         .route("/healthz", get(healthz))
         .with_state(pool)
         .merge(api)
+        .merge(pages::router(pages))
 }
 
 /// Healthy when the database answers.

@@ -1,0 +1,198 @@
+//! Tiles: a search as a sparkline, its latest median and its change. The watch list
+//! fetches them as an HTML fragment; the browse page renders the same ones.
+
+use askama::Template;
+use axum::extract::{Query, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+
+use poe_trade_tracker_application::port::search_repo::{SearchId, SearchRecord};
+use poe_trade_tracker_application::port::snapshot_repo::LatestSnapshot;
+use poe_trade_tracker_domain::snapshot::{Outcome, Resolution};
+use poe_trade_tracker_domain::state::SearchState;
+
+use super::common::{
+    Cache, MAX_TILES, PageError, PagesState, Unit, chart_points, hex, page, parse_id,
+};
+use crate::inbound::http::chart::{Point, Series, Spec, TimeRange, change_pct, price, sparkline};
+
+const DAY: i64 = 86_400;
+const SPARK_SPAN: i64 = 7 * DAY;
+
+pub struct TileView {
+    pub id: String,
+    pub known: bool,
+    pub label: String,
+    pub realm: &'static str,
+    pub league: String,
+    pub state: &'static str,
+    pub spark: String,
+    pub price: String,
+    pub unit: &'static str,
+    /// Why there is no price, when there isn't one.
+    pub note: &'static str,
+    pub change: String,
+    pub direction: &'static str,
+}
+
+impl TileView {
+    fn unknown(id: &[u8; 16]) -> Self {
+        Self {
+            id: hex(id),
+            known: false,
+            label: "Unknown search".into(),
+            realm: "",
+            league: String::new(),
+            state: "",
+            spark: String::new(),
+            price: String::new(),
+            unit: "",
+            note: "",
+            change: String::new(),
+            direction: "",
+        }
+    }
+}
+
+fn change_text(points: &[Point]) -> (String, &'static str) {
+    let Some(change) = change_pct(points, DAY).or_else(|| change_pct(points, 7 * DAY)) else {
+        return (String::new(), "");
+    };
+    if change.pct.abs() < 0.05 {
+        return (format!("unchanged in {}", change.label()), "flat");
+    }
+    let (arrow, direction) = if change.pct > 0.0 {
+        ("▲", "up")
+    } else {
+        ("▼", "down")
+    };
+    let digits = usize::from(change.pct.abs() < 1.0);
+    (
+        format!(
+            "{arrow} {:.digits$}% in {}",
+            change.pct.abs(),
+            change.label()
+        ),
+        direction,
+    )
+}
+
+fn note(state: SearchState, latest: Option<&LatestSnapshot>) -> &'static str {
+    match latest.map(|l| l.outcome) {
+        Some(Outcome::NoListings) => "none listed",
+        Some(Outcome::NoRates) => "no rates yet",
+        Some(Outcome::Expired) => "expired",
+        Some(Outcome::Priced) => "",
+        None if state == SearchState::Pending => "waiting for a price",
+        None => "no price yet",
+    }
+}
+
+/// Tiles for `records`, in order; `None` is an id nobody tracks.
+pub async fn build(
+    state: &PagesState,
+    records: &[Result<SearchRecord, [u8; 16]>],
+) -> Result<Vec<TileView>, PageError> {
+    let ids: Vec<SearchId> = records
+        .iter()
+        .filter_map(|r| r.as_ref().ok().map(|r| r.id))
+        .collect();
+    let now = state.clock.now();
+    let size = Resolution::Hours6.seconds();
+    let to = now.div_euclid(size) * size + size;
+    let from = to - SPARK_SPAN;
+    let range = TimeRange { from, to };
+    let (latest, history) = tokio::try_join!(
+        state.snapshots.latest_many(&ids),
+        state
+            .snapshots
+            .history_many(&ids, from, to, Resolution::Hours6),
+    )?;
+    let empty = Vec::new();
+    Ok(records
+        .iter()
+        .map(|entry| match entry {
+            Err(id) => TileView::unknown(id),
+            Ok(record) => {
+                let unit = Unit::Base.label(record.realm);
+                let points = chart_points(history.get(&record.id).unwrap_or(&empty), Unit::Base);
+                let latest = latest.get(&record.id);
+                let spec = Spec {
+                    unit,
+                    range,
+                    width: 96,
+                    height: 28,
+                    supply: false,
+                    max_points: 28,
+                };
+                let series = Series {
+                    label: String::new(),
+                    points,
+                };
+                let (change, direction) = change_text(&series.points);
+                TileView {
+                    id: hex(&record.public_id),
+                    known: true,
+                    label: record.label.clone(),
+                    realm: super::common::realm_name(record.realm),
+                    league: record.league.to_string(),
+                    state: record.state.as_str(),
+                    spark: sparkline(&series, &spec),
+                    price: latest
+                        .filter(|l| l.outcome == Outcome::Priced)
+                        .and_then(|l| l.median)
+                        .map_or_else(String::new, price),
+                    unit,
+                    note: note(record.state, latest),
+                    change,
+                    direction,
+                }
+            }
+        })
+        .collect())
+}
+
+#[derive(Template)]
+#[template(path = "pages/tiles_fragment.html")]
+struct Fragment {
+    tiles: Vec<TileView>,
+    tools: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub struct Params {
+    ids: Option<String>,
+}
+
+/// `GET /fragments/tiles?ids=a,b,c`: the watch list's tiles, in the order asked.
+/// Not a view of any of them: a batch could inflate demand (ADR 0003).
+pub async fn fragment(
+    State(state): State<PagesState>,
+    headers: HeaderMap,
+    Query(params): Query<Params>,
+) -> Result<Response, PageError> {
+    let mut ids: Vec<[u8; 16]> = Vec::new();
+    for text in params.ids.as_deref().unwrap_or("").split(',') {
+        if text.is_empty() {
+            continue;
+        }
+        // A stale entry in the visitor's list must not block the others.
+        let Some(id) = parse_id(text) else {
+            continue;
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.len() > MAX_TILES {
+        return Err(PageError::BadRequest(format!(
+            "at most {MAX_TILES} searches at a time"
+        )));
+    }
+    let mut records = Vec::new();
+    for id in ids {
+        records.push(state.searches.find(&id).await?.ok_or(id));
+    }
+    let tiles = build(&state, &records).await?;
+    page(&headers, &Fragment { tiles, tools: true }, Cache::Short)
+}

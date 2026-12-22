@@ -40,29 +40,5 @@ async fn serves_health_check_and_home_page() {
     assert_eq!(home.status(), 200);
     let body = home.text().await.unwrap();
     assert!(body.contains("<title>poe-trade-tracker</title>"));
-    assert!(body.contains("No searches are tracked yet."));
-}
-
-#[tokio::test]
-async fn serves_the_chart_demo_page() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = connect_database(dir.path().join("test.db")).await.unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            build_app(pool, &AppConfig::default()).unwrap().router,
-        )
-        .await
-        .unwrap();
-    });
-
-    let page = reqwest::get(format!("{base}/charts/demo")).await.unwrap();
-    assert_eq!(page.status(), 200);
-    let body = page.text().await.unwrap();
-    assert!(body.contains("<svg class=\"c-ch\""));
-    assert!(body.contains("<svg class=\"c-sp\""));
-    assert!(body.contains("c-leg"));
-    assert!(!body.contains("src=\"http"));
+    assert!(body.contains("Watch a trade search"));
 }

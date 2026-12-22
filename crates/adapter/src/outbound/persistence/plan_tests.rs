@@ -3,7 +3,7 @@
 use sqlx::SqlitePool;
 
 use super::search_repo::{ACTIVE_SCORES_SQL, NEXT_DUE_SQL, WAKE_SQL, browse_sql};
-use super::snapshot_repo::{HISTORY_SQL, UNPRICED_SQL, latest_sql};
+use super::snapshot_repo::{HISTORY_SQL, UNPRICED_SQL, history_many_sql, latest_sql};
 use crate::connect_database;
 use poe_trade_tracker_application::port::search_repo::BrowseSort;
 
@@ -66,6 +66,20 @@ async fn the_history_range_read_is_one_index_range() {
         ),
         "{plan}"
     );
+    assert!(!plan.contains("USE TEMP B-TREE"), "{plan}");
+}
+
+#[tokio::test]
+async fn history_for_many_seeks_the_unique_key_in_order() {
+    let (pool, _dir) = pool().await;
+    let plan = plan(&pool, &history_many_sql(3), 5).await;
+    assert!(
+        plan.contains(
+            "USING INDEX snapshots_search_time (search_id=? AND taken_at>? AND taken_at<?)"
+        ),
+        "{plan}"
+    );
+    assert!(!plan.contains("SCAN"), "{plan}");
     assert!(!plan.contains("USE TEMP B-TREE"), "{plan}");
 }
 

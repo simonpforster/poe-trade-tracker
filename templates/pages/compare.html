@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Compare · poe-trade-tracker{% endblock %}
+{% block content %}
+<h1>Compare</h1>
+<div class="choices" role="group" aria-label="Range">{% for c in ranges %}<a href="{{ c.href }}"{% if c.current %} aria-current="true"{% endif %}>{{ c.text }}</a>{% endfor %}</div>
+{% if mixed %}<p class="dim">These searches are from both games, so prices are in divine.</p>
+{% else %}<div class="choices" role="group" aria-label="Unit">{% for c in units %}<a href="{{ c.href }}"{% if c.current %} aria-current="true"{% endif %}>{{ c.text }}</a>{% endfor %}</div>{% endif %}
+<div class="card ch-wide">{{ wide|safe }}</div>
+<div class="card ch-narrow">{{ narrow|safe }}</div>
+<div class="card">
+  <ol class="plain">
+  {% for i in items %}<li><a href="/s/{{ i.id }}">{{ i.label }}</a> <span class="dim">{{ i.league }} · {{ i.realm }}</span></li>{% endfor %}
+  </ol>
+</div>
+{% endblock %}

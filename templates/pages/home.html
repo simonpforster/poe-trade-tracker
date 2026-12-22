@@ -1,6 +1,30 @@
 {% extends "base.html" %}
 {% block title %}poe-trade-tracker{% endblock %}
 {% block content %}
-<h1>Price history for Path of Exile trade searches</h1>
-<div class="card"><p class="dim">No searches are tracked yet.</p></div>
+<h1>Path of Exile prices, over time</h1>
+<p class="dim" id="no-storage" hidden>Your browser is blocking storage, so the watch list can't be saved. You can still open any search by its address.</p>
+<section id="watch" class="card" aria-label="Your watch list" hidden>
+  <div class="bar"><h2>Your searches</h2><button type="button" class="btn" data-act="compare" disabled>Compare selected</button></div>
+  <div id="tiles" aria-live="polite"></div>
+  <p class="dim">Your list and your labels are kept in this browser only.</p>
+</section>
+<section id="intro" class="card">
+  <h2>Watch a trade search</h2>
+  <p>Paste a link from the official trade site. We search it every so often and chart the median of the five cheapest listings, so you can see when a price moves.</p>
+  <p class="dim">The searches you watch are remembered in this browser, with no account. Without JavaScript you can still open any search by its address.</p>
+</section>
+<section class="card">
+  <h2>Track a search</h2>
+{% include "pages/track_form.html" %}
+</section>
+{% if !leagues.is_empty() %}
+<section class="card">
+  <h2>Browse searches by league</h2>
+  <ul class="plain">
+  {% for l in leagues %}
+    <li><a href="{{ l.href }}">{{ l.name }}</a> <span class="dim">{{ l.realm }}{% if l.ended %}, ended{% endif %}</span></li>
+  {% endfor %}
+  </ul>
+</section>
+{% endif %}
 {% endblock %}

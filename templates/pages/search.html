@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}{{ label }} · poe-trade-tracker{% endblock %}
+{% block content %}
+<p class="dim" id="no-storage" hidden>Your browser is blocking storage, so the watch list can't be saved.</p>
+<div class="bar">
+  <h1>{{ label }}</h1>
+  <button type="button" class="btn" id="watch-btn" data-id="{{ id }}" data-label="{{ label }}" hidden>Watch</button>
+</div>
+<p class="dim">{{ league }} · {{ realm }} · <span class="badge st-{{ state }}">{{ state }}</span> {{ state_note }}</p>
+<div class="choices" role="group" aria-label="Range">{% for c in ranges %}<a href="{{ c.href }}"{% if c.current %} aria-current="true"{% endif %}>{{ c.text }}</a>{% endfor %}</div>
+<div class="choices" role="group" aria-label="Unit">{% for c in units %}<a href="{{ c.href }}"{% if c.current %} aria-current="true"{% endif %}>{{ c.text }}</a>{% endfor %}</div>
+<div class="card">
+  <div class="ch-wide">{{ wide|safe }}</div>
+  <div class="ch-narrow">{{ narrow|safe }}</div>
+  <p class="c-cap">{{ alt }}</p>
+</div>
+{% if let Some(l) = latest %}
+<div class="card">
+  <h2>Latest</h2>
+  <p><span class="price">{{ l.median }}</span> <span class="dim">{{ unit }} median of the 5 cheapest</span> · cheapest <span class="price">{{ l.cheapest }}</span> · {{ l.total }} listed · <span class="dim">{{ l.updated }}</span></p>
+  {% if !l.note.is_empty() %}<p class="dim">{{ l.note }}</p>{% endif %}
+{% if !rows.is_empty() %}
+  <table>
+    <thead><tr><th scope="col">#</th><th scope="col">Price</th><th scope="col">In {{ unit }}</th><th scope="col">Posted</th></tr></thead>
+    <tbody>
+    {% for r in rows %}<tr><td>{{ r.rank }}</td><td>{{ r.listed }} {{ r.currency }}</td><td>{{ r.converted }}</td><td class="dim">{{ r.listed_at }}</td></tr>{% endfor %}
+    </tbody>
+  </table>
+{% endif %}
+</div>
+{% endif %}
+<div class="card">
+  <h2>The search</h2>
+  <p>{{ label }}, in {{ league }}.{% if let Some(u) = trade_url %} <a href="{{ u }}" rel="noopener noreferrer nofollow">Open it on the trade site</a>.{% endif %}</p>
+  {% if let Some(q) = query %}<details><summary>Query</summary><pre>{{ q }}</pre></details>{% endif %}
+</div>
+{% endblock %}

@@ -24,7 +24,8 @@ pub struct Change {
 
 impl Change {
     /// "24h", "6h", "7d": the span the percentage really covers.
-    fn label(self) -> String {
+    #[must_use]
+    pub fn label(self) -> String {
         let hours = (self.span_secs + 1800) / 3600;
         if hours < 48 {
             format!("{}h", hours.max(1))

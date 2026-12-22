@@ -136,6 +136,16 @@ pub trait SnapshotRepository: Send + Sync {
         resolution: Resolution,
     ) -> Result<Vec<HistoryPoint>, RepoError>;
 
+    /// [`Self::history`] for several searches in one query (at most
+    /// [`MAX_BATCH`]), for list sparklines. A search with no snapshot in the range is absent.
+    async fn history_many(
+        &self,
+        searches: &[SearchId],
+        from: i64,
+        to: i64,
+        resolution: Resolution,
+    ) -> Result<HashMap<SearchId, Vec<HistoryPoint>>, RepoError>;
+
     /// The newest snapshot of each search that has one, for at most
     /// [`MAX_BATCH`] searches.
     async fn latest_many(

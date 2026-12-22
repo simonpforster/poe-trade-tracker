@@ -32,6 +32,7 @@ use crate::config::ApiConfig;
 use error::{ApiError, Kind};
 
 pub use openapi::{API_VERSION, spec_json};
+pub use searches::{RegisterError, register_search};
 
 /// The registration body is a link or a query of at most 64 KiB; this leaves room for escaping.
 const REGISTER_BODY_LIMIT: usize = 256 * 1024;
@@ -50,8 +51,8 @@ pub struct ApiState {
     pub clock: Arc<dyn Clock>,
     /// How long a registration waits for the first snapshot before answering `pending`.
     pub first_snapshot_wait: Duration,
-    limits: Arc<limits::Limits>,
-    clients: Arc<client::ClientResolver>,
+    pub(crate) limits: Arc<limits::Limits>,
+    pub(crate) clients: Arc<client::ClientResolver>,
 }
 
 /// The ports the API stands on.

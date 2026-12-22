@@ -32,6 +32,18 @@ pub(super) const HISTORY_SQL: &str = "SELECT id, taken_at, outcome, total, media
     base_per_divine, unconverted FROM snapshots
     WHERE search_id = ? AND taken_at >= ? AND taken_at < ? ORDER BY taken_at";
 
+/// Several searches' snapshots in a time range: `search_id IN (?s)`, so the unique key
+/// serves each search as a range seek.
+pub(super) fn history_many_sql(count: usize) -> String {
+    let marks = vec!["?"; count].join(",");
+    format!(
+        "SELECT search_id, id, taken_at, outcome, total, median, cheapest,
+                base_per_divine, unconverted FROM snapshots
+         WHERE search_id IN ({marks}) AND taken_at >= ? AND taken_at < ?
+         ORDER BY search_id, taken_at"
+    )
+}
+
 /// The newest snapshot of each of the searches in `?`s: a seek per search on
 /// the unique key, not a scan of its history.
 pub(super) fn latest_sql(count: usize) -> String {
@@ -328,6 +340,53 @@ impl SnapshotRepository for SqliteSnapshotRepository {
             })
             .collect::<Result<Vec<_>, RepoError>>()?;
         Ok(thin(&points, resolution))
+    }
+
+    async fn history_many(
+        &self,
+        searches: &[SearchId],
+        from: i64,
+        to: i64,
+        resolution: Resolution,
+    ) -> Result<HashMap<SearchId, Vec<HistoryPoint>>, RepoError> {
+        if searches.len() > MAX_BATCH {
+            return Err(RepoError::Invalid(format!(
+                "at most {MAX_BATCH} searches at a time"
+            )));
+        }
+        if searches.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // Only `?` marks are interpolated; the ids are bound.
+        let mut query =
+            sqlx::query_as::<_, LatestRow>(sqlx::AssertSqlSafe(history_many_sql(searches.len())));
+        for id in searches {
+            query = query.bind(id.0);
+        }
+        let rows = query
+            .bind(from)
+            .bind(to)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| db_err(&e))?;
+        let mut grouped: HashMap<SearchId, Vec<SnapshotPoint>> = HashMap::new();
+        for row in &rows {
+            grouped
+                .entry(SearchId(row.search_id))
+                .or_default()
+                .push(SnapshotPoint {
+                    taken_at: row.point.taken_at,
+                    outcome: row.point.outcome()?,
+                    total: to_u32("total", row.point.total)?,
+                    median: row.point.median,
+                    cheapest: row.point.cheapest,
+                    base_per_divine: row.point.base_per_divine,
+                });
+        }
+        Ok(grouped
+            .into_iter()
+            .map(|(id, points)| (id, thin(&points, resolution)))
+            .collect())
     }
 
     async fn latest_many(
