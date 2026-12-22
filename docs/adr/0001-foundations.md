@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, except where a section is marked **Open**. The decisions were made by the project owner on 2026-12-22. Storage is ADR 0002; the budget policy and the REST API are ADR 0003.
+The decisions 1 to 10 below were made by the project owner on 2026-12-22 and are **Decided**, as are the seller-name rule (6) and the budget policy (ADR 0003). The following are **Proposed** (the author's design, for the owner to confirm): the canonicalisation details in 5, the chart specifics in 9, the whole league lifecycle section and the PoE1 id handling, which the coordinator chose and the owner may overrule. Anything marked **Open** or **unverified** is not settled. Storage is ADR 0002; the budget policy and the REST API are ADR 0003.
 
 ## Context
 
@@ -30,7 +30,7 @@ The trade client, the rate limiter, the FIFO request queue (poe-queue ADR 0015) 
 
 ### 3. Both realms
 
-PoE1 and PoE2. **Realm is part of every key**: search identity, league, currency rates, API paths. Endpoints differ by realm (`/api/trade/*` for PoE1, `/api/trade2/*` for PoE2, see "PoE1 search ids" below). One rate-limit queue serves both, because the budget is per IP, not per realm.
+PoE1 and PoE2. **Realm is part of every key**: search identity, league, currency rates, API paths. Endpoints differ by realm (`/api/trade/*` for PoE1, `/api/trade2/*` for PoE2, see "PoE1 search ids" below). One rate-limit queue serves both, on the assumption that the budget is per IP and not per realm. That is **unverified**: PoE1 and PoE2 may have separate rate-limit policies (different `X-Rate-Limit-Policy` values), which would double the capacity numbers in ADR 0003. The limiter maps requests to policies by the header, so it copes either way; the one live request below checks it.
 
 ### 4. Instant buyout only
 
@@ -44,9 +44,15 @@ A search is identified by its query, not by its URL. Registration does this:
 
 1. Take the id from the link (or accept a query object directly, see "PoE1 search ids").
 2. Decode it (base64url, gunzip, capped at 64 KiB, must be a JSON object; poe-queue ADR 0012).
-3. Normalise: set `status` to `securable`, drop `sort`, sort all object keys recursively. Array order is kept, because it can matter (stat groups).
-4. Hash `realm \0 league \0 canon_version \0 canonical JSON` with SHA-256 (NUL-separated, so the fields can't run together). The first 16 bytes, in hex, are the search's public id; the full hash is stored but not exposed.
+3. Normalise, **Proposed**:
+   - set `status` to `{"option": "securable"}`. On PoE1 that status value is **unverified**; check it in the live request below;
+   - drop `sort` from the canonical form. It is **restored before sending**: the request is sent with `"sort": {"price": "asc"}`, as poe-queue ADR 0012 does, so the 10 listings fetched are the cheapest;
+   - **reject** a query that filters on an account (the trade site's `trade_filters` account filter; the exact path is unverified). The canonical query is public, and an account name in it would publish a seller. Rejecting, not stripping, because stripping would change what the search means and record the wrong data (error type `account-filter`);
+   - serialise as **RFC 8785 (JCS)**: keys sorted recursively, numbers in their shortest form, strings in Unicode NFC. Array order is kept, because it can matter (stat groups). Without a fixed number and Unicode form two clients that mean the same search would hash differently.
+4. Hash `realm \0 league \0 canon_version \0 canonical JSON` with SHA-256 (NUL-separated, so the fields can't run together). The search's **public id is the first 16 bytes, in hex, stored in its own unique column** (ADR 0002), not recomputed as a prefix. The full hash is stored but not exposed. A collision on those 16 bytes is rejected at insert as an error.
 5. Store the canonical query once.
+
+Public labels are **derived from the query** (item name or type and a short filter summary), never typed by a caller, so nobody can publish arbitrary text through a registration.
 
 Different URLs for the same search (`/live`, a query string, a differently ordered key, a `sort` change) collapse to one tracked search. Registering it again is a no-op that returns the existing search.
 
@@ -58,7 +64,7 @@ Leagues are matched case-sensitively as the site spells them, after percent-deco
 
 Each snapshot keeps **at least the 10 cheapest** listings (one fetch page): amount and currency as listed, listing id, indexed (listed) time, item id and the **seller account name**. Prices are stored as listed and converted when read (ADR 0002), so a better rate source can be applied to old points under a new rates version.
 
-Seller names are stored, "just in case", but they are **kept out of the public API and out of the dumps** unless the owner decides otherwise. Republishing sellers in bulk is a GDPR and ToS concern, and a seller name is personal data. Storing them still needs a retention rule; that is **Open**: propose deleting the seller column from listings older than a league's end plus 90 days, or never, owner to decide.
+Seller names are stored and **kept indefinitely** (owner, 2026-12-22), and are **never exposed publicly**: not in the API, not in the Parquet dumps, not in any public bucket, not in a query label. Republishing sellers in bulk is a GDPR and ToS concern, and a seller name is personal data. Because they live in the database, its Litestream replica goes in a **private** bucket, separate from the public export bucket (ADR 0002). A deletion on request (a seller asking to be removed) is possible, since sellers have their own table, but there is no process for it yet.
 
 ### 7. All data is public, no user accounts
 
@@ -82,31 +88,31 @@ Server-rendered HTML, inline critical CSS, small pages, lazy-loaded enhancement 
 
 Hexagonal architecture in a three-crate Cargo workspace (`domain`, `application`, `adapter`; poe-queue ADR 0001), Axum, sqlx with SQLite, Askama templates, the same Conventional Commits and git hooks (cheapest check first), the same CI chain and release-please releases. The scaffolding is a separate piece of work; this ADR doesn't specify it.
 
-## League lifecycle
+## League lifecycle (Proposed)
 
 Leagues are discovered, not configured.
 
-- **Detect start:** read the league list from the site. The authoritative source is the trade site's leagues data; poe-queue already reads league names from PoE2 Scout (poe-queue ADR 0003). The adapter polls once an hour (a non-trade, non-rate-limited source where possible, so it costs no budget) and records each league with its realm, `first_seen` and `ended_at`. **To check before building:** which endpoint lists PoE1 and PoE2 leagues without spending trade budget; I did not verify one.
-- **Detect end:** a league ends when it disappears from the list or is flagged ended (the exact signal needs checking against a real league end, **Open**). Temporary leagues turn into Standard at their end; the service doesn't follow a search across that move. Standard and Hardcore (permanent leagues) never end; they get no archive, only the normal budget.
-- **On end:** mark the league `ended`, stop refreshing all of its searches (a search in an ended league is dormant for ever), keep reading allowed.
-- **Archive:** export the league's history to Parquet on R2 (ADR 0002), then, after a grace period (default 30 days, so people can still chart it from the live DB), move it out of the live database. Charts of archived leagues are served from the Parquet export (read through DuckDB or a pre-rendered summary; the mechanism is decided when it is built, ADR 0002 lists the options).
-- **Leagues that start mid-flight** (a new league with no history): registering a search for a league we don't know yet triggers the league-list poll once; if it is still unknown the registration is refused ("unknown league").
+- **Sources, Proposed and unverified.** PoE2: PoE2 Scout's league list (poe-queue ADR 0003 reads league names from it; its OpenAPI spec is scoped by realm and league, and I did not check the list endpoint). PoE1: the trade site's leagues data (I believe `/api/trade/data/leagues`, from memory, not checked) or PoE2 Scout doesn't cover PoE1. A source that doesn't use trade budget is preferred; if the only source is the trade site, the poll is one request an hour from the headroom share (ADR 0003). The adapter records each league with realm, `first_seen` and `ended_at`.
+- **Detect end:** a league ends when it disappears from the list or is flagged ended. The exact signal needs checking against a real league end (**Open**). Temporary leagues turn into Standard at their end; the service doesn't follow a search across that move. Standard and Hardcore (permanent leagues) never end and get the retention rules in ADR 0002 instead of an archive.
+- **On end:** mark the league `ended` (a search state, not dormancy), stop refreshing all its searches for good, keep reading allowed.
+- **Archive:** export the league's history to Parquet on R2 for download (ADR 0002), and **precompute** each search's downsampled series into a table in the live database (`archive_series`, ADR 0002). Charts of archived leagues are served from that table, so the Parquet files are only downloads. After a grace period (default 30 days) the raw snapshots and listings leave the live database.
+- **Leagues that start mid-flight:** registering a search for a league we don't know yet triggers the league-list poll once; if it is still unknown the registration is refused ("unknown league").
 
 ## PoE1 search ids
 
 poe-queue ADR 0012 noted that PoE1's trade site used short opaque server-side ids (e.g. `Ab3LSL5Fq`) that can't be decoded. Research on 2026-12-22 (community docs and sources only, no requests to the trade site):
 
 - poedb's wiki page "Official Trade Search" ([poedb.tw/API:Trade](https://poedb.tw/API%3ATrade)) documents only `POST` (or `GET ?q=`) `https://www.pathofexile.com/api/trade/search/{league}` and `GET .../api/trade/fetch/{id,id,...}?query={id}`. It has no call that turns a short id back into a query. A search engine summary suggested one existed; the page itself doesn't say so. I treat resolution of short ids as **not possible**.
-- A community issue ([rodgons/poe-tracker #66](https://github.com/rodgons/poe-tracker/issues/66), opened 2026-11-25) says that **since PoE1 patch 3.29.3b (2026-09-04)** the PoE1 URL is `https://www.pathofexile.com/trade/search/{league}/{base64url-nopad(gzip(query JSON))}`, the same encoding as trade2, and that the search API returns that string as the id. It says the old `?q=` form is being phased out. It is one third-party source. I have **not** verified it against the live site, and it doesn't say whether pre-patch short ids still work in the browser.
+- A community issue ([rodgons/poe-tracker #66](https://github.com/rodgons/poe-tracker/issues/66), opened 2026-11-25) says that **since PoE1 patch 3.29.3b (2026-09-04)** the PoE1 URL is `https://www.pathofexile.com/trade/search/{league}/{base64url-nopad(gzip(query JSON))}`, the same encoding as trade2, and that the search API returns that string as the id. It says the old `?q={json}` form is being phased out, but Awakened PoE Trade still uses it. It is one third-party source. I have **not** verified it against the live site, and it doesn't say whether pre-patch short ids still work in the browser.
 - PoE1 equivalents of the trade2 endpoints, by path: `/api/trade/search/{league}`, `/api/trade/fetch/{ids}?query={id}`, `/api/trade/exchange/{league}` (the same shape as trade2's, on the PoE1 prefix). `/api/trade/data/items|stats|static` I know from memory of the site, not from a source I read.
 
 Decision (made by the coordinator on 2026-12-22; the owner may overrule it):
 
-1. PoE1 links are parsed with the same rules as trade2, with the path prefix `trade/search/{league}/{id}` instead of `trade2/search/poe2/{league}/{id}`.
+1. PoE1 links are parsed with the same rules as trade2, with the path prefix `trade/search/{league}/{id}` instead of `trade2/search/poe2/{league}/{id}`. The old `…/search/{league}?q={json}` form is **also accepted**, on both realms: the JSON in `q` is the query, so it needs no decoding.
 2. An id that doesn't decode (a legacy short id) is refused at registration with a clear message. It is **never** sent to the site to be resolved.
 3. Registration also accepts a **query object** directly (JSON in the request body), for either realm. It goes through the same canonicalisation, so it dedupes with link-based registrations. This is the way for anything we can't decode, and what an API client like poe-queue would use if it already holds the query.
 
-**Open, one check before the PoE1 adapter is built:** one live request, at the normal rate, to confirm that a PoE1 search returns a gzip id that decodes to the submitted query, and that `/api/trade/*` has the headers and shapes assumed above. A live lookup per registration (to resolve short ids) is not part of the decision: no endpoint is known for it.
+**Open, one check before the PoE1 adapter is built:** one live request, at the normal rate, to confirm that a PoE1 search returns a gzip id that decodes to the submitted query, that `/api/trade/*` has the headers and shapes assumed above, that `securable` is the right status value on PoE1, **and whether PoE1 and PoE2 report the same `X-Rate-Limit-Policy`** (one shared budget or two). A live lookup per registration (to resolve short ids) is not part of the decision: no endpoint is known for it.
 
 ## Terms of Use risk
 
