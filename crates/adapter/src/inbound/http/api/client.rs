@@ -41,17 +41,27 @@ impl ClientResolver {
         let Some(name) = self.header.as_ref().filter(|_| self.is_trusted(peer)) else {
             return ClientKey::from_ip(peer);
         };
-        let client = headers
+        // Closest hop first: the last header line, and the right end of each line.
+        let lines: Vec<&str> = headers
             .get_all(name)
             .iter()
             .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.rsplit(','))
-            .filter_map(parse_addr)
-            .find(|ip| !self.is_trusted(*ip));
-        if client.is_none() {
-            tracing::warn!(header = %name, "trusted proxy sent no usable client address; keying on the proxy");
+            .collect();
+        let mut hop = peer;
+        let mut entries = lines.iter().rev().flat_map(|line| line.rsplit(','));
+        for entry in entries.by_ref() {
+            // Anything left of an unreadable entry could be the client's own claim.
+            let Some(ip) = parse_addr(entry) else {
+                tracing::warn!(header = %name, "unreadable client address; keying on the nearest proxy");
+                return ClientKey::from_ip(hop);
+            };
+            if !self.is_trusted(ip) {
+                return ClientKey::from_ip(ip);
+            }
+            hop = ip.to_canonical();
         }
-        ClientKey::from_ip(client.unwrap_or(peer))
+        tracing::warn!(header = %name, "trusted proxy sent no client address; keying on the proxy");
+        ClientKey::from_ip(peer)
     }
 
     fn is_trusted(&self, ip: IpAddr) -> bool {
@@ -158,6 +168,22 @@ mod tests {
         assert_eq!(
             r.resolve(&headers("10.0.0.7, 10.0.0.5"), peer),
             key("10.1.1.1")
+        );
+    }
+
+    #[test]
+    fn several_header_lines_are_read_from_the_last_and_junk_stops_the_search() {
+        let r = resolver("10.0.0.0/8");
+        let peer: IpAddr = "10.1.1.1".parse().unwrap();
+        let key = |ip: &str| ClientKey::from_ip(ip.parse().unwrap());
+        let mut lines = HeaderMap::new();
+        lines.append("cf-connecting-ip", "1.1.1.1".parse().unwrap());
+        lines.append("cf-connecting-ip", "203.0.113.9, 10.0.0.5".parse().unwrap());
+        assert_eq!(r.resolve(&lines, peer), key("203.0.113.9"));
+        // 1.1.1.1 is left of junk, so it is never believed: the nearest proxy is the key.
+        assert_eq!(
+            r.resolve(&headers("1.1.1.1, junk, 10.0.0.5"), peer),
+            key("10.0.0.5")
         );
     }
 
