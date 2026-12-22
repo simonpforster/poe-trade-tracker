@@ -1,4 +1,5 @@
 pub mod clock;
+pub mod demand;
 pub mod league_repo;
 pub mod rate_source;
 pub mod search_repo;

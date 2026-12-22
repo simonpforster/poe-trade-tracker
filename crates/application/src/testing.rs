@@ -14,6 +14,7 @@ use poe_trade_tracker_domain::{CurrencyId, RateTable, Realm};
 
 use crate::port::RepoError;
 use crate::port::clock::Clock;
+use crate::port::demand::{ClientKey, DemandRecorder};
 use crate::port::rate_source::{RateError, RateSource};
 use crate::port::search_repo::SearchId;
 use crate::port::snapshot_repo::{
@@ -168,5 +169,17 @@ pub fn listing(id: &str, amount: f64, currency: &str, seller: &str) -> TradeList
         currency: currency.into(),
         indexed_at: Some(1_000),
         seller: Some(seller.into()),
+    }
+}
+
+/// Remembers the views it was told about.
+#[derive(Default)]
+pub struct RecordingDemand {
+    pub views: Mutex<Vec<(SearchId, ClientKey)>>,
+}
+
+impl DemandRecorder for RecordingDemand {
+    fn record_view(&self, search: SearchId, client: ClientKey) {
+        lock(&self.views).push((search, client));
     }
 }
