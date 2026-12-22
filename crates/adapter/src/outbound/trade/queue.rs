@@ -108,8 +108,16 @@ impl<U: Upstream> Shared<U> {
 }
 
 impl State {
-    /// Fail everything waiting: dropping the waiters tells their callers.
-    fn clear_pending(&mut self) {
+    /// Fail everything waiting with `error` (or, with none, by dropping the
+    /// waiters, which callers read as the queue having stopped).
+    fn clear_pending(&mut self, error: Option<&TradeError>) {
+        if let Some(error) = error {
+            for pending in self.pending.values_mut() {
+                for waiter in pending.waiters.drain(..) {
+                    let _ = waiter.send(Err(error.clone()));
+                }
+            }
+        }
         self.interactive.clear();
         self.background.clear();
         self.pending.clear();
@@ -266,14 +274,15 @@ async fn supervise<U: Upstream>(shared: Arc<Shared<U>>, mut stop: watch::Receive
                     return;
                 }
                 tracing::error!("trade queue worker panicked; failing its requests and restarting");
-                shared.state().clear_pending();
+                let restarted = TradeError::Unavailable("trade worker restarted".into());
+                shared.state().clear_pending(Some(&restarted));
             }
             // Also when the queue is dropped.
             _ = stop.wait_for(|stopping| *stopping) => {
                 worker.abort();
                 let mut state = shared.state();
                 state.stopped = true;
-                state.clear_pending();
+                state.clear_pending(None);
                 return;
             }
         }
@@ -295,6 +304,23 @@ async fn work<U: Upstream>(shared: Arc<Shared<U>>) {
         let reply = send(&shared, &request, lane).await;
         let (waiters, waited, depth) = {
             let mut state = shared.state();
+            let Some(pending) = state.pending.get_mut(&request) else {
+                continue;
+            };
+            if reply.is_none() {
+                // Nobody waited when the answer came; someone may have joined
+                // since, and must not lose the request to the clean-up.
+                pending.waiters.retain(|w| !w.is_closed());
+                if !pending.waiters.is_empty() {
+                    match pending.lane {
+                        Lane::Interactive => state.interactive.push_back(request),
+                        Lane::Background => state.background.push_back(request),
+                    }
+                    drop(state);
+                    shared.wake.notify_one();
+                    continue;
+                }
+            }
             let Some(pending) = state.pending.remove(&request) else {
                 continue;
             };

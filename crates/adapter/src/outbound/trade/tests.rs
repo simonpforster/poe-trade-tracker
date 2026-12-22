@@ -154,3 +154,23 @@ async fn a_long_wait_is_refused_without_sending() {
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn a_block_pauses_the_policy_instead_of_being_met_again() {
+    let (base, hits) = failing_site(&[403; 5]).await;
+    let client = quick_retries(&base);
+    let first = client
+        .send(Endpoint::Search(Realm::Poe2), client.http.get(&base))
+        .await
+        .unwrap_err();
+    assert!(matches!(first, TradeError::RateLimited { .. }), "{first:?}");
+    let second = client
+        .send(Endpoint::Search(Realm::Poe2), client.http.get(&base))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(second, TradeError::RateLimited { .. }),
+        "{second:?}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "the second was not sent");
+}

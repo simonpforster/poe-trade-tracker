@@ -52,7 +52,7 @@ impl Fetched {
     /// `None` for a listing without a price: it can't be compared.
     fn into_listing(self) -> Option<TradeListing> {
         let price = self.listing.price?;
-        if !price.amount.is_finite() || price.amount < 0.0 || price.currency.is_empty() {
+        if !price.amount.is_finite() || price.amount <= 0.0 || price.currency.is_empty() {
             return None;
         }
         Some(TradeListing {
@@ -147,6 +147,7 @@ mod tests {
         for bad in [
             json!({"id": "x", "listing": {"price": {"amount": 1, "currency": null}}, "item": {}}),
             json!({"id": "x", "listing": {"price": {"amount": -1, "currency": "chaos"}}, "item": {}}),
+            json!({"id": "x", "listing": {"price": {"amount": 0, "currency": "chaos"}}, "item": {}}),
             json!({"id": "x", "listing": {"price": {"amount": 1, "currency": ""}}, "item": {}}),
             json!({"id": "x", "listing": {"account": null, "indexed": 3}, "item": {}}),
             json!({"listing": {}, "item": {}}),

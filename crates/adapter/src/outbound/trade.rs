@@ -158,7 +158,12 @@ impl PoeTradeClient {
             .send()
             .await
             .map_err(|e| TradeError::Unavailable(e.to_string()))?;
-        let too_many = response.status() == StatusCode::TOO_MANY_REQUESTS;
+        // A block (the IP, the User-Agent) is treated like a 429: the whole
+        // policy pauses, rather than every queued request meeting the same 403.
+        let too_many = matches!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        );
         let pause = limiter().observe(
             endpoint,
             sent_at,

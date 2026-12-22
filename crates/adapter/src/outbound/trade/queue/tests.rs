@@ -505,3 +505,39 @@ async fn dropping_the_queue_stops_its_worker() {
     tokio::time::sleep(secs(1)).await;
     assert_eq!(Arc::strong_count(&shared), 1, "the worker has ended");
 }
+
+#[tokio::test(start_paused = true)]
+async fn someone_who_joins_as_the_last_waiter_leaves_still_gets_an_answer() {
+    let script = Arc::new(Script::new(secs(10), vec![]));
+    let queue = queue(&script, 10);
+    let gone = ask(&queue, "a").await;
+    tokio::time::sleep(secs(1)).await;
+    gone.abort();
+    tokio::task::yield_now().await;
+    // The worker is still running "a" with nobody waiting; a new caller joins.
+    let joined = ask(&queue, "a").await;
+    assert_eq!(joined.await.unwrap().unwrap().total, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panic_tells_waiters_the_worker_restarted() {
+    struct Panics;
+    #[async_trait]
+    impl Upstream for Panics {
+        async fn run(&self, _: &Search) -> Reply {
+            panic!("boom");
+        }
+        fn limit_state(&self) -> Option<LimitState> {
+            None
+        }
+    }
+    let queue = QueuedTradeSearch::with_upstream(Panics, 10);
+    let error = queue
+        .listings(&link("a"), TradePriority::Interactive)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        TradeError::Unavailable("trade worker restarted".into())
+    );
+}

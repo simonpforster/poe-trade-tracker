@@ -72,7 +72,7 @@ proptest! {
         let _ = serde_json::from_value::<SearchResult>(found);
         if let Ok(f) = serde_json::from_value::<FetchResult>(fetched) {
             for listing in f.into_listings() {
-                prop_assert!(listing.amount.is_finite() && listing.amount >= 0.0);
+                prop_assert!(listing.amount.is_finite() && listing.amount > 0.0);
                 prop_assert!(!listing.currency.is_empty());
             }
         }
