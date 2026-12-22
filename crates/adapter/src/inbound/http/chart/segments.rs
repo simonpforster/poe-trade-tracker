@@ -32,15 +32,15 @@ pub fn segment(points: &[Point], end: i64) -> Segments {
 
     for p in points {
         match (p.outcome, p.median) {
-            (Outcome::Priced, Some(median)) if median.is_finite() => {
+            (Outcome::Priced, Some(median)) if sane(median) => {
                 if let Some(from) = none_from.take() {
                     out.none_listed.push((from, p.t));
                 }
                 run.push(Pt {
                     t: p.t,
                     median,
-                    low: p.low.filter(|v| v.is_finite()).unwrap_or(median),
-                    high: p.high.filter(|v| v.is_finite()).unwrap_or(median),
+                    low: p.low.filter(|v| sane(*v)).unwrap_or(median),
+                    high: p.high.filter(|v| sane(*v)).unwrap_or(median),
                 });
             }
             (Outcome::NoListings, _) => {
@@ -70,6 +70,11 @@ pub fn segment(points: &[Point], end: i64) -> Segments {
         out.none_listed.push((from, end.max(from)));
     }
     out
+}
+
+/// Finite and small enough that scaling cannot overflow.
+fn sane(v: f64) -> bool {
+    v.is_finite() && v.abs() < 1e12
 }
 
 fn close(run: &mut Vec<Pt>, runs: &mut Vec<Vec<Pt>>) {

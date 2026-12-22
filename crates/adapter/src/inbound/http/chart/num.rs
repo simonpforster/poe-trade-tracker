@@ -1,7 +1,10 @@
 //! Number helpers. Pedantic clippy forbids lossy `as` casts, so conversions live here.
 
+/// Exact for any `i64` up to rounding in the last bits: high and low halves converted separately.
 pub fn f(n: i64) -> f64 {
-    f64::from(i32::try_from(n).unwrap_or(if n < 0 { i32::MIN } else { i32::MAX }))
+    let high = i32::try_from(n >> 32).unwrap_or(0);
+    let low = u32::try_from(n & 0xFFFF_FFFF).unwrap_or(0);
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
 }
 
 pub fn fu(n: usize) -> f64 {
@@ -10,7 +13,22 @@ pub fn fu(n: usize) -> f64 {
 
 /// One decimal keeps coordinates short.
 pub fn r1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
+    if v.is_finite() {
+        // + 0.0 turns -0 into 0, which prints shorter.
+        (v * 10.0).round() / 10.0 + 0.0
+    } else {
+        0.0
+    }
+}
+
+/// At most `max` characters, ending in an ellipsis when cut.
+pub fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 pub fn median(values: &mut [f64]) -> Option<f64> {
@@ -105,6 +123,20 @@ mod tests {
         assert_eq!(tick_label(12_500.0, 500.0), "12.5k");
         assert_eq!(tick_label(10_025.0, 25.0), "10025");
         assert_eq!(tick_label(10_100.0, 100.0), "10.1k");
+    }
+
+    #[test]
+    fn converts_large_integers() {
+        assert!((f(5_000_000_000) - 5e9).abs() < 1.0);
+        assert!((f(-5_000_000_000) + 5e9).abs() < 1.0);
+        assert!(f(i64::MAX).is_finite() && f(i64::MIN).is_finite());
+    }
+
+    #[test]
+    fn clips_by_characters() {
+        assert_eq!(clip("abc", 3), "abc");
+        assert_eq!(clip("abcd", 3), "ab…");
+        assert_eq!(clip("ééééé", 4).chars().count(), 4);
     }
 
     #[test]

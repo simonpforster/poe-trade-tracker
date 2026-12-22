@@ -85,13 +85,19 @@ fn collapse(group: &[&Point]) -> Point {
         };
     }
 
-    let outcome = if group.iter().any(|p| p.outcome == Outcome::NoRates) {
+    // The more common gap wins; a tie reads as no rates, the weaker claim.
+    let no_rates = group
+        .iter()
+        .filter(|p| p.outcome == Outcome::NoRates)
+        .count();
+    let outcome = if no_rates * 2 >= group.len() - priced.len() {
         Outcome::NoRates
     } else {
         Outcome::NoListings
     };
+    // A gap starts where its first point did, so shading begins at the real start.
     Point {
-        t,
+        t: group[0].t,
         median: None,
         low: None,
         high: None,
@@ -175,7 +181,18 @@ mod tests {
 
         pts.push(gap(96, Outcome::NoRates));
         let out = thin(&pts, RANGE, 1);
-        assert_eq!(out[0].outcome, Outcome::NoRates);
+        assert_eq!(out[0].outcome, Outcome::NoListings);
+    }
+
+    #[test]
+    fn mixed_gap_bucket_takes_the_majority_and_the_real_start() {
+        let pts = vec![
+            gap(10, Outcome::NoListings),
+            gap(20, Outcome::NoListings),
+            gap(30, Outcome::NoRates),
+        ];
+        let out = thin(&pts, RANGE, 1);
+        assert_eq!((out[0].outcome, out[0].t), (Outcome::NoListings, 10));
     }
 
     #[test]

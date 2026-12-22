@@ -13,11 +13,11 @@ mod segments;
 mod thin;
 mod ticks;
 
-pub use change::{change_pct, describe};
+pub use change::{Change, change_pct, describe};
 pub use render::{compare, line, sparkline};
 pub use segments::{Segments, segment};
 pub use thin::thin;
-pub use ticks::{Tick, nice_ticks, time_ticks};
+pub use ticks::{Tick, nice_ticks, time_ticks, widen};
 
 /// How a snapshot ended (ADR 0002's `outcome`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +54,7 @@ pub struct TimeRange {
 
 impl TimeRange {
     pub(crate) fn span(self) -> i64 {
-        (self.to - self.from).max(1)
+        self.to.saturating_sub(self.from).max(1)
     }
 }
 
@@ -70,4 +70,24 @@ pub struct Spec<'a> {
     pub supply: bool,
     /// Bound on the points drawn per series, whatever the input length.
     pub max_points: usize,
+}
+
+impl<'a> Spec<'a> {
+    /// For narrow layouts (about 360 wide): fewer points and ticks, relatively larger text.
+    #[must_use]
+    pub fn compact(unit: &'a str, range: TimeRange) -> Self {
+        Spec {
+            unit,
+            range,
+            width: 360,
+            height: 220,
+            supply: false,
+            max_points: 60,
+        }
+    }
+
+    /// Narrow specs get larger text and no minimum width (see `.c-sm` in base.html).
+    pub(crate) fn is_compact(&self) -> bool {
+        self.width < 480
+    }
 }

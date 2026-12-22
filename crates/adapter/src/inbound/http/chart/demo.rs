@@ -89,6 +89,11 @@ pub async fn page() -> Response {
             body: compare(&compared, &full(7, false)),
         },
         Card {
+            title: "Compact",
+            note: "The preset for narrow layouts: 360 wide, fewer points and ticks, larger text.",
+            body: line(&week, &Spec::compact("ex", range(7))),
+        },
+        Card {
             title: "Sparklines",
             note: "For watch-list tiles.",
             body: tiles(),

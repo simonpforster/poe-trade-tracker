@@ -27,6 +27,9 @@ pub fn nice_ticks(min: f64, max: f64, max_ticks: usize) -> (Vec<f64>, f64) {
         values.push((k * step * 1e9).round() / 1e9);
         k += 1.0;
     }
+    if values.len() < 2 {
+        values = vec![lo, hi];
+    }
     (values, step)
 }
 
@@ -55,7 +58,7 @@ pub struct Tick {
 const HOUR: i64 = 3600;
 const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * DAY;
-const STEPS: [i64; 11] = [
+const STEPS: [i64; 13] = [
     HOUR,
     2 * HOUR,
     3 * HOUR,
@@ -67,28 +70,47 @@ const STEPS: [i64; 11] = [
     2 * WEEK,
     4 * WEEK,
     13 * WEEK,
+    26 * WEEK,
+    52 * WEEK,
 ];
 /// The epoch was a Thursday, so weeks start 4 days later (Monday, UTC).
 const MONDAY_OFFSET: i64 = 4 * DAY;
+/// From here labels carry the year.
+const YEAR_LABELS_FROM: i64 = 26 * WEEK;
 
-/// Ticks on UTC hour, day or Monday boundaries, at most `max_ticks`.
+/// Ticks on UTC hour, day or Monday boundaries, never more than `max_ticks`,
+/// whatever the range: past a year the step doubles.
 #[must_use]
 pub fn time_ticks(range: TimeRange, max_ticks: usize) -> Vec<Tick> {
     let max_ticks = i64::try_from(max_ticks.max(1)).unwrap_or(1);
-    let step = STEPS
+    let span = range.span();
+    let mut step = STEPS
         .iter()
         .copied()
-        .find(|s| range.span() / s < max_ticks)
+        .find(|s| span / s < max_ticks)
         .unwrap_or(STEPS[STEPS.len() - 1]);
+    while span / step >= max_ticks && step < i64::MAX / 4 {
+        step *= 2;
+    }
     let offset = if step % WEEK == 0 { MONDAY_OFFSET } else { 0 };
-    let mut t = (range.from - offset + step - 1).div_euclid(step) * step + offset;
+    let Some(mut t) = range
+        .from
+        .checked_sub(offset)
+        .and_then(|v| v.checked_add(step - 1))
+        .map(|v| v.div_euclid(step) * step + offset)
+    else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    while t <= range.to {
+    while t <= range.to && i64::try_from(out.len()).unwrap_or(max_ticks) < max_ticks {
         out.push(Tick {
             t,
             label: time_label(t, step),
         });
-        t += step;
+        match t.checked_add(step) {
+            Some(next) => t = next,
+            None => break,
+        }
     }
     out
 }
@@ -100,7 +122,24 @@ fn time_label(t: i64, step: i64) -> String {
     if step < DAY && dt.hour() != 0 {
         return format!("{:02}:00", dt.hour());
     }
+    if step >= YEAR_LABELS_FROM {
+        return format!("{} {}", month_name(dt.month()), dt.year());
+    }
     format!("{} {}", dt.day(), month_name(dt.month()))
+}
+
+/// Widen a flat extent to at least ±5% of its midpoint (and a small absolute
+/// floor), centred, so a 1% wobble does not fill the plot. A series that is all
+/// non-negative keeps its floor at 0.
+#[must_use]
+pub fn widen(min: f64, max: f64) -> (f64, f64) {
+    let mid = f64::midpoint(min, max);
+    let half = (mid.abs() * 0.05).max(0.05);
+    if (max - min) / 2.0 >= half {
+        return (min, max);
+    }
+    let low = mid - half;
+    (if min >= 0.0 { low.max(0.0) } else { low }, mid + half)
 }
 
 fn month_name(m: Month) -> &'static str {
@@ -123,6 +162,56 @@ fn month_name(m: Month) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widen_centres_and_keeps_the_zero_floor() {
+        assert_eq!(widen(100.0, 100.0), (95.0, 105.0));
+        let (lo, hi) = widen(299.0, 301.0);
+        assert!((lo - 285.0).abs() < 1e-9 && (hi - 315.0).abs() < 1e-9);
+        assert_eq!(widen(10.0, 200.0), (10.0, 200.0));
+        let (lo, _) = widen(0.01, 0.02);
+        assert!(lo.abs() < f64::EPSILON);
+        assert!(widen(-1.0, -1.0).0 < -1.0);
+    }
+
+    #[test]
+    fn any_range_honours_max_ticks() {
+        for span in [
+            1,
+            3600,
+            86_400,
+            30 * 86_400,
+            400 * 86_400,
+            40_000 * 86_400,
+            i64::MAX / 2,
+        ] {
+            for max in [2, 5, 8] {
+                let ticks = time_ticks(TimeRange { from: 0, to: span }, max);
+                assert!(ticks.len() <= max, "span {span} max {max}: {}", ticks.len());
+            }
+        }
+        let extreme = time_ticks(
+            TimeRange {
+                from: i64::MIN / 2,
+                to: i64::MAX / 2,
+            },
+            6,
+        );
+        assert!(extreme.len() <= 6);
+    }
+
+    #[test]
+    fn long_ranges_label_months_and_years() {
+        let ticks = time_ticks(
+            TimeRange {
+                from: MON,
+                to: MON + 800 * DAY,
+            },
+            8,
+        );
+        assert!(ticks.iter().all(|t| t.label.len() == 8), "{ticks:?}");
+        assert!(ticks[0].label.ends_with("2026") || ticks[0].label.ends_with("2027"));
+    }
 
     #[test]
     fn price_ticks_are_round_and_cover_the_data() {
