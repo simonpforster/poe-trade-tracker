@@ -31,8 +31,8 @@ Capacity at a given refresh interval:
 
 ### Recommendation: (C), with a floor and caps
 
-1. **Demand sets the interval.** Each search has `demand_7d` (views plus API reads, counted per distinct IP per hour so one client can't inflate it). The refresh interval is a step function of recent demand, from **15 minutes** (the minimum; most-viewed) up to **6 hours** (rarely viewed). The scheduler picks the interval each time it writes a snapshot. The thresholds are tuned against the budget so the sum of `1 / interval` stays under about 80 percent of capacity; if it doesn't, all non-pinned intervals scale up together (B, as a fallback inside C).
-2. **Dormancy.** A search nobody has viewed or read for **N days** (suggest 14, **Open**) goes dormant: history kept and still readable, no refresh. Any view or read wakes it: the next scheduler pass takes it, as a background request, and it starts at a slow interval until demand builds. A search in an ended league is dormant for ever.
+1. **Demand sets the interval.** Each search has `demand_7d` (views plus API reads, counted per distinct IP per hour so one client can't inflate it). Demand is counted at the origin, so it must survive a CDN (ADR 0002): HTML pages and `latest` responses have a TTL of a minute or two, and demand is the **number of distinct hours in the last 7 days in which the search was requested at the origin**, not a request count. A busy search shows up in every hour whatever the cache hit rate; long-cached immutable history URLs are not a demand signal. The refresh interval is a step function of recent demand, from **15 minutes** (the minimum; most-viewed) up to **6 hours** (rarely viewed). The scheduler picks the interval each time it writes a snapshot. The thresholds are tuned against the budget so the sum of `1 / interval` stays under about 80 percent of capacity; if it doesn't, all non-pinned intervals scale up together (B, as a fallback inside C).
+2. **Dormancy.** A search nobody has viewed or read for **N days** (suggest 14, **Open**) goes dormant: history kept and still readable, no refresh. A view or read of a search in a running league wakes it: the wake joins the batched demand flush (no write on the read path) and the next scheduler pass takes it as a background request, starting at a slow interval until demand builds. Wakes are limited per IP (suggest 10 an hour) and globally (suggest 30 an hour, a share of the budget that dormant searches can never exceed). A search in an ended league is dormant for ever and never wakes.
 3. **A new search gets one snapshot at once** (interactive lane, poe-queue ADR 0015), so the person sees a first point, then joins the normal scheduling at the slow end.
 4. **Per-IP limits on abuse**, since there are no accounts: registrations per IP per hour (suggest 20); active searches registered per IP (suggest 25, counted by the registering IP's recent registrations); a global cap on registrations per hour as a circuit breaker (suggest 200). Limits apply to registering, not to reading. Reads of existing data are never limited by budget, only by a plain request rate limit at the edge.
 5. **Reads never trigger searches**, except waking a dormant search, and that is through the queue like everything else.
@@ -59,7 +59,7 @@ poe-queue's entries are real demand from real users, a small and predictable set
 
 ## Part 2: REST API v1 (sketch)
 
-JSON over HTTPS, `/api/v1`. Ids are the hex of the search hash (shortened to its first 16 bytes in URLs, with the full hash accepted). Realm and league are in the data, not the path, except where noted. Prices are returned in the requested `unit` (`divine`, `chaos` or `exalted`) and also as listed where it makes sense. **Seller names never appear.** Everything is public and read-only except registration. The OpenAPI document is generated from the handlers and served at `/api/v1/openapi.json`.
+JSON over HTTPS, `/api/v1`. A search's id is the hex of the first 16 bytes of its hash (32 characters); that is the only form. Realm and league are in the data, not the path, except where noted. Prices are returned in the requested `unit` (`divine`, `chaos` or `exalted`) and also as listed where it makes sense. **Seller names never appear.** Everything is public and read-only except registration. The OpenAPI document is generated from the handlers and served at `/api/v1/openapi.json`.
 
 ```yaml
 openapi: 3.1.0
@@ -103,7 +103,7 @@ paths:
           description: points with median, low, high, listing total; gaps marked by outcome
   /api/v1/searches/{id}/listings:
     get: { summary: The listings of the latest snapshot, or ?at=, without sellers }
-  /api/v1/searches/latest:
+  /api/v1/latest:
     get:                        # batch latest + sparkline, poe-queue
       parameters:
         - { name: ids,   in: query, schema: { type: string }, description: up to 100, comma separated }
@@ -127,7 +127,7 @@ Shapes:
 - **History point:** `t`, `median`, `low`, `high`, `total`, `outcome`. A `no_listings` bucket carries `total: 0` and no prices; an `expired` search ends with one marker point (poe-queue ADR 0016's rules).
 - **Errors:** RFC 9457 problem JSON, with a stable `type` for each case so poe-queue can switch on it.
 
-**What poe-queue needs** (the marked endpoints): `POST /searches` and `/searches/batch` to register an entry's link (the response says whether it can be priced, so it can show "not a trade search" or "expired"), `GET /searches/latest` for the value of every entry on a board in one call, and `GET /searches/{id}/history` for the entry's chart. It replaces `trade_link_prices` and `price_points` (poe-queue ADRs 0012 and 0016) with these reads. The statistic stays the median of the 5 cheapest instant buyout listings; poe-queue converts to its group's display unit with `unit=`.
+**What poe-queue needs** (the marked endpoints): `POST /searches` and `/searches/batch` to register an entry's link (the response says whether it can be priced, so it can show "not a trade search" or "expired"), `GET /latest` for the value of every entry on a board in one call, and `GET /searches/{id}/history` for the entry's chart. It replaces `trade_link_prices` and `price_points` (poe-queue ADRs 0012 and 0016) with these reads. The statistic stays the median of the 5 cheapest instant buyout listings; poe-queue converts to its group's display unit with `unit=`.
 
 Versioning: additive changes stay in v1; a breaking change gets `/api/v2` and a deprecation period. Caching headers follow ADR 0002.
 

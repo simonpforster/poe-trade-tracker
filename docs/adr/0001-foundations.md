@@ -119,7 +119,7 @@ What a public service changes:
 - **Demand-driven load.** Anonymous users can ask us to track searches. Every limit that keeps one person from spending the whole budget (ADR 0003) is also a ToS safeguard.
 - **Republished data.** We republish prices and, in the dumps, listings. GGG's terms about reusing site data haven't been checked by me and **should be read by the owner**. The seller-names rule (decision 6) is part of this.
 - **Mitigations:** one queue, the live headers as the only source of limits, a safety margin (poe-queue's `TRADE_RATE_MARGIN`), never retrying on 4xx, a User-Agent with a contact (`TRADE_CONTACT`), and a switch that pauses all trade requests while the service keeps serving stored data. History survives a ban of the IP; that is one reason the data is replicated off the machine.
-- **Multi-IP scraping to get more budget is ruled out** (decision 8). It would be evading the limits, and it would make a ban far more likely.
+- **Multi-IP scraping to get more budget is ruled out** (ADR 0002, Context). It would be evading the limits, and it would make a ban far more likely.
 - **Open:** the OAuth client id and User-Agent form (poe-queue ADR 0015, undecided there); new applications couldn't be registered when that ADR was written.
 
 ## Consequences

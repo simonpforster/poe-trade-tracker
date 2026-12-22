@@ -35,7 +35,7 @@ Why not Postgres now: the writes are tiny and the data is append-only. A single 
 
 Reads dominate, and most of them ask for data that can't change.
 
-- History older than the current bucket is **immutable**: long `Cache-Control` (`public, max-age=31536000, immutable` for fully closed time ranges, requested with explicit `from` and `to` that fall in the past).
+- History older than the current bucket is **immutable for a given rates version**: conversion uses `currency_rates`, which is append-only (rows are never rewritten), and a new rate source or a correction bumps a `rates_version` that is part of every history URL (`rv=`) and ETag. So a closed range can be cached for a year, and a re-pricing changes the URL instead of leaving stale copies. Long `Cache-Control` (`public, max-age=31536000, immutable` for fully closed time ranges, requested with explicit `from` and `to` that fall in the past).
 - Recent data and "latest" are short: `max-age` of one to a few minutes, plus `stale-while-revalidate`.
 - ETags on every response; `If-None-Match` answers 304 without touching the data.
 - A CDN in front (Cloudflare, free tier) takes the load. The origin sees roughly one request per cacheable URL per TTL.
@@ -96,6 +96,9 @@ CREATE TABLE snapshots (
     taken_at   INTEGER NOT NULL,
     outcome    TEXT NOT NULL,           -- priced | no_listings | expired | no_rates
     total      INTEGER NOT NULL,        -- the site's result count
+    median     REAL,                    -- median of the 5 cheapest, in the league's base currency at taken_at; NULL unless priced
+    cheapest   REAL,
+    rates_version INTEGER,              -- which rates produced the two columns above
     UNIQUE (search_id, taken_at)
 );
 
@@ -108,7 +111,7 @@ CREATE TABLE listings (                 -- fixed facts, stored once per listing
     id         INTEGER PRIMARY KEY,
     listing_id BLOB NOT NULL UNIQUE,    -- the site's listing id (hash)
     item_id    BLOB,
-    seller_id  INTEGER NOT NULL REFERENCES sellers(id),
+    seller_id  INTEGER REFERENCES sellers(id) ON DELETE SET NULL,  -- retention can delete sellers
     listed_at  INTEGER NOT NULL         -- the site's 'indexed' time
 );
 
@@ -135,8 +138,8 @@ Notes:
 - **Prices are stored as listed** and converted at read time with the rates in effect at that snapshot's time (`currency_rates`, newest not after `taken_at`). A better rate source later re-prices old history without touching it. Where the source of rates comes from (PoE2 Scout for PoE2, poe.ninja for PoE1, as poe-queue ADR 0003, or the trade site's own exchange data) is **Open**; poe-queue needs the league's divine rate, not a full table.
 - **Snapshots with no listings** (`no_listings`, `expired`) have no `snapshot_listings` rows. `no_rates` ones keep their rows so they can be priced later (as poe-queue ADR 0016).
 - **No `CHECK` constraints on text enums**: SQLite can't alter them without a rebuild; the Rust side parses and rejects unknown values (poe-queue ADR 0016).
-- **Rollups only if needed.** A history read over a long range must downsample (below); if that is too slow on the live table, add `snapshot_rollups (search_id, bucket, start, median_low, median_mid, median_high, total_avg)` written when a bucket closes. Don't build it first: the primary key on `snapshots (search_id, taken_at)` makes one search's range a single scan, and about 100 to 1,000 snapshots a search a day means thousands of rows a read at most.
-- **Medians are computed once**, in the application, and stored on the snapshot (`price_median`, `price_cheapest` in a base unit, nullable) so charts don't re-derive them from listings. That is a cache of a pure function of the listings and the rate at the time; it can be rebuilt. The column set is left for the build to settle.
+- **Rollups only if needed.** A history read over a long range must downsample (below); if that is too slow on the live table, add `snapshot_rollups (search_id, bucket, start, median_low, median_mid, median_high, total_avg)` written when a bucket closes. Don't build it first: the unique index on `snapshots (search_id, taken_at)` (a covering one if the build needs it) makes one search's range a single scan, and about 100 to 1,000 snapshots a search a day means thousands of rows a read at most.
+- **Medians are computed once**, in the application, and stored on the snapshot (`median`, `cheapest`) so charts don't re-derive them from listings. They are a cache of a pure function of the listings and the rates; a new `rates_version` recomputes them in a background job, and a `no_rates` snapshot is repriced the same way once rates exist. Reads convert them to the requested unit with the rates of that version.
 
 ### Access patterns
 
