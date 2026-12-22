@@ -19,6 +19,7 @@
       --price:#0d6b5c;
       --input-border:#8c8372;
       --theme-icon:"🌙";
+      --c1:#257de0;--c2:#e2621a;--c3:#009b79;--c4:#c17800;--c5:#d26693;
     }
     @supports(color:light-dark(red,red)){:root{
       --bg:light-dark(#f4f1ea,#0e0c0a);--bg-card:light-dark(#fff,#191613);--bg-raised:light-dark(#faf7f0,#221e19);
@@ -28,6 +29,7 @@
       --danger:light-dark(#b3261e,#f0766b);
       --price:light-dark(#0d6b5c,#7fd6c4);
       --input-border:light-dark(#8c8372,#7d725f);
+      --c1:light-dark(#257de0,#338ced);--c2:light-dark(#e2621a,#e76624);--c3:light-dark(#009b79,#00a888);--c4:light-dark(#c17800,#d28e05);--c5:light-dark(#d26693,#e24d8b);
     }}
     @media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--theme-icon:"☀️"}}
     [data-theme="light"]{color-scheme:light}
@@ -46,6 +48,30 @@
     .theme-toggle::before{content:var(--theme-icon)}
     .dim{color:var(--fg-dim)}
     .price{color:var(--price);font-weight:600;white-space:nowrap}
+    .c-wrap{overflow-x:auto}
+    .c-ch{display:block;width:100%;min-width:480px;height:auto;color:var(--price)}
+    .c-ch.c-sm{min-width:0;max-width:420px}
+    .c-fig{margin:0}
+    .c-cap{color:var(--fg-dim);font-size:var(--t-sm);margin-top:var(--s2)}
+    .c-ch text.c-msg{fill:var(--fg);font-size:13px}
+    .c-ch text,.c-sp text{fill:var(--fg-dim);font-size:11px}
+    .c-ch.c-sm text{font-size:13px}
+    .c-grid{fill:none;stroke:var(--border);stroke-width:1}
+    .c-ln{fill:none;stroke:currentColor;stroke-width:2;stroke-linejoin:round}
+    .c-dot{fill:none;stroke:currentColor;stroke-width:5;stroke-linecap:round}
+    .c-band{fill:currentColor;fill-opacity:.16}
+    .c-none{fill:var(--fg-dim);fill-opacity:.14}
+    .c-sup{fill:var(--fg-dim);fill-opacity:.6}
+    .c-exp{fill:none;stroke:var(--danger);stroke-width:1.5;stroke-dasharray:3 2}
+    .c-ch text.c-exp-t{fill:var(--danger)}
+    .c-sp{color:var(--price);vertical-align:middle}
+    .c-s1{color:var(--c1)}.c-s2{color:var(--c2)}.c-s3{color:var(--c3)}.c-s4{color:var(--c4)}.c-s5{color:var(--c5)}
+    .c-s2 .c-ln,.c-s2.c-ln{stroke-dasharray:7 3}.c-s3 .c-ln,.c-s3.c-ln{stroke-dasharray:2 3}
+    .c-s4 .c-ln,.c-s4.c-ln{stroke-dasharray:9 3 2 3}.c-s5 .c-ln,.c-s5.c-ln{stroke-dasharray:1 4}
+    .c-leg{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s4);list-style:none;padding:0;font-size:var(--t-sm)}
+    .c-leg svg{vertical-align:middle;margin-right:var(--s2);overflow:visible}
+    .c-tiles{display:flex;flex-wrap:wrap;gap:var(--s4)}
+    .c-tile{display:flex;flex-direction:column;gap:var(--s1);font-size:var(--t-sm)}
   </style>
   {#- The only inline script (poe-queue's ADR 0004). Keep its body constant, so a strict CSP can allow it by hash. #}
   <script>

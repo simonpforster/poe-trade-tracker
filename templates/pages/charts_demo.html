@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Chart demo · poe-trade-tracker{% endblock %}
+{% block content %}
+<h1>Chart demo</h1>
+<p class="dim">Fixture data only: nothing here is tracked.</p>
+{% for card in cards %}
+<section class="card">
+  <h2>{{ card.title }}</h2>
+  <p class="dim">{{ card.note }}</p>
+  {{ card.body|safe }}
+</section>
+{% endfor %}
+{% endblock %}

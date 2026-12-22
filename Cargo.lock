@@ -1353,6 +1353,7 @@ dependencies = [
  "async-trait",
  "axum",
  "dotenvy",
+ "flate2",
  "poe-trade-tracker-application",
  "poe-trade-tracker-domain",
  "proptest",
