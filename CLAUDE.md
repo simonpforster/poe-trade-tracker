@@ -19,7 +19,10 @@ Dependencies always point inward: adapter → application → domain. Add the pa
 
 ## Key Files
 
-- `crates/adapter/src/config.rs` — settings from the environment (`HOST`, `PORT`, `DATABASE_PATH`; `RUST_LOG` is read by the log filter). Keep `.env.example` in step with `SETTINGS`
+- `crates/adapter/src/config.rs` — settings from the environment (`HOST`, `PORT`, `DATABASE_PATH`, `POE2SCOUT_URL`, `RATES_REFRESH_SECS`; `RUST_LOG` is read by the log filter). Keep `.env.example` in step with `SETTINGS`
+- `crates/domain/src/` — `Realm` (base currency per realm), `CurrencyId`, `RateTable` (rates in the base currency plus `base_per_divine`)
+- `crates/application/src/port/rate_source.rs` — `RateSource` outbound port: `current` and `at` (history, for filling `no_rates`)
+- `crates/adapter/src/outbound/rates/` — `Poe2ScoutClient` (PoE2 Scout for both realms: API realm `poe2` and `pc`; refuses stale leagues) and `CachedRateSource` (in-memory current rates, refreshed by a task `build_app` starts; `App::shutdown` stops it)
 - `crates/adapter/src/inbound/http/` — router (`mod.rs`: `GET /healthz`, `GET /`) and page handlers
 - `crates/adapter/tests/` — Integration tests: real server + SQLite per test, over HTTP
 - `templates/base.html` — Base template with inline CSS and theme script; pages in `templates/pages/`

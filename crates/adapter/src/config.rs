@@ -1,12 +1,15 @@
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Every setting [`AppConfig::from_lookup`] reads, with its default.
 pub const SETTINGS: &[(&str, &str)] = &[
     ("DATABASE_PATH", "data/poe-trade-tracker.db"),
     ("HOST", "127.0.0.1"),
     ("PORT", "8080"),
+    ("POE2SCOUT_URL", "https://api.poe2scout.com"),
+    ("RATES_REFRESH_SECS", "900"),
 ];
 
 fn default_of(name: &str) -> &'static str {
@@ -22,6 +25,10 @@ pub struct AppConfig {
     pub bind: SocketAddr,
     /// The SQLite file, created when missing.
     pub database_path: PathBuf,
+    /// Currency rate source for both realms.
+    pub poe2scout_url: String,
+    /// How often the in-memory current rates are refreshed.
+    pub rates_refresh: Duration,
 }
 
 impl Default for AppConfig {
@@ -81,10 +88,25 @@ impl AppConfig {
             ));
         }
 
-        match (ip, port) {
-            (Some(ip), Some(port)) if problems.is_empty() => Ok(Self {
+        let scout_url = value("POE2SCOUT_URL");
+        if reqwest::Url::parse(scout_url.trim()).is_err() {
+            problems.push(format!("POE2SCOUT_URL must be a URL, got {scout_url:?}"));
+        }
+        let refresh = value("RATES_REFRESH_SECS");
+        let refresh = refresh.trim().parse::<u64>().ok().filter(|s| *s > 0);
+        if refresh.is_none() {
+            problems.push(format!(
+                "RATES_REFRESH_SECS must be a positive number of seconds, got {:?}",
+                value("RATES_REFRESH_SECS")
+            ));
+        }
+
+        match (ip, port, refresh) {
+            (Some(ip), Some(port), Some(refresh)) if problems.is_empty() => Ok(Self {
                 bind: SocketAddr::new(ip, port),
                 database_path: value("DATABASE_PATH").into(),
+                poe2scout_url: scout_url.trim().to_string(),
+                rates_refresh: Duration::from_secs(refresh),
             }),
             _ => Err(ConfigError(problems)),
         }
@@ -124,11 +146,13 @@ mod tests {
     #[test]
     fn defaults_match_the_settings_table() {
         let config = AppConfig::from_lookup(lookup(&[])).unwrap();
-        let [(_, db), (_, host), (_, port)] = SETTINGS else {
+        let [(_, db), (_, host), (_, port), (_, scout), (_, refresh)] = SETTINGS else {
             panic!("update this test with SETTINGS")
         };
         assert_eq!(config.bind.to_string(), format!("{host}:{port}"));
         assert_eq!(config.database_path, PathBuf::from(db));
+        assert_eq!(config.poe2scout_url, *scout);
+        assert_eq!(config.rates_refresh.as_secs().to_string(), *refresh);
     }
 
     #[test]
@@ -162,7 +186,13 @@ mod tests {
 
     #[test]
     fn reports_every_invalid_setting() {
-        let err = AppConfig::from_lookup(lookup(&[("HOST", "nope"), ("PORT", "x")])).unwrap_err();
-        assert_eq!(err.problems().len(), 2);
+        let err = AppConfig::from_lookup(lookup(&[
+            ("HOST", "nope"),
+            ("PORT", "x"),
+            ("POE2SCOUT_URL", "not a url"),
+            ("RATES_REFRESH_SECS", "0"),
+        ]))
+        .unwrap_err();
+        assert_eq!(err.problems().len(), 4);
     }
 }
