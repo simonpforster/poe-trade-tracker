@@ -332,7 +332,7 @@ fn axes(s: &mut String, fr: &Frame) {
     for &v in &axis.ticks {
         w!(grid, "M{} {}H{right}", lay.left, sc.y(v));
     }
-    let spacing = if spec.is_compact() { 90.0 } else { 80.0 };
+    let spacing = if spec.is_compact() { 64.0 } else { 80.0 };
     let time = time_ticks(spec.range, max_time_ticks(lay.plot_w, spacing));
     for t in &time {
         w!(grid, "M{} {TOP}v{}", sc.x(t.t), lay.plot_h);
