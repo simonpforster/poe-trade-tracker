@@ -1,13 +1,19 @@
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Every setting [`AppConfig::from_lookup`] reads, with its default.
 pub const SETTINGS: &[(&str, &str)] = &[
     ("DATABASE_PATH", "data/poe-trade-tracker.db"),
     ("HOST", "127.0.0.1"),
     ("PORT", "8080"),
+    ("POE2SCOUT_URL", "https://api.poe2scout.com"),
+    ("RATES_REFRESH_SECS", "900"),
 ];
+
+/// A day: longer would leave rates stale, and keeps the cache's max age from overflowing.
+const MAX_REFRESH_SECS: u64 = 86_400;
 
 fn default_of(name: &str) -> &'static str {
     SETTINGS
@@ -22,6 +28,10 @@ pub struct AppConfig {
     pub bind: SocketAddr,
     /// The SQLite file, created when missing.
     pub database_path: PathBuf,
+    /// Currency rate source for both realms.
+    pub poe2scout_url: String,
+    /// How often the in-memory current rates are refreshed.
+    pub rates_refresh: Duration,
 }
 
 impl Default for AppConfig {
@@ -81,10 +91,33 @@ impl AppConfig {
             ));
         }
 
-        match (ip, port) {
-            (Some(ip), Some(port)) if problems.is_empty() => Ok(Self {
+        let scout_url = value("POE2SCOUT_URL");
+        let scout_ok = reqwest::Url::parse(scout_url.trim())
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && !u.cannot_be_a_base());
+        if !scout_ok {
+            problems.push(format!(
+                "POE2SCOUT_URL must be an http or https URL, got {scout_url:?}"
+            ));
+        }
+        let refresh = value("RATES_REFRESH_SECS");
+        let refresh = refresh
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|s| (1..=MAX_REFRESH_SECS).contains(s));
+        if refresh.is_none() {
+            problems.push(format!(
+                "RATES_REFRESH_SECS must be from 1 to {MAX_REFRESH_SECS} seconds, got {:?}",
+                value("RATES_REFRESH_SECS")
+            ));
+        }
+
+        match (ip, port, refresh) {
+            (Some(ip), Some(port), Some(refresh)) if problems.is_empty() => Ok(Self {
                 bind: SocketAddr::new(ip, port),
                 database_path: value("DATABASE_PATH").into(),
+                poe2scout_url: scout_url.trim().to_string(),
+                rates_refresh: Duration::from_secs(refresh),
             }),
             _ => Err(ConfigError(problems)),
         }
@@ -124,11 +157,13 @@ mod tests {
     #[test]
     fn defaults_match_the_settings_table() {
         let config = AppConfig::from_lookup(lookup(&[])).unwrap();
-        let [(_, db), (_, host), (_, port)] = SETTINGS else {
+        let [(_, db), (_, host), (_, port), (_, scout), (_, refresh)] = SETTINGS else {
             panic!("update this test with SETTINGS")
         };
         assert_eq!(config.bind.to_string(), format!("{host}:{port}"));
         assert_eq!(config.database_path, PathBuf::from(db));
+        assert_eq!(config.poe2scout_url, *scout);
+        assert_eq!(config.rates_refresh.as_secs().to_string(), *refresh);
     }
 
     #[test]
@@ -161,8 +196,29 @@ mod tests {
     }
 
     #[test]
+    fn rates_settings_are_checked() {
+        for (name, value) in [
+            ("POE2SCOUT_URL", "ftp://example.test"),
+            ("POE2SCOUT_URL", "mailto:a@b.test"),
+            ("RATES_REFRESH_SECS", "86401"),
+            ("RATES_REFRESH_SECS", "18446744073709551615"),
+        ] {
+            let err = AppConfig::from_lookup(lookup(&[(name, value)])).unwrap_err();
+            assert!(err.to_string().contains(name), "{name}={value}");
+        }
+        let ok = AppConfig::from_lookup(lookup(&[("RATES_REFRESH_SECS", "86400")])).unwrap();
+        assert_eq!(ok.rates_refresh, Duration::from_hours(24));
+    }
+
+    #[test]
     fn reports_every_invalid_setting() {
-        let err = AppConfig::from_lookup(lookup(&[("HOST", "nope"), ("PORT", "x")])).unwrap_err();
-        assert_eq!(err.problems().len(), 2);
+        let err = AppConfig::from_lookup(lookup(&[
+            ("HOST", "nope"),
+            ("PORT", "x"),
+            ("POE2SCOUT_URL", "not a url"),
+            ("RATES_REFRESH_SECS", "0"),
+        ]))
+        .unwrap_err();
+        assert_eq!(err.problems().len(), 4);
     }
 }

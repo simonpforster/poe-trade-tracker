@@ -1,3 +1,4 @@
+use poe_trade_tracker_adapter::config::AppConfig;
 use poe_trade_tracker_adapter::{build_app, connect_database};
 use tokio::net::TcpListener;
 
@@ -7,7 +8,9 @@ async fn health_check_fails_when_the_database_is_gone() {
     let pool = connect_database(dir.path().join("test.db")).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = build_app(pool.clone());
+    let app = build_app(pool.clone(), &AppConfig::default())
+        .unwrap()
+        .router;
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     pool.close().await;
@@ -21,7 +24,14 @@ async fn serves_health_check_and_home_page() {
     let pool = connect_database(dir.path().join("test.db")).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, build_app(pool)).await.unwrap() });
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            build_app(pool, &AppConfig::default()).unwrap().router,
+        )
+        .await
+        .unwrap();
+    });
 
     let health = reqwest::get(format!("{base}/healthz")).await.unwrap();
     assert_eq!(health.status(), 200);

@@ -8,4 +8,6 @@ publish.workspace = true
 [lints]
 workspace = true
 
-
+[dependencies]
+poe-trade-tracker-domain = { path = "../domain" }
+async-trait = "0.1"

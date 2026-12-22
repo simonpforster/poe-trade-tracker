@@ -52,7 +52,10 @@ async fn main() {
         Ok(pool) => pool,
         Err(e) => fail(&format!("could not open the database: {e}")),
     };
-    let app = build_app(pool.clone());
+    let app = match build_app(pool.clone(), &config) {
+        Ok(app) => app,
+        Err(e) => fail(&format!("could not start the rate source: {e}")),
+    };
 
     let listener = match TcpListener::bind(config.bind).await {
         Ok(listener) => listener,
@@ -69,7 +72,7 @@ async fn main() {
     });
 
     let mut graceful = stopping.clone();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+    let server = axum::serve(listener, app.router.clone()).with_graceful_shutdown(async move {
         let _ = graceful.wait_for(|s| *s).await;
     });
     let drain_deadline = async {
@@ -81,6 +84,7 @@ async fn main() {
         () = drain_deadline => tracing::warn!("requests still open after {DRAIN_TIMEOUT:?}; closing anyway"),
     }
 
+    app.shutdown().await;
     // Closing checkpoints SQLite's write-ahead log.
     pool.close().await;
     tracing::info!("stopped");

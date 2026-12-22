@@ -96,7 +96,7 @@ Hexagonal architecture in a three-crate Cargo workspace (`domain`, `application`
 
 ### 11. Don't duplicate what others already publish
 
-PoE2 Scout and poe.ninja already publish currency rates and catalogue prices, and they keep their history. We publish **only what only we have: trade search snapshots and listings**. So there is no public currency-history endpoint, no mirroring of catalogue prices, and no rates in the dumps. Rates are used only to convert listed prices into the base currency, and the only rates we keep are those actually used, stored on the snapshots that used them (ADR 0002). PoE2 Scout is the rates source for PoE2 (decided); poe.ninja for PoE1 is Proposed.
+PoE2 Scout and poe.ninja already publish currency rates and catalogue prices, and they keep their history. We publish **only what only we have: trade search snapshots and listings**. So there is no public currency-history endpoint, no mirroring of catalogue prices, and no rates in the dumps. Rates are used only to convert listed prices into the base currency, and the only rates we keep are those actually used, stored on the snapshots that used them (ADR 0002). **PoE2 Scout is the one rates source for both realms** (owner, 2026-12-22): API realm `poe2` for PoE2 and `pc` for PoE1 on PC (consoles are out of scope). poe.ninja is **not used**; it is a source whose data we don't copy. Consequence: Scout lags on the newest PoE1 league (see ADR 0002, Rates sources), so that league's snapshots may stay `no_rates` until Scout catches up.
 
 ## League lifecycle (Proposed)
 
