@@ -4,14 +4,14 @@ use super::{Outcome, Point, TimeRange};
 const DAY: i64 = 86_400;
 
 fn priced(points: &[Point]) -> Vec<(i64, f64)> {
-    let mut v: Vec<(i64, f64)> = points
-        .iter()
+    let mut sorted: Vec<&Point> = points.iter().collect();
+    sorted.sort_by_key(|p| p.t);
+    sorted
+        .into_iter()
         .take_while(|p| p.outcome != Outcome::Expired)
         .filter(|p| p.outcome == Outcome::Priced)
         .filter_map(|p| p.median.map(|m| (p.t, m)))
-        .collect();
-    v.sort_by_key(|(t, _)| *t);
-    v
+        .collect()
 }
 
 /// Percentage change of the latest priced median against the earliest priced one

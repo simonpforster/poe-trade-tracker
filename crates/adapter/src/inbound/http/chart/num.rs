@@ -52,22 +52,22 @@ pub fn price(v: f64) -> String {
 
 /// An axis label: `step` fixes the decimals so every tick looks alike.
 pub fn tick_label(v: f64, step: f64) -> String {
-    if v.abs() >= 10_000.0 {
-        return format!("{}k", trim(v / 1000.0, 1));
+    // The k form only when the step survives it, or distinct ticks would share a label.
+    if v.abs() >= 10_000.0 && step >= 100.0 {
+        return format!("{}k", trim(v / 1000.0, decimals(step / 1000.0)));
     }
-    let decimals = if step >= 1.0 {
-        0
-    } else {
-        // step is 1, 2 or 5 times a power of ten, so this is exact enough.
-        let mut d = 0;
-        let mut s = step;
-        while s < 0.999 && d < 6 {
-            s *= 10.0;
-            d += 1;
-        }
-        d
-    };
-    trim(v, decimals)
+    trim(v, decimals(step))
+}
+
+fn decimals(step: f64) -> usize {
+    // step is 1, 2 or 5 times a power of ten, so this is exact enough.
+    let mut d = 0;
+    let mut s = step;
+    while s < 0.999 && d < 6 {
+        s *= 10.0;
+        d += 1;
+    }
+    d
 }
 
 pub fn esc(s: &str) -> String {
@@ -102,7 +102,9 @@ mod tests {
         assert_eq!(tick_label(0.5, 0.5), "0.5");
         assert_eq!(tick_label(1.0, 0.5), "1");
         assert_eq!(tick_label(0.25, 0.05), "0.25");
-        assert_eq!(tick_label(12_500.0, 2500.0), "12.5k");
+        assert_eq!(tick_label(12_500.0, 500.0), "12.5k");
+        assert_eq!(tick_label(10_025.0, 25.0), "10025");
+        assert_eq!(tick_label(10_100.0, 100.0), "10.1k");
     }
 
     #[test]

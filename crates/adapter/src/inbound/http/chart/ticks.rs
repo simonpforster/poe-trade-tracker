@@ -8,8 +8,8 @@ use super::num::fu;
 #[must_use]
 pub fn nice_ticks(min: f64, max: f64, max_ticks: usize) -> (Vec<f64>, f64) {
     let (mut lo, mut hi) = (min.min(max), min.max(max));
-    if (hi - lo).abs() < f64::EPSILON {
-        let pad = if hi.abs() > f64::EPSILON {
+    if hi - lo < hi.abs().max(1.0) * 1e-9 {
+        let pad = if hi.abs() > 1e-6 {
             hi.abs() * 0.05
         } else {
             1.0
@@ -78,7 +78,7 @@ pub fn time_ticks(range: TimeRange, max_ticks: usize) -> Vec<Tick> {
     let step = STEPS
         .iter()
         .copied()
-        .find(|s| range.span() / s <= max_ticks)
+        .find(|s| range.span() / s < max_ticks)
         .unwrap_or(STEPS[STEPS.len() - 1]);
     let offset = if step % WEEK == 0 { MONDAY_OFFSET } else { 0 };
     let mut t = (range.from - offset + step - 1).div_euclid(step) * step + offset;

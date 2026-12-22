@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 
 use super::fixtures::{self, range};
+use super::num::esc;
 use super::{Spec, compare, describe, line, sparkline};
 
 struct Card {
@@ -46,9 +47,9 @@ fn tiles() -> String {
         let _ = write!(
             html,
             r#"<div class="c-tile"><strong>{}</strong>{}<span class="dim">{}</span></div>"#,
-            series.label,
+            esc(&series.label),
             sparkline(&series, &spec),
-            describe(&series.points, spec.unit, spec.range),
+            esc(&describe(&series.points, spec.unit, spec.range)),
         );
     }
     html.push_str("</div>");
@@ -56,7 +57,7 @@ fn tiles() -> String {
 }
 
 fn caption(text: &str) -> String {
-    format!(r#"<p class="dim">{text}</p>"#)
+    format!(r#"<p class="dim">{}</p>"#, esc(text))
 }
 
 pub async fn page() -> Response {

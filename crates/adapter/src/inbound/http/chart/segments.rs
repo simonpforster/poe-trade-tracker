@@ -18,6 +18,8 @@ pub struct Segments {
     pub none_listed: Vec<(i64, i64)>,
     /// Where the search expired; the line stops there.
     pub expired: Option<i64>,
+    /// The series ends on a priced point, so the last run is the current price.
+    pub live: bool,
 }
 
 /// Split points (sorted by time) into runs, shaded stretches and the end marker.
@@ -30,15 +32,15 @@ pub fn segment(points: &[Point], end: i64) -> Segments {
 
     for p in points {
         match (p.outcome, p.median) {
-            (Outcome::Priced, Some(median)) => {
+            (Outcome::Priced, Some(median)) if median.is_finite() => {
                 if let Some(from) = none_from.take() {
                     out.none_listed.push((from, p.t));
                 }
                 run.push(Pt {
                     t: p.t,
                     median,
-                    low: p.low.unwrap_or(median),
-                    high: p.high.unwrap_or(median),
+                    low: p.low.filter(|v| v.is_finite()).unwrap_or(median),
+                    high: p.high.filter(|v| v.is_finite()).unwrap_or(median),
                 });
             }
             (Outcome::NoListings, _) => {
@@ -62,6 +64,7 @@ pub fn segment(points: &[Point], end: i64) -> Segments {
             }
         }
     }
+    out.live = !run.is_empty();
     close(&mut run, &mut out.runs);
     if let Some(from) = none_from {
         out.none_listed.push((from, end.max(from)));
@@ -126,6 +129,16 @@ mod tests {
     fn trailing_none_listed_runs_to_the_end() {
         let s = segment(&[p(0, Outcome::Priced), p(4, Outcome::NoListings)], 10);
         assert_eq!(s.none_listed, vec![(4, 10)]);
+    }
+
+    #[test]
+    fn non_finite_prices_are_gaps_and_live_tracks_the_ending() {
+        let mut bad = p(1, Outcome::Priced);
+        bad.median = Some(f64::INFINITY);
+        let s = segment(&[p(0, Outcome::Priced), bad, p(2, Outcome::Priced)], 10);
+        assert_eq!(s.runs.len(), 2);
+        assert!(s.live);
+        assert!(!segment(&[p(0, Outcome::Priced), p(1, Outcome::NoListings)], 10).live);
     }
 
     #[test]

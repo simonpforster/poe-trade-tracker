@@ -73,7 +73,7 @@ pub fn line(series: &Series, spec: &Spec) -> String {
     let segs = segment(&pts, spec.range.to);
     let alt = describe(&series.points, spec.unit, spec.range);
     let Some((min, max)) = y_extent(&segs.runs, true) else {
-        return empty_chart(spec, &alt);
+        return empty_chart(spec, &alt, &alt);
     };
     let (ticks, step) = nice_ticks(min, max, 5);
     let lay = layout(spec, label_chars(&ticks, step));
@@ -156,7 +156,12 @@ pub fn sparkline(series: &Series, spec: &Spec) -> String {
         if !d.is_empty() {
             w!(s, r#"<path class="c-ln" d="{d}"/>"#);
         }
-        if let Some(p) = segs.runs.last().and_then(|r| r.last()) {
+        if let Some(p) = segs
+            .runs
+            .last()
+            .and_then(|r| r.last())
+            .filter(|_| segs.live)
+        {
             let (x, y) = (sc.x(p.t), sc.y(p.median));
             w!(s, r#"<circle class="c-dot" cx="{x}" cy="{y}" r="2.5"/>"#);
         }
@@ -180,7 +185,7 @@ pub fn compare(all: &[Series], spec: &Spec) -> String {
     let all_runs: Vec<Vec<Pt>> = thinned.iter().flat_map(|g| g.runs.clone()).collect();
     let mut s = String::from(r#"<figure class="c-fig">"#);
     let Some((min, max)) = y_extent(&all_runs, false) else {
-        s.push_str(&empty_chart(spec, &alt));
+        s.push_str(&empty_chart(spec, &alt, "no data in this period"));
         s.push_str("</figure>");
         return s;
     };
@@ -223,7 +228,12 @@ fn compare_alt(all: &[Series], spec: &Spec) -> String {
             )
         })
         .collect();
-    format!("Comparison of {} searches. {}", all.len(), parts.join("; "))
+    format!(
+        "Comparison of {} search{}. {}",
+        all.len(),
+        if all.len() == 1 { "" } else { "es" },
+        parts.join("; ")
+    )
 }
 
 fn open(spec: &Spec, class: &str, alt: &str) -> String {
@@ -235,14 +245,14 @@ fn open(spec: &Spec, class: &str, alt: &str) -> String {
     )
 }
 
-fn empty_chart(spec: &Spec, alt: &str) -> String {
+fn empty_chart(spec: &Spec, alt: &str, text: &str) -> String {
     let mut s = open(spec, "c-ch", alt);
     w!(
         s,
         r#"<text x="{}" y="{}" text-anchor="middle">{}</text></svg>"#,
         spec.width / 2,
         spec.height / 2,
-        esc(alt)
+        esc(text)
     );
     s
 }
@@ -356,6 +366,7 @@ fn dots(s: &mut String, segs: &Segments, sc: &Scale) {
         .runs
         .last()
         .and_then(|r| r.last().filter(|_| r.len() > 1))
+        .filter(|_| segs.live)
     {
         w!(
             s,
@@ -547,6 +558,34 @@ mod tests {
         let svg = compare(&[s.clone(), s], &full(1, false));
         assert!(!svg.contains("<script>"));
         assert!(svg.contains("&lt;script&gt;&amp;"));
+    }
+
+    #[test]
+    fn no_current_price_dot_after_an_outage_or_expiry() {
+        let svg = line(&fixtures::expired(), &full(3, false));
+        assert!(!svg.contains("c-dot"));
+    }
+
+    #[test]
+    fn extreme_prices_do_not_panic() {
+        let mut s = fixtures::day();
+        s.points[3].median = Some(f64::INFINITY);
+        s.points[4].median = Some(f64::NAN);
+        assert!(line(&s, &full(1, true)).contains("<path"));
+        let flat = Series {
+            label: "f".into(),
+            points: fixtures::day()
+                .points
+                .into_iter()
+                .map(|mut p| {
+                    p.median = Some(1e-12);
+                    p.low = None;
+                    p.high = None;
+                    p
+                })
+                .collect(),
+        };
+        assert!(!line(&flat, &full(1, false)).contains("NaN"));
     }
 
     #[test]
