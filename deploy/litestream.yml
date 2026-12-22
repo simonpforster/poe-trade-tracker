@@ -1,0 +1,12 @@
+# Every value comes from the environment (docker-compose.prod.yml passes it on).
+# The replica is the whole database, sellers included: keep the bucket private.
+dbs:
+  - path: /app/data/poe-trade-tracker.db
+    replica:
+      type: s3
+      bucket: ${R2_BUCKET}
+      path: ${R2_REPLICA_PATH}
+      endpoint: ${R2_ENDPOINT}
+      region: auto
+      access-key-id: ${R2_ACCESS_KEY_ID}
+      secret-access-key: ${R2_SECRET_ACCESS_KEY}

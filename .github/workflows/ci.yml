@@ -3,6 +3,8 @@ name: CI
 # Gates run cheapest first; each job needs the previous one, so a failure
 # stops the more expensive jobs from starting.
 #   commits (no toolchain) → fmt and deny → clippy → test → docker
+# The deploy config check runs beside fmt and deny and gates nothing else: it pulls
+# an image from Docker Hub, and a rate limit there shouldn't block the Rust jobs.
 # The toolchain comes from rust-toolchain.toml. Caches are saved on main only:
 # pull requests read them, and saving a copy per PR overflows the 10 GB limit.
 
@@ -75,6 +77,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  deploy:
+    name: Deploy config
+    needs: commits
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate with dummy settings
+        run: scripts/check-deploy.sh
 
   clippy:
     name: Clippy

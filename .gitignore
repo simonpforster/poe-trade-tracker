@@ -4,3 +4,7 @@
 *.db-shm
 *.db-wal
 .env
+
+# Real settings and credentials for deploy/
+deploy/.env.prod
+deploy/.env.r2
