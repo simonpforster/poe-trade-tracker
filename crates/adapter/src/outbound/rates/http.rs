@@ -103,10 +103,20 @@ impl Fetcher {
             .map_err(|e| RateError::InvalidResponse(e.to_string()))
     }
 
-    /// Callers take turns: each waits until the previous one's slot has passed.
+    /// Callers take turns. The lock isn't held while sleeping, so a pause set
+    /// meanwhile (a 429) applies to callers already waiting.
     async fn wait_turn(&self) {
-        let mut next = self.next_allowed.lock().await;
-        tokio::time::sleep_until(*next).await;
-        *next = Instant::now() + self.min_interval;
+        loop {
+            let wake = {
+                let mut next = self.next_allowed.lock().await;
+                let now = Instant::now();
+                if *next <= now {
+                    *next = now + self.min_interval;
+                    return;
+                }
+                *next
+            };
+            tokio::time::sleep_until(wake).await;
+        }
     }
 }

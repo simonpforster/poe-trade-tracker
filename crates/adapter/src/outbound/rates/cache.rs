@@ -13,11 +13,30 @@ const IDLE_EVICTION: Duration = Duration::from_hours(24);
 /// How long "stale" and "unknown league" answers are reused, so a league the source
 /// doesn't cover (the newest `PoE1` one, say) isn't fetched on every call.
 const FAILURE_TTL: Duration = Duration::from_mins(10);
+/// Other errors are shared with the callers already waiting, and briefly with new ones,
+/// so a source that is down or limiting us isn't hit once per caller.
+const TRANSIENT_FAILURE_TTL: Duration = Duration::from_secs(5);
 /// Leagues are free text, so remembered failures are bounded.
 const MAX_FAILURES: usize = 256;
 
 type Key = (Realm, String);
 type Gate = Arc<tokio::sync::Mutex<()>>;
+
+fn failure_ttl(error: &RateError) -> Duration {
+    match error {
+        RateError::Stale(_) | RateError::UnknownLeague(_) => FAILURE_TTL,
+        RateError::Unavailable(_) | RateError::InvalidResponse(_) => TRANSIENT_FAILURE_TTL,
+    }
+}
+
+/// Aborts the task when dropped, so a cancelled refresh doesn't leave its fetch running.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 struct Entry {
     table: RateTable,
@@ -69,7 +88,7 @@ impl CachedRateSource {
             return Some(Ok(entry.table.clone()));
         }
         match state.failures.get(key) {
-            Some((error, at)) if at.elapsed() < FAILURE_TTL => Some(Err(error.clone())),
+            Some((error, at)) if at.elapsed() < failure_ttl(error) => Some(Err(error.clone())),
             _ => None,
         }
     }
@@ -94,11 +113,10 @@ impl CachedRateSource {
     }
 
     fn remember_failure(&self, key: &Key, error: &RateError) {
-        // Network errors and the like are worth retrying; these two aren't.
-        if !matches!(error, RateError::Stale(_) | RateError::UnknownLeague(_)) {
-            return;
-        }
         let mut state = self.state();
+        state
+            .failures
+            .retain(|_, (e, at)| at.elapsed() < failure_ttl(e));
         if state.failures.len() < MAX_FAILURES || state.failures.contains_key(key) {
             state
                 .failures
@@ -116,7 +134,7 @@ impl CachedRateSource {
                 .retain(|_, e| e.last_used.elapsed() < IDLE_EVICTION);
             state
                 .failures
-                .retain(|_, (_, at)| at.elapsed() < FAILURE_TTL);
+                .retain(|_, (e, at)| at.elapsed() < failure_ttl(e));
             state.gates.retain(|_, gate| Arc::strong_count(gate) > 1);
             state.entries.keys().cloned().collect()
         };
@@ -126,7 +144,11 @@ impl CachedRateSource {
             let inner = Arc::clone(&self.inner);
             let (realm, league) = key.clone();
             // Spawned, so a panic comes back as an error instead of ending the refresher.
-            let fetched = tokio::spawn(async move { inner.current(realm, &league).await }).await;
+            let mut fetch =
+                AbortOnDrop(tokio::spawn(
+                    async move { inner.current(realm, &league).await },
+                ));
+            let fetched = (&mut fetch.0).await;
             match fetched {
                 Ok(Ok(table)) => self.store(&key, table),
                 Ok(Err(error)) => {

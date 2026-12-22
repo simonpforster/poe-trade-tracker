@@ -30,8 +30,6 @@ Dependencies always point inward: adapter → application → domain. Add the pa
 
 ## Building & Running
 
-The Dockerfile has no `cmake`, which poe-queue installs for `aws-lc-sys`. The first change that adds a TLS client (aws-lc-sys) must put the `apt-get install cmake` step back.
-
 ```bash
 cargo build
 cargo run

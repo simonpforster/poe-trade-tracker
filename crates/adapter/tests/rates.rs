@@ -28,6 +28,8 @@ struct Stub {
     rate_limited: AtomicBool,
     null_price_logs: AtomicBool,
     history_null: AtomicBool,
+    /// Item ids whose history answers 400.
+    history_400: Mutex<Vec<u32>>,
     pages: AtomicU32,
     delay_ms: AtomicU64,
     /// Seconds from the requested time to the history point; negative is before it.
@@ -48,6 +50,7 @@ impl Stub {
             rate_limited: AtomicBool::new(false),
             null_price_logs: AtomicBool::new(false),
             history_null: AtomicBool::new(false),
+            history_400: Mutex::new(Vec::new()),
             pages: AtomicU32::new(1),
             delay_ms: AtomicU64::new(0),
             history_offset: AtomicI64::new(-1800),
@@ -88,7 +91,7 @@ async fn by_category(
     assert_eq!(q["dataPoints"], "7");
     let log = match *stub.log_age.lock().unwrap() {
         Some(age) => json!([{"Price": 1, "Time": rfc3339(SystemTime::now() - age), "Quantity": 5}]),
-        None => json!([null, null]),
+        None => json!([null, null, null, null, null, null, null]),
     };
     let old_log = json!([{"Price": 1, "Time": rfc3339(SystemTime::now() - Duration::from_hours(120)), "Quantity": 5}]);
     // PoE1 prices are in chaos, PoE2 in exalted; the stub tells them apart by the realm path.
@@ -130,25 +133,28 @@ async fn history(
     State(stub): State<Arc<Stub>>,
     Path((_realm, _league, item_id)): Path<(String, String, u32)>,
     Query(q): Query<HashMap<String, String>>,
-) -> Json<Value> {
+) -> Result<Json<Value>, StatusCode> {
     stub.histories.fetch_add(1, Ordering::SeqCst);
     stub.history_queries.lock().unwrap().push(q.clone());
+    if stub.history_400.lock().unwrap().contains(&item_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if stub.history_null.load(Ordering::SeqCst) {
-        return Json(json!({"PriceHistory": null, "HasMore": false}));
+        return Ok(Json(json!({"PriceHistory": null, "HasMore": false})));
     }
     if !stub.history_for.lock().unwrap().contains(&item_id) {
-        return Json(json!({"PriceHistory": [], "HasMore": false}));
+        return Ok(Json(json!({"PriceHistory": [], "HasMore": false})));
     }
     let end = OffsetDateTime::parse(&q["endTime"], &Rfc3339).unwrap();
     let point = end + time::Duration::seconds(stub.history_offset.load(Ordering::SeqCst));
     let price = if item_id == 2 { 180.0 } else { 9.5 };
-    Json(json!({
+    Ok(Json(json!({
         "PriceHistory": [
             {"Price": "bad", "Time": "bad"},
             {"Price": price, "Time": point.format(&Rfc3339).unwrap(), "Quantity": 1}
         ],
         "HasMore": true
-    }))
+    })))
 }
 
 async fn serve() -> (String, Arc<Stub>) {
@@ -420,6 +426,29 @@ async fn at_skips_currencies_without_history_and_is_none_without_divine() {
 }
 
 #[tokio::test]
+async fn at_skips_a_currency_whose_history_answers_400() {
+    let (url, stub) = serve().await;
+    let time = SystemTime::now() - Duration::from_hours(1);
+    *stub.history_400.lock().unwrap() = vec![3];
+
+    let table = client(&url)
+        .at(Realm::Poe2, "Standard", &[id("chaos")], time)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(table.rate(&id("chaos")), None);
+    assert_eq!(table.base_per_divine(), 180.0);
+
+    *stub.history_400.lock().unwrap() = vec![2];
+    assert_eq!(
+        client(&url)
+            .at(Realm::Poe2, "Standard", &[id("chaos")], time)
+            .await,
+        Ok(None)
+    );
+}
+
+#[tokio::test]
 async fn at_reuses_the_item_ids_of_the_listing() {
     let (url, stub) = serve().await;
     let scout = client(&url);
@@ -463,7 +492,7 @@ async fn the_cache_drops_entries_older_than_max_age() {
 }
 
 #[tokio::test]
-async fn the_cache_remembers_stale_and_unknown_leagues_but_not_outages() {
+async fn the_cache_remembers_stale_and_unknown_leagues_for_long_and_outages_briefly() {
     let (url, stub) = serve().await;
     let cache = CachedRateSource::new(Arc::new(client(&url)), Duration::from_hours(1));
 
@@ -483,13 +512,62 @@ async fn the_cache_remembers_stale_and_unknown_leagues_but_not_outages() {
     assert_eq!(stub.listings.load(Ordering::SeqCst), 2, "one fetch each");
 
     stub.failing.store(true, Ordering::SeqCst);
-    for _ in 0..2 {
-        assert!(cache.current(Realm::Poe1, "Standard").await.is_err());
+    for _ in 0..3 {
+        assert!(matches!(
+            cache.current(Realm::Poe1, "Standard").await,
+            Err(RateError::Unavailable(_))
+        ));
     }
     assert_eq!(
         stub.listings.load(Ordering::SeqCst),
-        4,
-        "outages are retried"
+        3,
+        "an outage is shared for a few seconds"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_callers_share_a_failure_too() {
+    let (url, stub) = serve().await;
+    stub.delay_ms.store(100, Ordering::SeqCst);
+    stub.failing.store(true, Ordering::SeqCst);
+    let cache = Arc::new(CachedRateSource::new(
+        Arc::new(client(&url)),
+        Duration::from_hours(1),
+    ));
+
+    let calls = (0..5).map(|_| {
+        let cache = Arc::clone(&cache);
+        tokio::spawn(async move { cache.current(Realm::Poe2, "Standard").await })
+    });
+    for call in calls {
+        assert!(matches!(
+            call.await.unwrap(),
+            Err(RateError::Unavailable(_))
+        ));
+    }
+    assert_eq!(stub.listings.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_429_pause_applies_to_requests_already_waiting() {
+    let (url, stub) = serve().await;
+    let scout = Arc::new(Poe2ScoutClient::with_interval(&url, Duration::from_millis(300)).unwrap());
+    stub.rate_limited.store(true, Ordering::SeqCst);
+
+    // The first request gets the 429; the second is already waiting for its turn.
+    let first = tokio::spawn({
+        let scout = Arc::clone(&scout);
+        async move { scout.current(Realm::Poe2, "Standard").await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    stub.rate_limited.store(false, Ordering::SeqCst);
+    let second = scout.current(Realm::Poe2, "Standard").await;
+    assert!(first.await.unwrap().is_err());
+    assert!(second.is_ok());
+    assert!(
+        started.elapsed() >= Duration::from_millis(800),
+        "waited out Retry-After"
     );
 }
 

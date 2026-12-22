@@ -24,12 +24,15 @@ const MAX_PAGES: u32 = 10;
 const ITEM_IDS_TTL: Duration = Duration::from_hours(1);
 
 type ItemIds = Arc<HashMap<CurrencyId, u32>>;
+type IdGates = Mutex<HashMap<(Realm, String), Arc<tokio::sync::Mutex<()>>>>;
 
 /// `current` and `at` share one request spacing. `at` reuses the item ids that `current`
 /// (the refresher) saw, so a backfill doesn't refetch the listing for every snapshot.
 pub struct Poe2ScoutClient {
     fetcher: Fetcher,
     item_ids: Mutex<HashMap<(Realm, String), (Instant, ItemIds)>>,
+    /// One listing fetch at a time per league for `item_ids`.
+    id_gates: IdGates,
 }
 
 impl Poe2ScoutClient {
@@ -47,6 +50,7 @@ impl Poe2ScoutClient {
         Ok(Self {
             fetcher: Fetcher::new(base_url, min_interval)?,
             item_ids: Mutex::new(HashMap::new()),
+            id_gates: Mutex::new(HashMap::new()),
         })
     }
 
@@ -108,20 +112,31 @@ impl Poe2ScoutClient {
             .insert((realm, league.to_string()), (Instant::now(), Arc::new(ids)));
     }
 
-    async fn item_ids(&self, realm: Realm, league: &str) -> Result<ItemIds, RateError> {
-        let known = self
-            .ids_guard()
+    fn known_ids(&self, realm: Realm, league: &str) -> Option<ItemIds> {
+        self.ids_guard()
             .get(&(realm, league.to_string()))
             .filter(|(at, _)| at.elapsed() < ITEM_IDS_TTL)
-            .map(|(_, ids)| Arc::clone(ids));
-        if let Some(ids) = known {
+            .map(|(_, ids)| Arc::clone(ids))
+    }
+
+    async fn item_ids(&self, realm: Realm, league: &str) -> Result<ItemIds, RateError> {
+        if let Some(ids) = self.known_ids(realm, league) {
+            return Ok(ids);
+        }
+        let gate = Arc::clone(
+            self.id_gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry((realm, league.to_string()))
+                .or_default(),
+        );
+        let _held = gate.lock().await;
+        // A caller ahead of us may have fetched it.
+        if let Some(ids) = self.known_ids(realm, league) {
             return Ok(ids);
         }
         self.listing(realm, league).await?;
-        Ok(self
-            .ids_guard()
-            .get(&(realm, league.to_string()))
-            .map_or_else(ItemIds::default, |(_, ids)| Arc::clone(ids)))
+        Ok(self.known_ids(realm, league).unwrap_or_default())
     }
 }
 
@@ -188,7 +203,7 @@ impl RateSource for Poe2ScoutClient {
             let Some(item_id) = ids.get(&currency) else {
                 continue;
             };
-            let history: HistoryPage = self
+            let history: HistoryPage = match self
                 .fetcher
                 .get(
                     &[
@@ -205,7 +220,13 @@ impl RateSource for Poe2ScoutClient {
                         ("referenceCurrency", base.as_str()),
                     ],
                 )
-                .await?;
+                .await
+            {
+                Ok(history) => history,
+                // The listing knew the currency but the history doesn't: no point.
+                Err(RateError::UnknownLeague(_)) => continue,
+                Err(error) => return Err(error),
+            };
             let near = history
                 .price_history
                 .unwrap_or_default()
