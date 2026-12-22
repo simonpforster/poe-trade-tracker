@@ -13,10 +13,13 @@ mod openapi;
 mod searches;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post};
+use axum::http::{HeaderValue, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{MethodRouter, any, get, post};
 
 use poe_trade_tracker_application::port::clock::Clock;
 use poe_trade_tracker_application::port::demand::DemandRecorder;
@@ -26,11 +29,14 @@ use poe_trade_tracker_application::port::snapshot_repo::SnapshotRepository;
 use poe_trade_tracker_application::usecase::pricing::PriceSearch;
 
 use crate::config::ApiConfig;
+use error::{ApiError, Kind};
 
 pub use openapi::{API_VERSION, spec_json};
 
 /// The registration body is a link or a query of at most 64 KiB; this leaves room for escaping.
 const REGISTER_BODY_LIMIT: usize = 256 * 1024;
+/// The registration answers without its first snapshot after this long.
+const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_secs(15);
 
 /// What the handlers need. Cheap to clone.
 #[derive(Clone)]
@@ -42,6 +48,8 @@ pub struct ApiState {
     pub pricing: Arc<dyn PriceSearch>,
     pub demand: Arc<dyn DemandRecorder>,
     pub clock: Arc<dyn Clock>,
+    /// How long a registration waits for the first snapshot before answering `pending`.
+    pub first_snapshot_wait: Duration,
     limits: Arc<limits::Limits>,
     clients: Arc<client::ClientResolver>,
 }
@@ -66,6 +74,7 @@ impl ApiState {
             pricing: ports.pricing,
             demand: ports.demand,
             clock: ports.clock,
+            first_snapshot_wait: FIRST_SNAPSHOT_WAIT,
             limits: Arc::new(limits::Limits::new(config)),
             clients: Arc::new(client::ClientResolver::new(config)),
         }
@@ -76,18 +85,51 @@ pub fn router(state: ApiState) -> Router {
     Router::new()
         .route(
             "/api/v1/searches",
-            post(searches::register).layer(DefaultBodyLimit::max(REGISTER_BODY_LIMIT)),
+            post(searches::register)
+                .layer(DefaultBodyLimit::max(REGISTER_BODY_LIMIT))
+                .fallback(only("POST")),
         )
-        .route("/api/v1/searches/{id}", get(searches::get))
-        .route("/api/v1/searches/{id}/history", get(history::history))
-        .route("/api/v1/searches/{id}/listings", get(searches::listings))
-        .route("/api/v1/latest", get(history::latest))
-        .route("/api/v1/leagues", get(leagues::list))
+        .route("/api/v1/searches/{id}", read(searches::get))
+        .route("/api/v1/searches/{id}/history", read(history::history))
+        .route("/api/v1/searches/{id}/listings", read(searches::listings))
+        .route("/api/v1/latest", read(history::latest))
+        .route("/api/v1/leagues", read(leagues::list))
         .route(
             "/api/v1/leagues/{realm}/{league}/searches",
-            get(leagues::browse),
+            read(leagues::browse),
         )
-        .route("/api/v1/openapi.json", get(openapi::serve))
-        .route("/api/v1/docs", get(docs::page))
+        .route("/api/v1/openapi.json", read(openapi::serve))
+        .route("/api/v1/docs", read(docs::page))
+        .route("/api/v1/{*path}", any(unknown_route))
         .with_state(state)
+}
+
+/// A read-only endpoint: other methods get problem JSON, not axum's empty 405.
+fn read<H, T>(handler: H) -> MethodRouter<ApiState>
+where
+    H: axum::handler::Handler<T, ApiState>,
+    T: 'static,
+{
+    get(handler).fallback(only("GET"))
+}
+
+fn only(allowed: &'static str) -> impl Fn() -> std::future::Ready<Response> + Clone {
+    move || {
+        let mut response = ApiError::new(
+            Kind::MethodNotAllowed,
+            format!("this endpoint takes {allowed}"),
+        )
+        .into_response();
+        response
+            .headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static(allowed));
+        std::future::ready(response)
+    }
+}
+
+async fn unknown_route() -> ApiError {
+    ApiError::new(
+        Kind::RouteNotFound,
+        "there is no such endpoint; see /api/v1/docs",
+    )
 }

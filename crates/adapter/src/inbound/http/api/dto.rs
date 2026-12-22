@@ -275,7 +275,7 @@ pub struct History {
     /// The currency of every price here.
     pub currency: String,
     pub unit: UnitName,
-    /// The bucket size served, which can differ from the one asked for.
+    /// The bucket size served: the one asked for (archived leagues will answer `15m` at `1h`).
     pub resolution: ResolutionName,
     /// Start of the range, unix seconds, inclusive.
     pub from: i64,

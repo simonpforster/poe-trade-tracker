@@ -12,17 +12,74 @@ const HOUR: i64 = 3_600;
 const DAY: i64 = 86_400;
 /// Views of dormant searches one client may have counted an hour (ADR 0003).
 const WAKES_PER_CLIENT_HOUR: usize = 10;
-/// Idle clients are dropped when the map grows past this.
-const PURGE_AT: usize = 4_096;
+/// Clients tracked at once. A flood of distinct addresses evicts the oldest, so memory
+/// and the work under the lock stay bounded.
+const MAX_CLIENTS: usize = 10_000;
+/// Idle clients are swept this often, not on every call.
+const SWEEP_EVERY: i64 = 60;
 
-#[derive(Default)]
+/// Timestamps per client within a window, bounded in clients and in work per call.
+struct PerClient {
+    window: i64,
+    times: HashMap<ClientKey, VecDeque<i64>>,
+    /// Clients in the order they were first seen; may hold swept ones.
+    order: VecDeque<ClientKey>,
+    next_sweep: i64,
+}
+
+impl PerClient {
+    fn new(window: i64) -> Self {
+        Self {
+            window,
+            times: HashMap::new(),
+            order: VecDeque::new(),
+            next_sweep: 0,
+        }
+    }
+
+    /// The client's timestamps, dropping the ones that left the window.
+    fn of(&mut self, client: ClientKey, now: i64) -> &mut VecDeque<i64> {
+        if now >= self.next_sweep {
+            let cutoff = now - self.window;
+            self.times
+                .retain(|_, t| t.back().is_some_and(|last| *last > cutoff));
+            let times = &self.times;
+            self.order.retain(|c| times.contains_key(c));
+            self.next_sweep = now + SWEEP_EVERY;
+        }
+        if !self.times.contains_key(&client) {
+            while self.times.len() >= MAX_CLIENTS {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.times.remove(&oldest);
+            }
+            self.order.push_back(client);
+        }
+        let own = self.times.entry(client).or_default();
+        drop_before(own, now - self.window);
+        own
+    }
+}
+
 struct Windows {
-    /// New-search registrations by client, within the last day, oldest first.
-    per_client: HashMap<ClientKey, VecDeque<i64>>,
+    /// New-search registrations by client, within the last day.
+    per_client: PerClient,
     global: VecDeque<i64>,
     interactive: VecDeque<i64>,
-    /// Views of dormant searches, which wake them, by client within the last hour.
-    wakes: HashMap<ClientKey, VecDeque<i64>>,
+    /// Views of dormant searches, which wake them, within the last hour.
+    wakes: PerClient,
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self {
+            per_client: PerClient::new(DAY),
+            global: VecDeque::new(),
+            interactive: VecDeque::new(),
+            wakes: PerClient::new(HOUR),
+        }
+    }
 }
 
 pub struct Limits {
@@ -75,25 +132,20 @@ impl Limits {
     /// Returns the seconds to wait when a limit is reached.
     pub fn reserve_registration(&self, client: ClientKey, now: i64) -> Result<(), u64> {
         let mut w = self.lock();
-        if w.per_client.len() > PURGE_AT {
-            w.per_client
-                .retain(|_, t| t.back().is_some_and(|t| *t > now - DAY));
-        }
         drop_before(&mut w.global, now - HOUR);
-        let own = w.per_client.entry(client).or_default();
-        drop_before(own, now - DAY);
+        let own = w.per_client.of(client, now);
         let wait = [
             wait_for(own, self.per_client_hour, HOUR, now),
             wait_for(own, self.per_client_day, DAY, now),
-            wait_for(&w.global, self.global_hour, HOUR, now),
         ]
         .into_iter()
         .flatten()
+        .chain(wait_for(&w.global, self.global_hour, HOUR, now))
         .max();
         if let Some(wait) = wait {
             return Err(wait);
         }
-        w.per_client.entry(client).or_default().push_back(now);
+        w.per_client.of(client, now).push_back(now);
         w.global.push_back(now);
         Ok(())
     }
@@ -101,12 +153,7 @@ impl Limits {
     /// Whether this client's view of a dormant search may count (and wake it).
     pub fn take_wake(&self, client: ClientKey, now: i64) -> bool {
         let mut w = self.lock();
-        if w.wakes.len() > PURGE_AT {
-            w.wakes
-                .retain(|_, t| t.back().is_some_and(|t| *t > now - HOUR));
-        }
-        let own = w.wakes.entry(client).or_default();
-        drop_before(own, now - HOUR);
+        let own = w.wakes.of(client, now);
         if own.len() >= WAKES_PER_CLIENT_HOUR {
             return false;
         }
@@ -117,7 +164,7 @@ impl Limits {
     /// Give the place back: the search turned out to be tracked already.
     pub fn refund_registration(&self, client: ClientKey, now: i64) {
         let mut w = self.lock();
-        if let Some(own) = w.per_client.get_mut(&client)
+        if let Some(own) = w.per_client.times.get_mut(&client)
             && let Some(i) = own.iter().rposition(|t| *t == now)
         {
             own.remove(i);
@@ -205,6 +252,30 @@ mod tests {
         assert!(!l.take_wake(client(1), 11));
         assert!(l.take_wake(client(2), 11));
         assert!(l.take_wake(client(1), HOUR + 1));
+    }
+
+    #[test]
+    fn a_flood_of_distinct_clients_stays_bounded() {
+        let l = limits(1_000, 1_000, u32::MAX, 9);
+        for n in 0..(3 * u32::try_from(MAX_CLIENTS).unwrap()) {
+            let key = ClientKey::from_ip(std::net::Ipv4Addr::from(n).into());
+            let _ = l.reserve_registration(key, i64::from(n % 50));
+            l.take_wake(key, i64::from(n % 50));
+        }
+        let w = l.lock();
+        assert!(w.per_client.times.len() <= MAX_CLIENTS);
+        assert!(w.wakes.times.len() <= MAX_CLIENTS);
+        assert!(w.per_client.order.len() <= MAX_CLIENTS + 1);
+    }
+
+    #[test]
+    fn idle_clients_are_swept() {
+        let l = limits(10, 10, 100, 9);
+        for n in 0..100 {
+            assert!(l.reserve_registration(client(n), 0).is_ok());
+        }
+        assert!(l.reserve_registration(client(200), 2 * DAY).is_ok());
+        assert_eq!(l.lock().per_client.times.len(), 1);
     }
 
     #[test]

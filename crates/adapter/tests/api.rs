@@ -3,6 +3,9 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
 
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -19,7 +22,9 @@ use poe_trade_tracker_adapter::outbound::persistence::{
 };
 use poe_trade_tracker_application::port::demand::ClientKey;
 use poe_trade_tracker_application::port::league_repo::LeagueRepository;
-use poe_trade_tracker_application::port::search_repo::{SearchId, SearchRecord, SearchRepository};
+use poe_trade_tracker_application::port::search_repo::{
+    DueSearch, SearchId, SearchRecord, SearchRepository,
+};
 use poe_trade_tracker_application::port::snapshot_repo::{
     SearchUpdate, SnapshotRepository, SnapshotToStore,
 };
@@ -29,7 +34,9 @@ use poe_trade_tracker_application::port::trade_search::{
 use poe_trade_tracker_application::testing::{
     FixedClock, RecordingDemand, StubRateSource, StubTradeSearch, listing,
 };
-use poe_trade_tracker_application::usecase::pricing::PricingService;
+use poe_trade_tracker_application::usecase::pricing::{
+    PriceSearch, PricedSnapshot, PricingError, PricingService,
+};
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::search::Search;
@@ -80,6 +87,28 @@ async fn start_with(
     answers: Vec<Result<SearchListings, TradeError>>,
     tune: impl FnOnce(&mut ApiConfig),
 ) -> Api {
+    build(answers, tune, false).await
+}
+
+/// Pricing that never answers, and a registration that gives up on it quickly.
+struct Hang;
+
+#[async_trait]
+impl PriceSearch for Hang {
+    async fn price(
+        &self,
+        _target: &DueSearch,
+        _priority: TradePriority,
+    ) -> Result<PricedSnapshot, PricingError> {
+        std::future::pending().await
+    }
+}
+
+async fn build(
+    answers: Vec<Result<SearchListings, TradeError>>,
+    tune: impl FnOnce(&mut ApiConfig),
+    hang: bool,
+) -> Api {
     let dir = tempfile::tempdir().unwrap();
     let pool = connect_database(dir.path().join("api.db")).await.unwrap();
     let searches = Arc::new(SqliteSearchRepository::new(pool.clone()));
@@ -88,15 +117,19 @@ async fn start_with(
     let trade = Arc::new(StubTradeSearch::answering(answers));
     let demand = Arc::new(RecordingDemand::default());
     let clock = Arc::new(FixedClock::at(T0));
-    let pricing = Arc::new(PricingService::new(
-        trade.clone(),
-        Arc::new(StubRateSource::with(Realm::Poe2, 300.0, &[("chaos", 10.0)])),
-        snapshots.clone(),
-        clock.clone(),
-    ));
+    let pricing: Arc<dyn PriceSearch> = if hang {
+        Arc::new(Hang)
+    } else {
+        Arc::new(PricingService::new(
+            trade.clone(),
+            Arc::new(StubRateSource::with(Realm::Poe2, 300.0, &[("chaos", 10.0)])),
+            snapshots.clone(),
+            clock.clone(),
+        ))
+    };
     let mut config = AppConfig::default().api;
     tune(&mut config);
-    let state = ApiState::new(
+    let mut state = ApiState::new(
         ApiPorts {
             searches: searches.clone(),
             snapshots: snapshots.clone(),
@@ -107,8 +140,15 @@ async fn start_with(
         },
         &config,
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+    if hang {
+        state.first_snapshot_wait = Duration::from_millis(200);
+    }
+    // Dual-stack where the machine has IPv6, so IPv4 peers arrive as mapped addresses.
+    let listener = match TcpListener::bind("[::]:0").await {
+        Ok(listener) => listener,
+        Err(_) => TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    };
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move {
         axum::serve(
             listener,
@@ -262,6 +302,7 @@ async fn registering_creates_then_finds_and_prices_through_the_interactive_lane(
         .await;
     assert_eq!(again.status, StatusCode::OK);
     assert_eq!(id_of(&again), id);
+    assert_eq!(again.header("location"), format!("/api/v1/searches/{id}"));
     assert_eq!(api.trade.priorities.lock().unwrap().len(), 1);
 }
 
@@ -659,8 +700,15 @@ async fn only_closed_ranges_that_can_no_longer_change_are_immutable() {
     let immutable = "public, max-age=31536000, immutable";
     let short = "public, max-age=60, stale-while-revalidate=60";
 
+    // A no_rates snapshot in each range: the old one is final, the recent one could be filled.
+    api.snapshot(record.id, T0 - 8 * DAY - 3 * HOUR, Outcome::NoRates, None)
+        .await;
+    api.snapshot(record.id, T0 - DAY - 3 * HOUR, Outcome::NoRates, None)
+        .await;
+
     // Over 7 days old: a no_rates snapshot in it is final.
     let old = api.get(&range(T0 - 8 * DAY)).await;
+    assert_eq!(old.json()["points"][0]["outcome"], "no_rates");
     assert_eq!(old.header("cache-control"), immutable);
     assert!(old.header("etag").starts_with('"'));
     // Closed, but a no_rates snapshot in it could still be filled.
@@ -743,6 +791,10 @@ async fn latest_answers_many_ids_without_counting_views() {
     assert!(plain["items"][0].get("spark").is_none());
     assert_eq!(plain["items"][0]["currency"], "exalted");
 
+    let many = (0..26)
+        .map(|n| format!("{n:032x}"))
+        .collect::<Vec<_>>()
+        .join(",");
     let too_many = vec![first.clone(); 1]
         .into_iter()
         .chain((0..100).map(|n| format!("{n:032x}")))
@@ -754,6 +806,7 @@ async fn latest_answers_many_ids_without_counting_views() {
         "/api/v1/latest?ids=zzz".to_string(),
         format!("/api/v1/latest?ids={first},"),
         format!("/api/v1/latest?ids={first}&spark=49"),
+        format!("/api/v1/latest?ids={many}&spark=48"),
         format!("/api/v1/latest?ids={too_many}"),
     ] {
         let reply = api.get(&bad).await;
@@ -1048,4 +1101,107 @@ async fn a_client_wakes_at_most_ten_dormant_searches_an_hour() {
     let of = |id: SearchId| views.iter().filter(|(s, _)| *s == id).count();
     assert_eq!(of(dormant.id), 10, "the wake cap stops the rest");
     assert_eq!(of(active.id), 12, "an active search's views are not capped");
+}
+
+#[tokio::test]
+async fn racing_registrations_create_one_search_and_one_snapshot() {
+    let api = start(vec![Ok(three())]).await;
+    let body =
+        json!({"realm": "poe2", "league": "Standard", "query": {"type": "Race"}}).to_string();
+    let replies = futures_util::future::join_all((0..8).map(|_| api.post(&body))).await;
+    let created = replies
+        .iter()
+        .filter(|r| r.status == StatusCode::CREATED)
+        .count();
+    let found = replies
+        .iter()
+        .filter(|r| r.status == StatusCode::OK)
+        .count();
+    assert_eq!(
+        (created, found),
+        (1, 7),
+        "{:?}",
+        replies.iter().map(|r| r.status).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        api.trade.priorities.lock().unwrap().len(),
+        1,
+        "one first snapshot"
+    );
+    let ids: std::collections::HashSet<_> = replies.iter().map(id_of).collect();
+    assert_eq!(ids.len(), 1);
+}
+
+#[tokio::test]
+async fn a_first_snapshot_that_takes_too_long_leaves_the_search_pending() {
+    let api = build(vec![], |_| {}, true).await;
+    let reply = api.register_query("Slow").await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    assert_eq!(reply.json()["state"], "pending");
+    assert!(reply.json()["latest"].is_null());
+    assert_eq!(api.register_query("Slow").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn problems_come_as_problem_json_for_every_failure() {
+    let api = start(vec![]).await;
+    let too_big = format!(r#"{{"link": "{}"}}"#, "x".repeat(300 * 1024));
+    let reply = api.post(&too_big).await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(problem_type(&reply), "/api/v1/docs#problem-body-too-large");
+
+    let unknown = api.get("/api/v1/nowhere").await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        problem_type(&unknown),
+        "/api/v1/docs#problem-route-not-found"
+    );
+
+    let wrong = api
+        .send(api.http.delete(format!("{}/api/v1/searches", api.base)))
+        .await;
+    assert_eq!(wrong.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(wrong.header("allow"), "POST");
+    assert_eq!(
+        problem_type(&wrong),
+        "/api/v1/docs#problem-method-not-allowed"
+    );
+    let post = api
+        .send(api.http.post(format!("{}/api/v1/leagues", api.base)))
+        .await;
+    assert_eq!(post.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(post.header("allow"), "GET");
+
+    // A path that isn't valid UTF-8 once decoded.
+    let bytes = api.get("/api/v1/searches/%ff").await;
+    assert_eq!(bytes.status, StatusCode::BAD_REQUEST);
+    problem_type(&bytes);
+    let league = api.get("/api/v1/leagues/poe2/%ff/searches").await;
+    assert_eq!(league.status, StatusCode::BAD_REQUEST);
+    problem_type(&league);
+}
+
+#[tokio::test]
+async fn the_client_header_may_be_a_list_with_ports() {
+    let api = start_with(vec![], |c| {
+        c.client_ip_header = Some("X-Forwarded-For".into());
+        c.trusted_proxies = vec![
+            Cidr::parse("127.0.0.0/8").unwrap(),
+            Cidr::parse("10.0.0.0/8").unwrap(),
+        ];
+    })
+    .await;
+    let id = dto_id(&api.seed(Realm::Poe2, "Standard", "A", T0).await);
+    let url = format!("{}/api/v1/searches/{id}", api.base);
+    // The connection is from 127.0.0.1 (a mapped address on a dual-stack listener).
+    for header in ["198.51.100.1, 203.0.113.9:4711, 10.0.0.5", "203.0.113.9"] {
+        api.send(api.http.get(&url).header("x-forwarded-for", header))
+            .await;
+    }
+    let views = api.demand.views.lock().unwrap().clone();
+    let expected = ClientKey::from_ip("203.0.113.9".parse().unwrap());
+    assert_eq!(
+        views.iter().map(|v| v.1).collect::<Vec<_>>(),
+        [expected, expected]
+    );
 }

@@ -25,11 +25,14 @@ pub enum Kind {
     SearchNotFound,
     LeagueNotFound,
     RateLimited,
+    BodyTooLarge,
+    RouteNotFound,
+    MethodNotAllowed,
     Internal,
 }
 
 impl Kind {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 17] = [
         Self::NotATradeLink,
         Self::UndecodableId,
         Self::InvalidQuery,
@@ -43,6 +46,9 @@ impl Kind {
         Self::SearchNotFound,
         Self::LeagueNotFound,
         Self::RateLimited,
+        Self::BodyTooLarge,
+        Self::RouteNotFound,
+        Self::MethodNotAllowed,
         Self::Internal,
     ];
 
@@ -62,6 +68,9 @@ impl Kind {
             Self::SearchNotFound => "search-not-found",
             Self::LeagueNotFound => "league-not-found",
             Self::RateLimited => "rate-limited",
+            Self::BodyTooLarge => "body-too-large",
+            Self::RouteNotFound => "route-not-found",
+            Self::MethodNotAllowed => "method-not-allowed",
             Self::Internal => "internal",
         }
     }
@@ -69,7 +78,11 @@ impl Kind {
     #[must_use]
     pub fn status(self) -> StatusCode {
         match self {
-            Self::SearchNotFound | Self::LeagueNotFound => StatusCode::NOT_FOUND,
+            Self::SearchNotFound | Self::LeagueNotFound | Self::RouteNotFound => {
+                StatusCode::NOT_FOUND
+            }
+            Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::BAD_REQUEST,
@@ -92,6 +105,9 @@ impl Kind {
             Self::SearchNotFound => "No such search",
             Self::LeagueNotFound => "No such league",
             Self::RateLimited => "Too many registrations",
+            Self::BodyTooLarge => "The request body is too large",
+            Self::RouteNotFound => "No such endpoint",
+            Self::MethodNotAllowed => "Method not allowed here",
             Self::Internal => "Something went wrong",
         }
     }

@@ -1,9 +1,8 @@
 //! Register a search, read one, read its listings.
 
-use std::time::Duration;
-
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::State;
+use axum::extract::rejection::BytesRejection;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use serde::Deserialize;
@@ -21,12 +20,10 @@ use super::cache::{self, Cache};
 use super::client::Client;
 use super::dto::{self, ListingEntry, ListingList, RegisterRequest, Unit};
 use super::error::{ApiError, Kind, Problem};
-use super::extract::{Q, parse_id};
+use super::extract::{P, Q, parse_id};
 
 /// A new search is refreshed hourly until demand sets its tier (ADR 0003).
 const NEW_SEARCH_INTERVAL_S: u32 = 3_600;
-/// The registration answers without its first snapshot after this long.
-const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -66,8 +63,10 @@ pub struct UnitParam {
     responses(
         (status = 201, description = "A new search.", body = dto::Search,
             headers(("Location" = String, description = "The search's URL"))),
-        (status = 200, description = "Already tracked.", body = dto::Search),
+        (status = 200, description = "Already tracked.", body = dto::Search,
+            headers(("Location" = String, description = "The search's URL"))),
         (status = 400, description = "Not a trade search, an id that can't be read, an account filter, an oversize or invalid query, or an invalid body.", body = Problem, content_type = "application/problem+json"),
+        (status = 413, description = "The body is over 256 KiB.", body = Problem, content_type = "application/problem+json"),
         (status = 429, description = "This client registered too many new searches.", body = Problem, content_type = "application/problem+json",
             headers(("Retry-After" = u64, description = "Seconds until a place frees"))),
         (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
@@ -77,8 +76,14 @@ pub async fn register(
     State(state): State<ApiState>,
     Client(client): Client,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
+    let body = body.map_err(|rejection| match rejection.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            ApiError::new(Kind::BodyTooLarge, "the body is over 256 KiB")
+        }
+        _ => ApiError::new(Kind::InvalidBody, "the body could not be read"),
+    })?;
     let search = parse_registration(&body)?;
     let now = state.clock.now();
 
@@ -116,7 +121,7 @@ pub async fn register(
             next_due: record.next_due,
         };
         match tokio::time::timeout(
-            FIRST_SNAPSHOT_WAIT,
+            state.first_snapshot_wait,
             state.pricing.price(&due, TradePriority::Interactive),
         )
         .await
@@ -132,13 +137,7 @@ pub async fn register(
             Err(_) => tracing::warn!("first snapshot took too long; the search stays pending"),
         }
     }
-    let mut response = answer(&state, &headers, StatusCode::CREATED, &record).await?;
-    if let Ok(location) =
-        HeaderValue::from_str(&format!("/api/v1/searches/{}", dto::hex(&record.public_id)))
-    {
-        response.headers_mut().insert(header::LOCATION, location);
-    }
-    Ok(response)
+    answer(&state, &headers, StatusCode::CREATED, &record).await
 }
 
 async fn answer(
@@ -149,7 +148,12 @@ async fn answer(
 ) -> Result<Response, ApiError> {
     let latest = state.snapshots.latest_many(&[record.id]).await?;
     let body = dto::Search::new(record, latest.get(&record.id), Unit::Base, false);
-    cache::json(headers, status, &body, Cache::Never)
+    let mut response = cache::json(headers, status, &body, Cache::Never)?;
+    let url = format!("/api/v1/searches/{}", dto::hex(&record.public_id));
+    if let Ok(location) = HeaderValue::from_str(&url) {
+        response.headers_mut().insert(header::LOCATION, location);
+    }
+    Ok(response)
 }
 
 fn parse_registration(body: &[u8]) -> Result<Search, ApiError> {
@@ -182,16 +186,19 @@ fn parse_registration(body: &[u8]) -> Result<Search, ApiError> {
     tag = "searches",
     params(("id" = String, Path, description = "32 lowercase hex characters"), SearchParams),
     responses(
-        (status = 200, description = "The search.", body = dto::Search),
+        (status = 200, description = "The search.", body = dto::Search, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges."))),
         (status = 400, description = "Not a search id, or a bad parameter.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not tracked.", body = Problem, content_type = "application/problem+json"),
+        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
+        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub async fn get(
     State(state): State<ApiState>,
     Client(client): Client,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    P(id): P<String>,
     Q(params): Q<SearchParams>,
 ) -> Result<Response, ApiError> {
     let record = find(&state, &id).await?;
@@ -216,16 +223,19 @@ pub async fn get(
     tag = "searches",
     params(("id" = String, Path, description = "32 lowercase hex characters"), UnitParam),
     responses(
-        (status = 200, description = "The listings, cheapest first.", body = ListingList),
+        (status = 200, description = "The listings, cheapest first.", body = ListingList, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges."))),
         (status = 400, description = "Not a search id, or a bad parameter.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not tracked.", body = Problem, content_type = "application/problem+json"),
+        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
+        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub async fn listings(
     State(state): State<ApiState>,
     Client(client): Client,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    P(id): P<String>,
     Q(params): Q<UnitParam>,
 ) -> Result<Response, ApiError> {
     let record = find(&state, &id).await?;

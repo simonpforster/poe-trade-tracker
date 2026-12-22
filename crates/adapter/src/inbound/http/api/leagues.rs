@@ -1,6 +1,6 @@
 //! Leagues, and browsing the searches of one.
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
@@ -14,7 +14,7 @@ use super::ApiState;
 use super::cache::{self, Cache};
 use super::dto::{self, LeagueList, RealmName, SearchPage, Unit};
 use super::error::{ApiError, Kind, Problem};
-use super::extract::Q;
+use super::extract::{P, Q};
 
 const DEFAULT_PAGE: u32 = 50;
 
@@ -33,8 +33,11 @@ pub struct LeaguesParams {
     tag = "leagues",
     params(LeaguesParams),
     responses(
-        (status = 200, description = "Leagues with their state.", body = LeagueList),
+        (status = 200, description = "Leagues with their state.", body = LeagueList, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges."))),
         (status = 400, description = "Bad parameter.", body = Problem, content_type = "application/problem+json"),
+        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
+        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub async fn list(
@@ -98,15 +101,18 @@ pub struct BrowseParams {
         BrowseParams,
     ),
     responses(
-        (status = 200, description = "A page of searches.", body = SearchPage),
+        (status = 200, description = "A page of searches.", body = SearchPage, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges."))),
         (status = 400, description = "Bad realm, cursor or parameter.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such league.", body = Problem, content_type = "application/problem+json"),
+        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
+        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub async fn browse(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Path((realm, league)): Path<(String, String)>,
+    P((realm, league)): P<(String, String)>,
     Q(params): Q<BrowseParams>,
 ) -> Result<Response, ApiError> {
     let realm = Realm::parse(&realm).ok_or_else(|| ApiError::param("the realm is poe1 or poe2"))?;

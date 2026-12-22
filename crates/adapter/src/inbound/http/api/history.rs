@@ -1,6 +1,8 @@
 //! Chart data for one search, and the latest price of many.
 
-use axum::extract::{Path, State};
+use std::collections::HashSet;
+
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
@@ -16,7 +18,7 @@ use super::dto::{
     self, History, HistoryPoint, LatestItem, LatestMany, ResolutionName, SparkPoint, Unit,
 };
 use super::error::{ApiError, Problem};
-use super::extract::{Q, parse_id};
+use super::extract::{P, Q, parse_id};
 use super::searches::find;
 
 const DAY: i64 = 86_400;
@@ -27,6 +29,8 @@ const MAX_POINTS: i64 = 1_500;
 /// Buckets when `from` is left out.
 const DEFAULT_POINTS: i64 = 200;
 const MAX_SPARK: u32 = 48;
+/// The most hourly buckets one `latest` request reads in all.
+const MAX_SPARK_POINTS: usize = 1_200;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -54,15 +58,18 @@ pub struct HistoryParams {
     tag = "searches",
     params(("id" = String, Path, description = "32 lowercase hex characters"), HistoryParams),
     responses(
-        (status = 200, description = "Buckets, oldest first. Buckets with nothing priced are gaps, marked by `outcome`.", body = History),
+        (status = 200, description = "Buckets, oldest first. Buckets with nothing priced are gaps, marked by `outcome`.", body = History, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges."))),
         (status = 400, description = "Not a search id, or a bad range or parameter.", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Not tracked.", body = Problem, content_type = "application/problem+json"),
+        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
+        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub async fn history(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Path(id): Path<String>,
+    P(id): P<String>,
     Q(params): Q<HistoryParams>,
 ) -> Result<Response, ApiError> {
     let record = find(&state, &id).await?;
@@ -142,7 +149,7 @@ async fn archived(
 pub struct LatestParams {
     /// Up to 100 search ids, comma separated.
     ids: String,
-    /// Add the last N hourly buckets of each search (at most 48).
+    /// Add the last N hourly buckets of each search (at most 48; ids times spark at most 1,200).
     spark: Option<u32>,
     /// The unit of the prices. Default `base`.
     #[serde(default)]
@@ -159,8 +166,11 @@ pub struct LatestParams {
     tag = "searches",
     params(LatestParams),
     responses(
-        (status = 200, description = "One item per tracked id, in the order asked.", body = LatestMany),
+        (status = 200, description = "One item per tracked id, in the order asked.", body = LatestMany, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges."))),
         (status = 400, description = "No ids, too many, or one that isn't a search id.", body = Problem, content_type = "application/problem+json"),
+        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
+        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub async fn latest(
@@ -168,21 +178,32 @@ pub async fn latest(
     headers: HeaderMap,
     Q(params): Q<LatestParams>,
 ) -> Result<Response, ApiError> {
-    let mut ids: Vec<&str> = Vec::new();
-    for id in params.ids.split(',').map(str::trim) {
-        parse_id(id)?;
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    if ids.len() > MAX_BATCH {
+    // Stop splitting at the first one over the cap: the text can be long.
+    let mut listed: Vec<&str> = params.ids.split(',').take(MAX_BATCH + 1).collect();
+    if listed.len() > MAX_BATCH {
         return Err(ApiError::param(format!(
             "at most {MAX_BATCH} ids a request"
         )));
     }
-    let spark = params.spark.filter(|n| *n > 0);
+    let mut seen = HashSet::new();
+    listed.retain(|id| seen.insert(id.trim()));
+    let mut ids = Vec::with_capacity(listed.len());
+    for id in listed {
+        let id = id.trim();
+        parse_id(id)?;
+        ids.push(id);
+    }
     if params.spark.is_some_and(|n| n > MAX_SPARK) {
         return Err(ApiError::param(format!("spark is at most {MAX_SPARK}")));
+    }
+    let spark = params.spark.filter(|n| *n > 0);
+    // Each spark is a query of its own: bound the work of one request.
+    if let Some(n) = spark
+        && ids.len() * n as usize > MAX_SPARK_POINTS
+    {
+        return Err(ApiError::param(format!(
+            "ids times spark is at most {MAX_SPARK_POINTS} (for example 25 ids with spark=48)"
+        )));
     }
 
     let mut records = Vec::new();

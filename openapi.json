@@ -23,7 +23,7 @@
           },
           "resolution": {
             "$ref": "#/components/schemas/ResolutionName",
-            "description": "The bucket size served, which can differ from the one asked for."
+            "description": "The bucket size served: the one asked for (archived leagues will answer `15m` at `1h`)."
           },
           "to": {
             "description": "End of the range, unix seconds, exclusive.",
@@ -617,7 +617,7 @@
             }
           },
           {
-            "description": "Add the last N hourly buckets of each search (at most 48).",
+            "description": "Add the last N hourly buckets of each search (at most 48; ids times spark at most 1,200).",
             "in": "query",
             "name": "spark",
             "required": false,
@@ -646,7 +646,24 @@
                 }
               }
             },
-            "description": "One item per tracked id, in the order asked."
+            "description": "One item per tracked id, in the order asked.",
+            "headers": {
+              "Cache-Control": {
+                "description": "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "A hash of the body; send it back as If-None-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: If-None-Match matched the ETag. No body."
           },
           "400": {
             "content": {
@@ -657,6 +674,26 @@
               }
             },
             "description": "No ids, too many, or one that isn't a search id."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Over the request rate limit of the CDN in front of the service, which sets Retry-After."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Storage failed."
           }
         },
         "summary": "The latest price of many searches, for a board or watch list.",
@@ -688,7 +725,24 @@
                 }
               }
             },
-            "description": "Leagues with their state."
+            "description": "Leagues with their state.",
+            "headers": {
+              "Cache-Control": {
+                "description": "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "A hash of the body; send it back as If-None-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: If-None-Match matched the ETag. No body."
           },
           "400": {
             "content": {
@@ -699,6 +753,26 @@
               }
             },
             "description": "Bad parameter."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Over the request rate limit of the CDN in front of the service, which sets Retry-After."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Storage failed."
           }
         },
         "summary": "The leagues of both realms, oldest first.",
@@ -778,7 +852,24 @@
                 }
               }
             },
-            "description": "A page of searches."
+            "description": "A page of searches.",
+            "headers": {
+              "Cache-Control": {
+                "description": "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "A hash of the body; send it back as If-None-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: If-None-Match matched the ETag. No body."
           },
           "400": {
             "content": {
@@ -799,6 +890,26 @@
               }
             },
             "description": "No such league."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Over the request rate limit of the CDN in front of the service, which sets Retry-After."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Storage failed."
           }
         },
         "summary": "The searches of one league, a page at a time.",
@@ -830,7 +941,15 @@
                 }
               }
             },
-            "description": "Already tracked."
+            "description": "Already tracked.",
+            "headers": {
+              "Location": {
+                "description": "The search's URL",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "201": {
             "content": {
@@ -859,6 +978,16 @@
               }
             },
             "description": "Not a trade search, an id that can't be read, an account filter, an oversize or invalid query, or an invalid body."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 256 KiB."
           },
           "429": {
             "content": {
@@ -939,7 +1068,24 @@
                 }
               }
             },
-            "description": "The search."
+            "description": "The search.",
+            "headers": {
+              "Cache-Control": {
+                "description": "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "A hash of the body; send it back as If-None-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: If-None-Match matched the ETag. No body."
           },
           "400": {
             "content": {
@@ -960,6 +1106,26 @@
               }
             },
             "description": "Not tracked."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Over the request rate limit of the CDN in front of the service, which sets Retry-After."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Storage failed."
           }
         },
         "summary": "A search, its state and its latest price.",
@@ -1030,7 +1196,24 @@
                 }
               }
             },
-            "description": "Buckets, oldest first. Buckets with nothing priced are gaps, marked by `outcome`."
+            "description": "Buckets, oldest first. Buckets with nothing priced are gaps, marked by `outcome`.",
+            "headers": {
+              "Cache-Control": {
+                "description": "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "A hash of the body; send it back as If-None-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: If-None-Match matched the ETag. No body."
           },
           "400": {
             "content": {
@@ -1051,6 +1234,26 @@
               }
             },
             "description": "Not tracked."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Over the request rate limit of the CDN in front of the service, which sets Retry-After."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Storage failed."
           }
         },
         "summary": "The price history of a search, bucketed.",
@@ -1092,7 +1295,24 @@
                 }
               }
             },
-            "description": "The listings, cheapest first."
+            "description": "The listings, cheapest first.",
+            "headers": {
+              "Cache-Control": {
+                "description": "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "A hash of the body; send it back as If-None-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: If-None-Match matched the ETag. No body."
           },
           "400": {
             "content": {
@@ -1113,6 +1333,26 @@
               }
             },
             "description": "Not tracked."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Over the request rate limit of the CDN in front of the service, which sets Retry-After."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Storage failed."
           }
         },
         "summary": "The listings of a search's latest snapshot, without sellers.",
