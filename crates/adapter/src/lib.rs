@@ -25,6 +25,8 @@ pub async fn connect_database(path: impl AsRef<Path>) -> Result<SqlitePool, sqlx
 
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
+        // Fails a health check in seconds, not sqlx's default 30.
+        .acquire_timeout(std::time::Duration::from_secs(5))
         .connect_with(options)
         .await?;
 

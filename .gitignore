@@ -4,6 +4,3 @@
 *.db-shm
 *.db-wal
 .env
-.sqlx/
-proptest-regressions/
-*.proptest-regressions

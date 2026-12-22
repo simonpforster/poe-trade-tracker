@@ -15,11 +15,17 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(7);
 async fn main() {
     dotenvy::dotenv().ok();
 
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(v) if !v.trim().is_empty() => EnvFilter::try_new(v.trim()),
+        _ => Ok(EnvFilter::new("info")),
+    };
+    let filter = filter.unwrap_or_else(|e| {
+        eprintln!("invalid RUST_LOG: {e}");
+        std::process::exit(2);
+    });
     // Colours only on a terminal: log collectors would show the escape codes.
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(filter)
         .with_ansi(std::io::stdout().is_terminal())
         .init();
 
@@ -42,14 +48,16 @@ async fn main() {
         tracing::warn!("could not create {}: {e}", dir.display());
     }
 
-    let pool = connect_database(&config.database_path)
-        .await
-        .expect("failed to open database");
+    let pool = match connect_database(&config.database_path).await {
+        Ok(pool) => pool,
+        Err(e) => fail(&format!("could not open the database: {e}")),
+    };
     let app = build_app(pool.clone());
 
-    let listener = TcpListener::bind(config.bind)
-        .await
-        .expect("failed to bind");
+    let listener = match TcpListener::bind(config.bind).await {
+        Ok(listener) => listener,
+        Err(e) => fail(&format!("could not bind {}: {e}", config.bind)),
+    };
     tracing::info!("listening on {}", config.bind);
 
     // After a stop signal, open requests get DRAIN_TIMEOUT to finish.
@@ -76,6 +84,12 @@ async fn main() {
     // Closing checkpoints SQLite's write-ahead log.
     pool.close().await;
     tracing::info!("stopped");
+}
+
+/// Startup failures exit with the same code as an invalid configuration.
+fn fail(message: &str) -> ! {
+    tracing::error!("{message}");
+    std::process::exit(2);
 }
 
 async fn shutdown_signal() {

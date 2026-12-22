@@ -9,8 +9,13 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("PORT", "8080"),
 ];
 
-/// Read outside [`AppConfig`], by the log filter.
-pub const READ_ELSEWHERE: &[&str] = &["RUST_LOG"];
+fn default_of(name: &str) -> &'static str {
+    SETTINGS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, default)| *default)
+        .expect("every setting is in SETTINGS")
+}
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -21,10 +26,7 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self {
-            bind: SocketAddr::from(([127, 0, 0, 1], 8080)),
-            database_path: "data/poe-trade-tracker.db".into(),
-        }
+        Self::from_lookup(|_| None).expect("the defaults in SETTINGS are valid")
     }
 }
 
@@ -62,29 +64,29 @@ impl AppConfig {
     /// Returns every setting that is set but invalid.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let get = |name: &str| lookup(name).filter(|v| !v.trim().is_empty());
-        let mut config = Self::default();
+        let value = |name: &str| get(name).unwrap_or_else(|| default_of(name).to_string());
         let mut problems = Vec::new();
 
-        let host = get("HOST").unwrap_or_else(|| "127.0.0.1".into());
-        let port = match get("PORT") {
-            None => 8080,
-            Some(v) => v.trim().parse::<u16>().unwrap_or_else(|_| {
-                problems.push(format!("PORT must be a number from 0 to 65535, got {v:?}"));
-                8080
-            }),
-        };
-        match host.trim().parse::<IpAddr>() {
-            Ok(ip) => config.bind = SocketAddr::new(ip, port),
-            Err(_) => problems.push(format!("HOST must be an IP address, got {host:?}")),
+        let host = value("HOST");
+        let ip = host.trim().parse::<IpAddr>().ok();
+        if ip.is_none() {
+            problems.push(format!("HOST must be an IP address, got {host:?}"));
         }
-        if let Some(path) = get("DATABASE_PATH") {
-            config.database_path = path.into();
+        let port = value("PORT");
+        let port = port.trim().parse::<u16>().ok();
+        if port.is_none() {
+            problems.push(format!(
+                "PORT must be a number from 0 to 65535, got {:?}",
+                value("PORT")
+            ));
         }
 
-        if problems.is_empty() {
-            Ok(config)
-        } else {
-            Err(ConfigError(problems))
+        match (ip, port) {
+            (Some(ip), Some(port)) if problems.is_empty() => Ok(Self {
+                bind: SocketAddr::new(ip, port),
+                database_path: value("DATABASE_PATH").into(),
+            }),
+            _ => Err(ConfigError(problems)),
         }
     }
 
@@ -122,11 +124,11 @@ mod tests {
     #[test]
     fn defaults_match_the_settings_table() {
         let config = AppConfig::from_lookup(lookup(&[])).unwrap();
-        assert_eq!(config.bind.to_string(), "127.0.0.1:8080");
-        assert_eq!(
-            config.database_path,
-            PathBuf::from("data/poe-trade-tracker.db")
-        );
+        let [(_, db), (_, host), (_, port)] = SETTINGS else {
+            panic!("update this test with SETTINGS")
+        };
+        assert_eq!(config.bind.to_string(), format!("{host}:{port}"));
+        assert_eq!(config.database_path, PathBuf::from(db));
     }
 
     #[test]
@@ -155,10 +157,7 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(config.bind.to_string(), "0.0.0.0:9000");
-        assert_eq!(
-            config.database_path,
-            PathBuf::from("data/poe-trade-tracker.db")
-        );
+        assert_eq!(config.database_path, AppConfig::default().database_path);
     }
 
     #[test]

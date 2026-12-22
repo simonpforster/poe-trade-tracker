@@ -15,7 +15,7 @@ Dependencies always point inward: adapter → application → domain. Add the pa
 ## Tech Stack
 
 - Rust (stable toolchain), Axum 0.8, SQLite via sqlx 0.9, Askama 0.16 templates
-- Frontend: server-rendered HTML, inline critical CSS (dark gold palette, light/dark via CSS variables), small pages; the only inline script is the theme toggle (ADR 0004 in poe-queue)
+- Frontend: server-rendered HTML, inline critical CSS (dark gold palette, light/dark via CSS variables), small pages; the only inline script is the theme toggle (poe-queue's ADR 0004)
 
 ## Key Files
 
@@ -26,6 +26,8 @@ Dependencies always point inward: adapter → application → domain. Add the pa
 - `migrations/` — SQLite migrations (run automatically on startup)
 
 ## Building & Running
+
+The Dockerfile has no `cmake`, which poe-queue installs for `aws-lc-sys`. The first change that adds a TLS client (aws-lc-sys) must put the `apt-get install cmake` step back.
 
 ```bash
 cargo build
@@ -62,4 +64,4 @@ CI (`.github/workflows/ci.yml`) chains the jobs so that a failure stops the more
 
 ## Docs
 
-- `docs/adr/` — Architecture Decision Records
+- `docs/adr/` — Architecture Decision Records (0001-0003 land separately in PR #1)

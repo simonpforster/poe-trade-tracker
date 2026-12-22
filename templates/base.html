@@ -47,7 +47,7 @@
     .dim{color:var(--fg-dim)}
     .price{color:var(--price);font-weight:600;white-space:nowrap}
   </style>
-  {#- The only inline script (ADR 0004). Keep its body constant, so a strict CSP can allow it by hash. #}
+  {#- The only inline script (poe-queue's ADR 0004). Keep its body constant, so a strict CSP can allow it by hash. #}
   <script>
     (function(){
       var root=document.documentElement;
