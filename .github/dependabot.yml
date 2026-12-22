@@ -1,0 +1,44 @@
+version: 2
+
+# The Docker build uses the toolchain in rust-toolchain.toml, so its base image
+# moves with it in one pull request.
+multi-ecosystem-groups:
+  toolchain:
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+      include: scope
+
+updates:
+  - package-ecosystem: rust-toolchain
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: toolchain
+
+  - package-ecosystem: docker
+    directory: /
+    patterns: ["*"]
+    multi-ecosystem-group: toolchain
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      cargo-minor:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      actions-minor:
+        update-types: [minor, patch]

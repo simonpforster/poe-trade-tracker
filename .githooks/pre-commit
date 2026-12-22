@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Tier 1 (seconds), cheapest first: formatting, then lints.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+source .githooks/lib.sh
+
+# Nothing Rust-related staged: skip the toolchain entirely.
+if ! git diff --cached --name-only --diff-filter=ACMR \
+     | grep -qE '\.rs$|Cargo\.(toml|lock)$|^templates/|^migrations/'; then
+  exit 0
+fi
+
+step "rustfmt" cargo fmt --all --check
+step "clippy" cargo clippy --workspace --all-targets --locked -- -D warnings

@@ -1,0 +1,10 @@
+target
+data
+.git
+.githooks
+.github
+.env
+*.db
+*.db-shm
+*.db-wal
+docs
