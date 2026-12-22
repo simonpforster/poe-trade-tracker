@@ -37,6 +37,25 @@ pub(super) const NEXT_DUE_SQL: &str = "SELECT s.id, s.public_id, s.hash, s.query
     WHERE s.state IN ('pending', 'active') AND s.next_due <= ?
     ORDER BY s.next_due LIMIT ?";
 
+/// A browse page's query. Only fixed text is interpolated; every value is bound
+/// (realm, league, [key, id], limit, in that order).
+pub(super) fn browse_sql(sort: BrowseSort, with_cursor: bool) -> String {
+    let column = match sort {
+        BrowseSort::Popular => "demand_score",
+        BrowseSort::Recent => "created_at",
+    };
+    let keyset = if with_cursor {
+        format!("AND (s.{column}, s.id) < (?, ?)")
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT {COLUMNS} FROM searches s JOIN leagues l ON l.id = s.league_id
+         WHERE s.league_id = (SELECT id FROM leagues WHERE realm = ? AND name = ?) {keyset}
+         ORDER BY s.{column} DESC, s.id DESC LIMIT ?"
+    )
+}
+
 #[derive(sqlx::FromRow)]
 struct SearchRow {
     id: i64,
@@ -165,15 +184,30 @@ impl SearchRepository for SqliteSearchRepository {
     }
 
     async fn next_due(&self, now: i64, limit: u32) -> Result<Vec<DueSearch>, RepoError> {
-        sqlx::query_as::<_, SearchRow>(NEXT_DUE_SQL)
+        let rows = sqlx::query_as::<_, SearchRow>(NEXT_DUE_SQL)
             .bind(now)
             .bind(i64::from(limit))
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| db_err(&e))?
-            .iter()
-            .map(SearchRow::due)
-            .collect()
+            .map_err(|e| db_err(&e))?;
+        let mut due = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match row.due() {
+                Ok(search) => due.push(search),
+                Err(error) => {
+                    // One unreadable row must not stall the rest. Push it a day out so
+                    // it doesn't fill every pass; it stays for someone to look at.
+                    tracing::warn!(search = row.id, %error, "skipping a stored search that can't be run");
+                    sqlx::query("UPDATE searches SET next_due = ? WHERE id = ?")
+                        .bind(now.saturating_add(86_400))
+                        .bind(row.id)
+                        .execute(&self.pool)
+                        .await
+                        .map_err(|e| db_err(&e))?;
+                }
+            }
+        }
+        Ok(due)
     }
 
     async fn browse(
@@ -185,22 +219,7 @@ impl SearchRepository for SqliteSearchRepository {
         limit: u32,
     ) -> Result<Page<SearchRecord>, RepoError> {
         let limit = limit.clamp(1, MAX_PAGE);
-        let column = match sort {
-            BrowseSort::Popular => "demand_score",
-            BrowseSort::Recent => "created_at",
-        };
-        // Only a column name from the match above and a fixed clause are
-        // interpolated; every value is bound.
-        let keyset = if after.is_some() {
-            format!("AND (s.{column}, s.id) < (?, ?)")
-        } else {
-            String::new()
-        };
-        let sql = format!(
-            "SELECT {COLUMNS} FROM searches s JOIN leagues l ON l.id = s.league_id
-             WHERE s.league_id = (SELECT id FROM leagues WHERE realm = ? AND name = ?) {keyset}
-             ORDER BY s.{column} DESC, s.id DESC LIMIT ?"
-        );
+        let sql = browse_sql(sort, after.is_some());
         let mut query = sqlx::query_as::<_, SearchRow>(sqlx::AssertSqlSafe(sql))
             .bind(realm.as_str())
             .bind(league.as_str());
@@ -235,7 +254,8 @@ impl SearchRepository for SqliteSearchRepository {
         let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
         for d in demand {
             sqlx::query(
-                "INSERT INTO search_demand (search_id, day, clients) VALUES (?, ?, ?)
+                "INSERT INTO search_demand (search_id, day, clients)
+                 SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM searches WHERE id = ?1)
                  ON CONFLICT (search_id, day) DO UPDATE SET clients = MAX(clients, excluded.clients)",
             )
             .bind(d.search.0)

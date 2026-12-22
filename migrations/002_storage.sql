@@ -48,7 +48,8 @@ CREATE TABLE snapshots (
     total           INTEGER NOT NULL,
     median          REAL,
     cheapest        REAL,
-    base_per_divine REAL
+    base_per_divine REAL,
+    unconverted     INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX snapshots_search_time ON snapshots (search_id, taken_at);
 
@@ -64,6 +65,8 @@ CREATE TABLE listings (
     seller_id  INTEGER REFERENCES sellers (id) ON DELETE SET NULL,
     listed_at  INTEGER
 );
+-- For deleting a seller on request without scanning every listing.
+CREATE INDEX listings_seller ON listings (seller_id) WHERE seller_id IS NOT NULL;
 
 CREATE TABLE snapshot_listings (
     snapshot_id INTEGER NOT NULL REFERENCES snapshots (id),

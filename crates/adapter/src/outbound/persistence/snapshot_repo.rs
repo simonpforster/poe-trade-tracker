@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use async_trait::async_trait;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use poe_trade_tracker_application::port::RepoError;
 use poe_trade_tracker_application::port::search_repo::SearchId;
 use poe_trade_tracker_application::port::snapshot_repo::{
-    LatestSnapshot, MAX_BATCH, SearchUpdate, SnapshotId, SnapshotRepository, SnapshotToStore,
-    StoredListing,
+    LatestSnapshot, ListingToStore, MAX_BATCH, SearchUpdate, SnapshotId, SnapshotRepository,
+    SnapshotToStore, StoredListing,
 };
 use poe_trade_tracker_domain::snapshot::{HistoryPoint, Outcome, Resolution, SnapshotPoint, thin};
 
@@ -27,7 +27,7 @@ impl SqliteSnapshotRepository {
 
 /// One search's snapshots in a time range, oldest first.
 pub(super) const HISTORY_SQL: &str = "SELECT id, taken_at, outcome, total, median, cheapest,
-    base_per_divine FROM snapshots
+    base_per_divine, unconverted FROM snapshots
     WHERE search_id = ? AND taken_at >= ? AND taken_at < ? ORDER BY taken_at";
 
 /// The newest snapshot of each of the searches in `?`s: a seek per search on
@@ -39,12 +39,91 @@ pub(super) fn latest_sql(count: usize) -> String {
     }
     format!(
         "SELECT sn.search_id, sn.id, sn.taken_at, sn.outcome, sn.total, sn.median, sn.cheapest,
-                sn.base_per_divine
+                sn.base_per_divine, sn.unconverted
          FROM searches se
          JOIN snapshots sn ON sn.id = (SELECT id FROM snapshots WHERE search_id = se.id
                                        ORDER BY taken_at DESC LIMIT 1)
          WHERE se.id IN ({marks})"
     )
+}
+
+/// The site's listing ids are 64 lowercase hex characters, stored as the 32 bytes
+/// they encode. Any other id is stored as its text bytes, which must not be 32 long:
+/// a 32-byte blob always means decoded hex.
+fn encode_listing_id(id: &str) -> Result<Vec<u8>, RepoError> {
+    let bytes = id.as_bytes();
+    if bytes.len() == 64 {
+        let digit = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        };
+        let decoded: Option<Vec<u8>> = bytes
+            .chunks(2)
+            .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
+            .collect();
+        if let Some(decoded) = decoded {
+            return Ok(decoded);
+        }
+    }
+    if bytes.len() == 32 {
+        return Err(RepoError::Invalid(
+            "a 32-byte listing id that isn't hex can't be stored".into(),
+        ));
+    }
+    Ok(bytes.to_vec())
+}
+
+fn decode_listing_id(stored: &[u8]) -> Option<String> {
+    if stored.len() == 32 {
+        return Some(stored.iter().fold(String::new(), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        }));
+    }
+    String::from_utf8(stored.to_vec()).ok()
+}
+
+async fn seller_row(tx: &mut SqliteConnection, account: &str) -> Result<i64, RepoError> {
+    sqlx::query("INSERT OR IGNORE INTO sellers (account) VALUES (?)")
+        .bind(account)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db_err(&e))?;
+    sqlx::query_scalar("SELECT id FROM sellers WHERE account = ?")
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| db_err(&e))
+}
+
+/// The listing's row, created if new. A known listing is only written when it
+/// fills a seller or time that was missing.
+async fn listing_row(
+    tx: &mut SqliteConnection,
+    listing: &ListingToStore,
+    key: &[u8],
+    seller_id: Option<i64>,
+) -> Result<i64, RepoError> {
+    sqlx::query(
+        "INSERT INTO listings (listing_id, seller_id, listed_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (listing_id) DO UPDATE SET
+             seller_id = COALESCE(listings.seller_id, excluded.seller_id),
+             listed_at = COALESCE(listings.listed_at, excluded.listed_at)
+         WHERE (listings.seller_id IS NULL AND excluded.seller_id IS NOT NULL)
+            OR (listings.listed_at IS NULL AND excluded.listed_at IS NOT NULL)",
+    )
+    .bind(key)
+    .bind(seller_id)
+    .bind(listing.listed_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| db_err(&e))?;
+    sqlx::query_scalar("SELECT id FROM listings WHERE listing_id = ?")
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| db_err(&e))
 }
 
 #[derive(sqlx::FromRow)]
@@ -56,6 +135,7 @@ struct PointRow {
     median: Option<f64>,
     cheapest: Option<f64>,
     base_per_divine: Option<f64>,
+    unconverted: i64,
 }
 
 impl PointRow {
@@ -88,11 +168,16 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         snapshot: &SnapshotToStore,
         update: SearchUpdate,
     ) -> Result<SnapshotId, RepoError> {
+        let keys = snapshot
+            .listings
+            .iter()
+            .map(|l| encode_listing_id(&l.listing_id))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO snapshots
-                 (search_id, taken_at, outcome, total, median, cheapest, base_per_divine)
-             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                 (search_id, taken_at, outcome, total, median, cheapest, base_per_divine, unconverted)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(snapshot.search.0)
         .bind(snapshot.taken_at)
@@ -101,37 +186,26 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         .bind(snapshot.median)
         .bind(snapshot.cheapest)
         .bind(snapshot.base_per_divine)
+        .bind(i64::from(snapshot.unconverted))
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| db_err(&e))?;
+        .map_err(|e| {
+            if e.as_database_error().is_some_and(sqlx::error::DatabaseError::is_unique_violation) {
+                RepoError::Duplicate(format!(
+                    "search {} at {}",
+                    snapshot.search.0, snapshot.taken_at
+                ))
+            } else {
+                db_err(&e)
+            }
+        })?;
 
-        for (index, listing) in snapshot.listings.iter().enumerate() {
-            let seller_id: Option<i64> = match &listing.seller {
-                Some(seller) => Some(
-                    sqlx::query_scalar(
-                        "INSERT INTO sellers (account) VALUES (?)
-                         ON CONFLICT (account) DO UPDATE SET account = excluded.account
-                         RETURNING id",
-                    )
-                    .bind(&seller.0)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|e| db_err(&e))?,
-                ),
+        for (index, (listing, key)) in snapshot.listings.iter().zip(&keys).enumerate() {
+            let seller_id = match &listing.seller {
+                Some(seller) => Some(seller_row(&mut tx, &seller.0).await?),
                 None => None,
             };
-            // The site's id is stored as its bytes: real ones are 64 hex characters.
-            let listing_ref: i64 = sqlx::query_scalar(
-                "INSERT INTO listings (listing_id, seller_id, listed_at) VALUES (?, ?, ?)
-                 ON CONFLICT (listing_id) DO UPDATE SET listing_id = excluded.listing_id
-                 RETURNING id",
-            )
-            .bind(listing.listing_id.as_bytes())
-            .bind(seller_id)
-            .bind(listing.listed_at)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| db_err(&e))?;
+            let listing_ref = listing_row(&mut tx, listing, key, seller_id).await?;
             sqlx::query(
                 "INSERT INTO snapshot_listings (snapshot_id, rank, listing_ref, amount, currency, rate)
                  VALUES (?, ?, ?, ?, ?, ?)",
@@ -232,6 +306,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
                     median: row.point.median,
                     cheapest: row.point.cheapest,
                     base_per_divine: row.point.base_per_divine,
+                    unconverted: to_u32("unconverted", row.point.unconverted)?,
                 };
                 Ok((SearchId(row.search_id), latest))
             })
@@ -255,8 +330,8 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         .map(|row| {
             Ok(StoredListing {
                 rank: to_u32("rank", row.rank)?,
-                listing_id: String::from_utf8(row.listing_id)
-                    .map_err(|_| corrupt("listing id", row.rank))?,
+                listing_id: decode_listing_id(&row.listing_id)
+                    .ok_or_else(|| corrupt("listing id", row.rank))?,
                 listed_at: row.listed_at,
                 amount: row.amount,
                 currency: row.currency,

@@ -53,6 +53,19 @@ pub async fn connect_database(path: impl AsRef<Path>) -> Result<SqlitePool, sqlx
         .await?;
 
     sqlx::migrate!("../../migrations").run(&pool).await?;
+    // auto_vacuum can't change on an existing file without a VACUUM, so a database
+    // made before the option was set (a scaffold-era one) has to be recreated.
+    let (mode,): (i64,) = sqlx::query_as("PRAGMA auto_vacuum")
+        .fetch_one(&pool)
+        .await?;
+    if mode == 2 {
+        tracing::info!("database auto_vacuum is incremental");
+    } else {
+        tracing::warn!(
+            mode,
+            "database auto_vacuum is not incremental (2): recreate the file"
+        );
+    }
     Ok(pool)
 }
 

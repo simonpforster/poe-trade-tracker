@@ -2,9 +2,10 @@
 
 use sqlx::SqlitePool;
 
-use super::search_repo::{COLUMNS, NEXT_DUE_SQL};
+use super::search_repo::{NEXT_DUE_SQL, browse_sql};
 use super::snapshot_repo::{HISTORY_SQL, latest_sql};
 use crate::connect_database;
+use poe_trade_tracker_application::port::search_repo::BrowseSort;
 
 async fn pool() -> (SqlitePool, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
@@ -82,19 +83,15 @@ async fn latest_for_many_seeks_the_unique_key_per_search() {
 #[tokio::test]
 async fn browsing_uses_the_keyset_indexes() {
     let (pool, _dir) = pool().await;
-    for (column, index) in [
-        ("demand_score", "searches_popular"),
-        ("created_at", "searches_recent"),
+    for (sort, index) in [
+        (BrowseSort::Popular, "searches_popular"),
+        (BrowseSort::Recent, "searches_recent"),
     ] {
-        let sql = format!(
-            "SELECT {COLUMNS} FROM searches s JOIN leagues l ON l.id = s.league_id
-             WHERE s.league_id = (SELECT id FROM leagues WHERE realm = ? AND name = ?)
-               AND (s.{column}, s.id) < (?, ?)
-             ORDER BY s.{column} DESC, s.id DESC LIMIT ?"
-        );
-        let plan = plan(&pool, &sql, 5).await;
-        assert!(plan.contains(&format!("USING INDEX {index}")), "{plan}");
-        assert!(!plan.contains("USE TEMP B-TREE"), "{plan}");
+        for (with_cursor, binds) in [(true, 5), (false, 3)] {
+            let plan = plan(&pool, &browse_sql(sort, with_cursor), binds).await;
+            assert!(plan.contains(&format!("USING INDEX {index}")), "{plan}");
+            assert!(!plan.contains("USE TEMP B-TREE"), "{plan}");
+        }
     }
 }
 

@@ -14,6 +14,9 @@ pub enum RepoError {
     /// that no longer hashes to its id).
     #[error("stored data is unreadable: {0}")]
     Corrupt(String),
+    /// A snapshot of this search at this second is already stored.
+    #[error("duplicate: {0}")]
+    Duplicate(String),
     /// The call itself is wrong (a batch over its cap).
     #[error("invalid request: {0}")]
     Invalid(String),

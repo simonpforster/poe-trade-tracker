@@ -93,7 +93,8 @@ impl PricingService {
                 return (
                     listings
                         .into_iter()
-                        .map(|l| Converted::new(l, None))
+                        .enumerate()
+                        .map(|(site_rank, l)| Converted::new(l, None, site_rank))
                         .collect(),
                     None,
                 );
@@ -101,9 +102,10 @@ impl PricingService {
         };
         let mut converted: Vec<Converted> = listings
             .into_iter()
-            .map(|l| {
+            .enumerate()
+            .map(|(site_rank, l)| {
                 let rate = CurrencyId::new(&l.currency).and_then(|c| table.rate(&c));
-                Converted::new(l, rate)
+                Converted::new(l, rate, site_rank)
             })
             .collect();
         // The site sorts by its own idea of price; ours is the converted one.
@@ -120,11 +122,18 @@ impl PricingService {
 struct Converted {
     listing: TradeListing,
     rate: Option<f64>,
+    /// Place in the site's own order, which is the tie-breaker for what
+    /// an unconvertible listing could have been.
+    site_rank: usize,
 }
 
 impl Converted {
-    fn new(listing: TradeListing, rate: Option<f64>) -> Self {
-        Self { listing, rate }
+    fn new(listing: TradeListing, rate: Option<f64>, site_rank: usize) -> Self {
+        Self {
+            listing,
+            rate,
+            site_rank,
+        }
     }
 
     fn price(&self) -> Option<f64> {
@@ -140,6 +149,7 @@ struct Computed {
     median: Option<f64>,
     cheapest: Option<f64>,
     base_per_divine: Option<f64>,
+    unconverted: u32,
 }
 
 impl Computed {
@@ -151,6 +161,7 @@ impl Computed {
             median: None,
             cheapest: None,
             base_per_divine,
+            unconverted: 0,
         }
     }
 }
@@ -182,7 +193,13 @@ impl PricingService {
         }
         let prices: Vec<f64> = converted.iter().filter_map(Converted::price).collect();
         let headline = &prices[..prices.len().min(HEADLINE_LISTINGS)];
-        let median = median(headline);
+        let unconverted = converted.len() - prices.len();
+        // The site sorts by its own conversion: an unconvertible listing among its
+        // first five may be among the true cheapest, so a median would be a guess.
+        let blocked = converted
+            .iter()
+            .any(|c| c.rate.is_none() && c.site_rank < HEADLINE_LISTINGS);
+        let median = if blocked { None } else { median(headline) };
         let listings = converted
             .into_iter()
             .map(|c| ListingToStore {
@@ -204,8 +221,9 @@ impl PricingService {
             total,
             listings,
             median,
-            cheapest: prices.first().copied(),
+            cheapest: prices.first().copied().filter(|_| median.is_some()),
             base_per_divine: base_per_divine.filter(|_| median.is_some()),
+            unconverted: u32::try_from(unconverted).unwrap_or(u32::MAX),
         }
     }
 
@@ -231,6 +249,7 @@ impl PricingService {
                     median: computed.median,
                     cheapest: computed.cheapest,
                     base_per_divine: computed.base_per_divine,
+                    unconverted: computed.unconverted,
                     listings: computed.listings,
                 },
                 SearchUpdate {
@@ -370,7 +389,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_currency_without_a_rate_is_kept_but_not_priced() {
+    async fn an_unrated_listing_among_the_sites_first_five_makes_it_no_rates() {
         let (service, snapshots, _) = service(
             vec![found!(
                 2,
@@ -385,14 +404,38 @@ mod tests {
             .price(&target(), TradePriority::Background)
             .await
             .unwrap();
-        assert_eq!((done.outcome, done.median), (Outcome::Priced, Some(5.0)));
-        let appended = snapshots.appended.lock().unwrap();
-        let rows = &appended[0].0.listings;
         assert_eq!(
-            (rows[0].listing_id.as_str(), rows[0].rate),
-            ("b", Some(1.0))
+            (done.outcome, done.median, done.cheapest),
+            (Outcome::NoRates, None, None)
         );
-        assert_eq!((rows[1].listing_id.as_str(), rows[1].rate), ("a", None));
+        let appended = snapshots.appended.lock().unwrap();
+        let stored = &appended[0].0;
+        assert_eq!((stored.unconverted, stored.base_per_divine), (1, None));
+        assert_eq!(stored.listings.len(), 2, "rows are kept for the fill job");
+    }
+
+    #[tokio::test]
+    async fn unrated_listings_past_the_first_five_are_counted_not_priced() {
+        let mut listings: Vec<_> = (1..=5)
+            .map(|n| listing(&format!("e{n}"), f64::from(n), "exalted", "s"))
+            .collect();
+        listings.push(listing("m1", 1.0, "mirror", "s"));
+        listings.push(listing("m2", 1.0, "mirror", "s"));
+        listings.push(listing("c", 2.0, "chaos", "s"));
+        let (service, snapshots, _) = service(vec![found!(8, listings)], rates());
+        let done = service
+            .price(&target(), TradePriority::Background)
+            .await
+            .unwrap();
+        assert_eq!(
+            (done.outcome, done.median, done.cheapest),
+            (Outcome::Priced, Some(3.0), Some(1.0))
+        );
+        let appended = snapshots.appended.lock().unwrap();
+        let stored = &appended[0].0;
+        assert_eq!(stored.unconverted, 2);
+        let rates: Vec<_> = stored.listings.iter().map(|l| l.rate.is_some()).collect();
+        assert_eq!(rates, [true, true, true, true, true, true, false, false]);
     }
 
     #[tokio::test]

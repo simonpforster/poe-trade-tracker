@@ -48,7 +48,11 @@ pub struct SnapshotToStore {
     pub median: Option<f64>,
     pub cheapest: Option<f64>,
     pub base_per_divine: Option<f64>,
-    /// Cheapest first, at most 10.
+    /// Listings with no rate (not in `median`). Priced snapshots only have
+    /// them past the site's first five.
+    pub unconverted: u32,
+    /// In converted-price order, cheapest first, then the unconverted
+    /// ones in the site's order. At most 10.
     pub listings: Vec<ListingToStore>,
 }
 
@@ -69,6 +73,7 @@ pub struct LatestSnapshot {
     pub median: Option<f64>,
     pub cheapest: Option<f64>,
     pub base_per_divine: Option<f64>,
+    pub unconverted: u32,
 }
 
 /// A stored listing as the public may see it: no seller.

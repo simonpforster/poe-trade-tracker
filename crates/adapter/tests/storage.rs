@@ -16,7 +16,7 @@ use poe_trade_tracker_application::port::search_repo::{
     BrowseSort, Cursor, Demand, DueSearch, SearchId, SearchRepository,
 };
 use poe_trade_tracker_application::port::snapshot_repo::{
-    MAX_BATCH, SearchUpdate, SnapshotRepository, SnapshotToStore,
+    ListingToStore, MAX_BATCH, SearchUpdate, SellerAccount, SnapshotRepository, SnapshotToStore,
 };
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority,
@@ -319,6 +319,7 @@ async fn history_is_thinned_at_read_time() {
             median: Some(median),
             cheapest: Some(median - 1.0),
             base_per_divine: Some(300.0),
+            unconverted: 0,
             listings: vec![],
         };
         let next = SearchUpdate {
@@ -369,6 +370,7 @@ async fn a_failed_append_leaves_nothing_behind() {
         median: Some(1.0),
         cheapest: Some(1.0),
         base_per_divine: Some(300.0),
+        unconverted: 0,
         listings: vec![],
     };
     let next = SearchUpdate {
@@ -381,7 +383,7 @@ async fn a_failed_append_leaves_nothing_behind() {
     snapshot.listings = vec![listing_to_store("x")];
     assert!(matches!(
         f.snapshots.append(&snapshot, next).await,
-        Err(RepoError::Database(_))
+        Err(RepoError::Duplicate(_))
     ));
     assert_eq!(
         (
@@ -403,14 +405,10 @@ async fn a_failed_append_leaves_nothing_behind() {
     );
 }
 
-fn listing_to_store(
-    id: &str,
-) -> poe_trade_tracker_application::port::snapshot_repo::ListingToStore {
-    poe_trade_tracker_application::port::snapshot_repo::ListingToStore {
+fn listing_to_store(id: &str) -> ListingToStore {
+    ListingToStore {
         listing_id: id.into(),
-        seller: Some(
-            poe_trade_tracker_application::port::snapshot_repo::SellerAccount("S#1".into()),
-        ),
+        seller: Some(SellerAccount("S#1".into())),
         listed_at: None,
         amount: 1.0,
         currency: "exalted".into(),
@@ -455,6 +453,7 @@ async fn latest_for_many_returns_each_searchs_newest_and_caps_the_batch() {
             median: Some(median),
             cheapest: Some(median),
             base_per_divine: None,
+            unconverted: 0,
             listings: vec![],
         };
         f.snapshots.append(&snapshot, next).await.unwrap();
@@ -647,6 +646,7 @@ async fn ending_a_league_ends_its_searches_and_stays_ended() {
         median: None,
         cheapest: None,
         base_per_divine: None,
+        unconverted: 0,
         listings: vec![],
     };
     let next = SearchUpdate {
@@ -681,6 +681,7 @@ async fn a_snapshot_does_not_wake_a_dormant_search_and_idle_scores_decay() {
         median: None,
         cheapest: None,
         base_per_divine: None,
+        unconverted: 0,
         listings: vec![],
     };
     let next = SearchUpdate {
@@ -737,4 +738,209 @@ async fn a_snapshot_does_not_wake_a_dormant_search_and_idle_scores_decay() {
         .await
         .unwrap();
     assert_eq!(score(&f).await, 0);
+}
+
+fn stored(search: SearchId, at: i64, listings: Vec<ListingToStore>) -> SnapshotToStore {
+    SnapshotToStore {
+        search,
+        taken_at: at,
+        outcome: Outcome::Priced,
+        total: 1,
+        median: Some(1.0),
+        cheapest: Some(1.0),
+        base_per_divine: Some(300.0),
+        unconverted: 2,
+        listings,
+    }
+}
+
+#[tokio::test]
+async fn hex_listing_ids_are_stored_as_32_bytes_and_read_back() {
+    let f = fixture().await;
+    let id = f
+        .searches
+        .register(&search("A"), 900, T0)
+        .await
+        .unwrap()
+        .search
+        .id;
+    let hex = "00ff10abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123";
+    let odd = "not hex, but a listing id the site sent";
+    let next = SearchUpdate {
+        state: SearchState::Active,
+        next_due: T0,
+    };
+    let rows = vec![listing_to_store(hex), listing_to_store(odd)];
+    f.snapshots
+        .append(&stored(id, T0, rows), next)
+        .await
+        .unwrap();
+
+    let blobs: Vec<i64> = sqlx::query_scalar("SELECT length(listing_id) FROM listings ORDER BY id")
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(blobs, [32, i64::try_from(odd.len()).unwrap()]);
+    let read: Vec<_> = f
+        .snapshots
+        .latest_listings(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| l.listing_id)
+        .collect();
+    assert_eq!(read, [hex, odd]);
+
+    // A 32-byte id that isn't hex would read back as decoded hex, so it is refused.
+    let clash = vec![listing_to_store("0123456789abcdefghijklmnopqrstuv")];
+    let refused = f.snapshots.append(&stored(id, T0 + 1, clash), next).await;
+    assert!(matches!(refused, Err(RepoError::Invalid(_))));
+    assert_eq!(count(&f.pool, "snapshots").await, 1);
+    let uppercase = vec![listing_to_store(&hex.to_uppercase())];
+    f.snapshots
+        .append(&stored(id, T0 + 2, uppercase), next)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_unconverted_count_is_kept() {
+    let f = fixture().await;
+    let id = f
+        .searches
+        .register(&search("A"), 900, T0)
+        .await
+        .unwrap()
+        .search
+        .id;
+    let next = SearchUpdate {
+        state: SearchState::Active,
+        next_due: T0,
+    };
+    f.snapshots
+        .append(&stored(id, T0, vec![]), next)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.snapshots.latest_many(&[id]).await.unwrap()[&id].unconverted,
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_known_listing_only_fills_what_was_missing() {
+    let f = fixture().await;
+    let id = f
+        .searches
+        .register(&search("A"), 900, T0)
+        .await
+        .unwrap()
+        .search
+        .id;
+    let next = SearchUpdate {
+        state: SearchState::Active,
+        next_due: T0,
+    };
+    let mut bare = listing_to_store("x");
+    bare.seller = None;
+    bare.listed_at = None;
+    f.snapshots
+        .append(&stored(id, T0, vec![bare]), next)
+        .await
+        .unwrap();
+    assert_eq!(count(&f.pool, "sellers").await, 0);
+
+    let mut full = listing_to_store("x");
+    full.listed_at = Some(77);
+    f.snapshots
+        .append(&stored(id, T0 + 1, vec![full]), next)
+        .await
+        .unwrap();
+    let (seller, listed): (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT seller_id, listed_at FROM listings")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(seller.is_some());
+    assert_eq!(listed, Some(77));
+
+    // Later sightings change nothing already known.
+    let mut other = listing_to_store("x");
+    other.seller = Some(SellerAccount("Other#2".into()));
+    other.listed_at = Some(99);
+    f.snapshots
+        .append(&stored(id, T0 + 2, vec![other]), next)
+        .await
+        .unwrap();
+    let again: (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT seller_id, listed_at FROM listings")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(again, (seller, Some(77)));
+}
+
+#[tokio::test]
+async fn an_unreadable_row_is_skipped_and_does_not_stall_the_scheduler() {
+    let f = fixture().await;
+    f.searches.register(&search("Bad"), 900, T0).await.unwrap();
+    f.searches
+        .register(&search("Good"), 900, T0 + 5)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE searches SET query = 'not json' WHERE label = 'Bad'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let due = f.searches.next_due(T0 + 10, 1).await.unwrap();
+    assert_eq!(due.len(), 0, "the bad row took the only slot of this pass");
+    let due = f.searches.next_due(T0 + 10, 1).await.unwrap();
+    assert_eq!(due.len(), 1, "and was moved aside for the next");
+    assert_eq!(due[0].search.label(), "Good");
+}
+
+#[tokio::test]
+async fn demand_for_an_unknown_search_is_skipped() {
+    let f = fixture().await;
+    let a = f
+        .searches
+        .register(&search("A"), 900, T0)
+        .await
+        .unwrap()
+        .search;
+    let demand = [
+        Demand {
+            search: SearchId(9_999),
+            clients: 5,
+        },
+        Demand {
+            search: a.id,
+            clients: 2,
+        },
+    ];
+    f.searches
+        .record_demand(100, &demand, T0 + 1)
+        .await
+        .unwrap();
+    assert_eq!(score(&f).await, 2);
+    assert_eq!(count(&f.pool, "search_demand").await, 1);
+}
+
+#[tokio::test]
+async fn concurrent_registers_make_one_search() {
+    let f = fixture().await;
+    let repo = Arc::new(SqliteSearchRepository::new(f.pool.clone()));
+    let s = search("Divine Orb");
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            let (repo, s) = (repo.clone(), s.clone());
+            tokio::spawn(async move { repo.register(&s, 900, T0).await.unwrap() })
+        })
+        .collect();
+    let mut created = 0;
+    for task in tasks {
+        created += i32::from(task.await.unwrap().created);
+    }
+    assert_eq!(created, 1);
+    assert_eq!(count(&f.pool, "searches").await, 1);
 }
