@@ -176,6 +176,40 @@ struct UnpricedRow {
     name: String,
 }
 
+impl SqliteSnapshotRepository {
+    async fn unpriced_one(&self, row: UnpricedRow) -> Result<UnpricedSnapshot, RepoError> {
+        let listings = sqlx::query_as::<_, ListingRow>(
+            "SELECT sl.rank, li.listing_id, li.listed_at, sl.amount, sl.currency, sl.rate
+                 FROM snapshot_listings sl JOIN listings li ON li.id = sl.listing_ref
+                 WHERE sl.snapshot_id = ? ORDER BY sl.rank",
+        )
+        .bind(row.id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| db_err(&e))?
+        .into_iter()
+        .map(|l| {
+            Ok(StoredListing {
+                rank: to_u32("rank", l.rank)?,
+                listing_id: decode_listing_id(&l.listing_id)
+                    .ok_or_else(|| corrupt("listing id", l.rank))?,
+                listed_at: l.listed_at,
+                amount: l.amount,
+                currency: l.currency,
+                rate: l.rate,
+            })
+        })
+        .collect::<Result<Vec<_>, RepoError>>()?;
+        Ok(UnpricedSnapshot {
+            id: SnapshotId(row.id),
+            realm: Realm::parse(&row.realm).ok_or_else(|| corrupt("realm", &row.realm))?,
+            league: League::new(&row.name).map_err(|_| corrupt("league", &row.name))?,
+            taken_at: row.taken_at,
+            listings,
+        })
+    }
+}
+
 #[async_trait]
 impl SnapshotRepository for SqliteSnapshotRepository {
     async fn append(
@@ -372,35 +406,11 @@ impl SnapshotRepository for SqliteSnapshotRepository {
             .map_err(|e| db_err(&e))?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let listings = sqlx::query_as::<_, ListingRow>(
-                "SELECT sl.rank, li.listing_id, li.listed_at, sl.amount, sl.currency, sl.rate
-                 FROM snapshot_listings sl JOIN listings li ON li.id = sl.listing_ref
-                 WHERE sl.snapshot_id = ? ORDER BY sl.rank",
-            )
-            .bind(row.id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| db_err(&e))?
-            .into_iter()
-            .map(|l| {
-                Ok(StoredListing {
-                    rank: to_u32("rank", l.rank)?,
-                    listing_id: decode_listing_id(&l.listing_id)
-                        .ok_or_else(|| corrupt("listing id", l.rank))?,
-                    listed_at: l.listed_at,
-                    amount: l.amount,
-                    currency: l.currency,
-                    rate: l.rate,
-                })
-            })
-            .collect::<Result<Vec<_>, RepoError>>()?;
-            out.push(UnpricedSnapshot {
-                id: SnapshotId(row.id),
-                realm: Realm::parse(&row.realm).ok_or_else(|| corrupt("realm", &row.realm))?,
-                league: League::new(&row.name).map_err(|_| corrupt("league", &row.name))?,
-                taken_at: row.taken_at,
-                listings,
-            });
+            // One unreadable row must not stall the ones behind it.
+            match self.unpriced_one(row).await {
+                Ok(snapshot) => out.push(snapshot),
+                Err(error) => tracing::error!(%error, "a no_rates snapshot can't be read; skipped"),
+            }
         }
         Ok(out)
     }

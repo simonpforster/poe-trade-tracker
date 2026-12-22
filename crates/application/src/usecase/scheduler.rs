@@ -92,7 +92,7 @@ pub enum Step {
     /// Nothing was due.
     Idle,
     Priced(SearchId),
-    /// A snapshot at this second already exists; the search is due again later.
+    /// A snapshot at this second already exists; the search was moved out by its interval.
     Duplicate(SearchId),
     /// The trade site couldn't answer; the search was moved `retry_in_s` out.
     /// `pause` holds the whole loop when the site asked us to stop.
@@ -212,6 +212,12 @@ impl Scheduler {
             }
             Err(PricingError::Repo(RepoError::Duplicate(why))) => {
                 tracing::debug!(search = id.0, %why, "snapshot already stored");
+                // The rolled back insert took the new `next_due` with it.
+                let at = self
+                    .clock
+                    .now()
+                    .saturating_add(i64::from(search.interval_s));
+                self.searches.defer(id, at).await?;
                 Ok(Step::Duplicate(id))
             }
             Err(PricingError::Repo(error)) => Err(error),

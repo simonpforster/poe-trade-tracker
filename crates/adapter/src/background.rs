@@ -19,7 +19,7 @@ pub async fn run_scheduler(scheduler: Arc<Scheduler>, mut stop: watch::Receiver<
     let mut extra = Duration::ZERO;
     loop {
         tokio::select! {
-            () = sleep(scheduler.pace() + extra) => {}
+            () = sleep(scheduler.pace().max(extra)) => {}
             _ = stop.changed() => return,
         }
         extra = scheduler.step().await.pause();
@@ -43,12 +43,22 @@ where
     }
 }
 
+/// Like [`every`], then one last run when stopped (the flush must not lose counts).
+async fn every_then_once<F, Fut>(period: Duration, stop: watch::Receiver<()>, mut job: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    every(period, stop, &mut job).await;
+    job().await;
+}
+
 pub async fn run_demand_flush(
     flush: Arc<DemandFlush>,
     period: Duration,
     stop: watch::Receiver<()>,
 ) {
-    every(period, stop, || async {
+    every_then_once(period, stop, || async {
         if let Err(error) = flush.flush().await {
             tracing::warn!(%error, "demand flush failed; the counts stay for the next one");
         }

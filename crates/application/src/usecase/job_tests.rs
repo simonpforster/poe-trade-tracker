@@ -260,6 +260,7 @@ async fn a_duplicate_snapshot_is_ignored() {
         .unwrap()
         .push_back(Err(PricingError::Repo(RepoError::Duplicate("x".into()))));
     assert_eq!(r.scheduler.step().await, Step::Duplicate(SearchId(1)));
+    assert_eq!(r.searches.get(SearchId(1)).unwrap().next_due, NOW + 86_400);
 }
 
 #[tokio::test]
