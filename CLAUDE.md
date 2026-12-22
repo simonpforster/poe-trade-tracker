@@ -19,10 +19,15 @@ Dependencies always point inward: adapter → application → domain. Add the pa
 
 ## Key Files
 
-- `crates/adapter/src/config.rs` — settings from the environment (`HOST`, `PORT`, `DATABASE_PATH`, `POE2SCOUT_URL`, `RATES_REFRESH_SECS`; `RUST_LOG` is read by the log filter). Keep `.env.example` in step with `SETTINGS`
-- `crates/domain/src/` — `Realm` (base currency per realm), `CurrencyId`, `RateTable` (rates in the base currency plus `base_per_divine`)
+- `crates/domain/src/` — `Realm` (base currency per realm, names), `CurrencyId`, `RateTable` (rates in the base currency plus `base_per_divine`); `search.rs` is a search's identity: canonical query (securable, no sort, JCS + NFC), versioned SHA-256 hash, 16-byte public id; `trade.rs` parses trade links (both realms, `?q=` form); `league.rs`
 - `crates/application/src/port/rate_source.rs` — `RateSource` outbound port: `current` and `at` (history, for filling `no_rates`)
+- `crates/application/src/port/trade_search.rs` — the `TradeSearch` port (listings, total, `TradeError`; `TradePriority` picks the queue lane)
 - `crates/adapter/src/outbound/rates/` — `Poe2ScoutClient` (PoE2 Scout for both realms: API realm `poe2` and `pc`; refuses stale leagues) and `CachedRateSource` (in-memory current rates, refreshed by a task `build_app` starts; `App::shutdown` stops it)
+- `crates/adapter/src/outbound/trade.rs` and `trade/` — trade site client (`/api/trade/*` and `/api/trade2/*`), `limits.rs` (rate limiter by `X-Rate-Limit-Policy`), `listings.rs`, `codec.rs`, `queue.rs` (one worker, interactive and background lanes, dedup, bounds, shutdown)
+- `crates/adapter/tests/trade_site.rs` and `tests/support/` — queue against a stub site that enforces its rate limits and counts its 429s
+- `scripts/live-probe.sh` — the one live check of ADR 0001 (needs the owner's approval; not run by tests)
+- `crates/adapter/src/config.rs` — settings from the environment (`HOST`, `PORT`, `DATABASE_PATH`, `POE2SCOUT_URL`, `RATES_REFRESH_SECS`, `TRADE_URL`, `TRADE_CONTACT`, `TRADE_MIN_INTERVAL`, `TRADE_RATE_MARGIN`, `TRADE_QUEUE_SIZE`; `RUST_LOG` is read by the log filter). Keep `.env.example` in step with `SETTINGS`
+- `crates/adapter/src/lib.rs` — `build_app` returns `App { router, rates, trade }`; `App::shutdown()` stops the rate refresh and the trade queue task
 - `crates/adapter/src/inbound/http/` — router (`mod.rs`: `GET /healthz`, `GET /`) and page handlers
 - `crates/adapter/tests/` — Integration tests: real server + SQLite per test, over HTTP
 - `templates/base.html` — Base template with inline CSS and theme script; pages in `templates/pages/`
