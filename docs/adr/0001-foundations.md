@@ -2,7 +2,7 @@
 
 ## Status
 
-The decisions 1 to 11 below were made by the project owner on 2026-12-22 and are **Decided**, as are the seller-name rule (6) and the budget policy (ADR 0003). The PoE1 id handling is **Decided** too: the coordinator chose it and the owner didn't object. The following are **Proposed** (the author's design, for the owner to confirm): the canonicalisation details in 5, the chart specifics in 9 and the whole league lifecycle section. Anything marked **Open** or **unverified** is not settled. Storage is ADR 0002; the budget policy and the REST API are ADR 0003.
+The decisions 1 to 11 below were made by the project owner on 2026-12-22 and are **Decided**, as are the seller-name rule (6) and the budget policy (ADR 0003). Rejecting undecodable PoE1 ids and accepting pasted query JSON are **Decided** by the coordinator on the owner's behalf (2026-12-22); the owner may overrule them. The following are **Proposed** (the author's design, for the owner to confirm): the canonicalisation details in 5, the chart specifics in 9, the whole league lifecycle section and parsing of PoE1 gzip-id links (unverified, see "PoE1 search ids"). Anything marked **Open** or **unverified** is not settled. Storage is ADR 0002; the budget policy and the REST API are ADR 0003.
 
 ## Context
 
@@ -30,7 +30,7 @@ The trade client, the rate limiter, the FIFO request queue (poe-queue ADR 0015) 
 
 ### 3. Both realms
 
-PoE1 and PoE2. **Realm is part of every key**: search identity, league, currency rates, API paths. Endpoints differ by realm (`/api/trade/*` for PoE1, `/api/trade2/*` for PoE2, see "PoE1 search ids" below). One rate-limit queue serves both, on the assumption that the budget is per IP and not per realm. That is **unverified**: PoE1 and PoE2 may have separate rate-limit policies (different `X-Rate-Limit-Policy` values), which would double the capacity numbers in ADR 0003. The limiter maps requests to policies by the header, so it copes either way; the one live request below checks it.
+PoE1 and PoE2. **Realm is part of every key**: search identity, league, API paths. Endpoints differ by realm (`/api/trade/*` for PoE1, `/api/trade2/*` for PoE2, see "PoE1 search ids" below). One rate-limit queue serves both, on the assumption that the budget is per IP and not per realm. That is **unverified**: PoE1 and PoE2 may have separate rate-limit policies (different `X-Rate-Limit-Policy` values), which would double the capacity numbers in ADR 0003. The limiter maps requests to policies by the header, so it copes either way; the one live request below checks it.
 
 ### 4. Instant buyout only
 
@@ -110,7 +110,7 @@ poe-queue ADR 0012 noted that PoE1's trade site used short opaque server-side id
 - A community issue ([rodgons/poe-tracker #66](https://github.com/rodgons/poe-tracker/issues/66), opened 2026-11-25) says that **since PoE1 patch 3.29.3b (2026-09-04)** the PoE1 URL is `https://www.pathofexile.com/trade/search/{league}/{base64url-nopad(gzip(query JSON))}`, the same encoding as trade2, and that the search API returns that string as the id. It says the old `?q={json}` form is being phased out, but Awakened PoE Trade still uses it. It is one third-party source. I have **not** verified it against the live site, and it doesn't say whether pre-patch short ids still work in the browser.
 - PoE1 equivalents of the trade2 endpoints, by path: `/api/trade/search/{league}`, `/api/trade/fetch/{ids}?query={id}`, `/api/trade/exchange/{league}` (the same shape as trade2's, on the PoE1 prefix). `/api/trade/data/items|stats|static` I know from memory of the site, not from a source I read.
 
-Decision (made by the coordinator on 2026-12-22; the owner may overrule it):
+Decision. Items 2 and 3 were decided by the coordinator on the owner's behalf on 2026-12-22 (the owner may overrule); item 1, parsing PoE1 gzip-id links, is **Proposed** and unverified until the live request below:
 
 1. PoE1 links are parsed with the same rules as trade2, with the path prefix `trade/search/{league}/{id}` instead of `trade2/search/poe2/{league}/{id}`. The old `…/search/{league}?q={json}` form is **also accepted**, on both realms: the JSON in `q` is the query, so it needs no decoding.
 2. An id that doesn't decode (a legacy short id) is refused at registration with a clear message. It is **never** sent to the site to be resolved.

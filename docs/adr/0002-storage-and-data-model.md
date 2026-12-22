@@ -13,10 +13,10 @@ The service writes slowly and is read by anyone. Writes are bounded by the trade
 Arithmetic, assuming the budget is used 24 hours a day and a snapshot is one search plus one fetch of 10 listings:
 
 - A 4 month league is about 2,900 hours: 360 × 2,900 ≈ **1.04 million snapshots** and about **10.4 million listing rows**.
-- One listing row stored in full is roughly 100 bytes in SQLite with its index (a 32-byte listing id, a 16-byte item id, amount, currency, listed time, seller reference, rank). That gives **about 1 GB** a league, which matches the owner's estimate. It is an upper bound: it assumes a fully used budget and every listing new.
-- Interning (below) stores each listing's fixed facts once. A listing stays on the market for hours or days, so it appears in many snapshots. The per-snapshot row shrinks to about 30 to 35 bytes, so a league falls to roughly 0.4 to 0.7 GB, depending on how often listings turn over. I haven't measured turnover; it is the number to check first once data exists.
+- All sizes here are approximate. One listing row stored in full is roughly 110 bytes in SQLite with its index (a 32-byte listing id, a 16-byte item id, amount, currency, listed time, seller reference, rank). That gives **about 1 GB** a league, which matches the owner's estimate. It is an upper bound: it assumes a fully used budget and every listing new.
+- Interning (below) stores each listing's fixed facts once. A listing stays on the market for hours or days, so it appears in many snapshots. The per-snapshot row shrinks to about 40 bytes (with the frozen `rate` column), so a league falls to roughly 0.5 to 0.8 GB, depending on how often listings turn over. I haven't measured turnover; it is the number to check first once data exists.
 - If the fetch counts against the same limit as the search (poe-queue ADR 0011 saw separate limits, ADR 0015 could not confirm it), the budget and these figures halve.
-- Snapshots themselves (one row each, about 60 bytes): about 60 MB a league.
+- Snapshots themselves (one row each, about 85 bytes with the frozen median, cheapest and `base_per_divine`): about 90 MB a league.
 
 Either way a league fits on one disk and in one SQLite file.
 
@@ -37,7 +37,7 @@ Why not Postgres now: the writes are tiny and the data is append-only. A single 
 Reads dominate, and most of them ask for data that can't change.
 
 - A snapshot's prices are converted once, when it is taken, with the rate then, and **frozen** (see Notes). So a history response for a closed range never changes, with one exception: a `no_rates` snapshot (taken when no rate was available) is filled once later and then frozen.
-- A response may get `public, max-age=31536000, immutable` only when `from` and `to` are explicit and fully in the past (closed buckets) **and no snapshot in the range is still an unfilled `no_rates`**. Otherwise it is short-lived. Ranges that include the current bucket are always short-lived.
+- A response may get `public, max-age=31536000, immutable` only when `from` and `to` are explicit and fully in the past (closed buckets) **and no snapshot in the range is a `no_rates` that may still be filled**. A `no_rates` snapshot becomes final, and stops blocking this, once it is filled, when its league is archived, or 7 days after it was taken (**Proposed**), whichever comes first. Otherwise it is short-lived. Ranges that include the current bucket are always short-lived.
 - Recent data and "latest" are short: `max-age` of one to a few minutes, plus `stale-while-revalidate`.
 - ETags on every response; `If-None-Match` answers 304 without touching the data.
 - A CDN in front (Cloudflare, free tier) takes the load. The origin would then see roughly one request per cacheable URL per TTL per edge location. **Unverified:** that Cloudflare's free tier caches these responses at all (JSON without a file extension is not cached by default and needs a Cache Rule), and how many requests the origin really sees, since each edge location fetches separately. Measure before relying on it.
@@ -60,7 +60,7 @@ When a league ends (ADR 0001) its history is exported to **Parquet** files on R2
 
 ### Repository ports
 
-Storage sits behind repository traits in the application crate, one per aggregate (searches, snapshots, rates, leagues), like poe-queue. No SQL or sqlx types leak past the adapter crate. A managed Postgres adapter is then a **swap, not a rewrite**: the trigger would be needing more than one writer, or more read replicas than caching gives. Neither is expected, because writes are capped by the trade site.
+Storage sits behind repository traits in the application crate, one per aggregate (searches, snapshots, leagues), like poe-queue. The rates source is a separate outbound client port, not a repository. No SQL or sqlx types leak past the adapter crate. A managed Postgres adapter is then a **swap, not a rewrite**: the trigger would be needing more than one writer, or more read replicas than caching gives. Neither is expected, because writes are capped by the trade site.
 
 ### Tables
 
@@ -142,7 +142,8 @@ CREATE TABLE archive_series (           -- filled when a league ends; serves arc
     search_id  INTEGER NOT NULL REFERENCES searches(id),
     resolution TEXT NOT NULL,           -- '1h' | '6h' | '1d'
     bucket     INTEGER NOT NULL,        -- bucket start, unix seconds
-    median_mid REAL, median_low REAL, median_high REAL,
+    median_mid REAL, median_low REAL, median_high REAL,   -- base currency
+    base_per_divine REAL,               -- the bucket's average rate, so unit=divine works after the snapshots are gone
     total_avg  REAL,
     PRIMARY KEY (search_id, resolution, bucket)
 ) WITHOUT ROWID;
@@ -151,7 +152,7 @@ CREATE TABLE archive_series (           -- filled when a league ends; serves arc
 Notes:
 
 - **Prices are stored as listed, converted once and frozen.** When a snapshot is taken, each listing is converted with the **current rate** from the rates source and the rate used is stored on the row (`rate`, plus `base_per_divine` on the snapshot), together with the median and cheapest computed from them. Nothing is converted again at read time. There is **no rates table of our own**: the current rates are fetched from the source and held in memory, and only the rates actually used are kept, on the rows. Units for display are `base` (exalted on PoE2, chaos on PoE1) and `divine`, using the snapshot's `base_per_divine`.
-- **`no_rates` snapshots.** If no rate exists when the snapshot is taken, its rows keep their listed prices with `rate = NULL`, `outcome = no_rates`. A background job fills them once rates for that time exist, **from PoE2 Scout's rate history** (for example `GET /{realm}/Leagues/{league}/Currencies/Pairs/{a}/{b}/History?limit&endEpoch`, poe-queue ADR 0016), sets `rate`, `median`, `cheapest`, `base_per_divine` and `outcome = priced`, and then the snapshot is frozen like any other. **Unverified, pending one live request:** how fine-grained that history is, how far back it goes, whether past leagues stay available, and PoE1 (poe.ninja) history coverage. A snapshot that can't be filled stays `no_rates` and charts as a gap.
+- **`no_rates` snapshots.** If no rate exists when the snapshot is taken, its rows keep their listed prices with `rate = NULL`, `outcome = no_rates`. A background job fills them once rates for that time exist (and gives up after 7 days, **Proposed**, after which the snapshot is final), **from PoE2 Scout's rate history** (for example `GET /{realm}/Leagues/{league}/Currencies/Pairs/{a}/{b}/History?limit&endEpoch`, poe-queue ADR 0016), sets `rate`, `median`, `cheapest`, `base_per_divine` and `outcome = priced`, and then the snapshot is frozen like any other. **Unverified, pending one live request:** how fine-grained that history is, how far back it goes, whether past leagues stay available, and PoE1 (poe.ninja) history coverage. A snapshot that can't be filled stays `no_rates` and charts as a gap.
 - **Rates sources.** PoE2: **PoE2 Scout** (decided by the owner, 2026-12-22). PoE1: PoE2 Scout doesn't cover PoE1. **Proposed:** poe.ninja, which poe-queue ADR 0003 already uses as a complement; unverified that its PoE1 currency data and history are available the same way.
 - **Snapshots with no listings** (`no_listings`, `expired`) have no `snapshot_listings` rows. `no_rates` ones keep their rows so they can be priced later.
 - **No `CHECK` constraints on text enums**: SQLite can't alter them without a rebuild; the Rust side parses and rejects unknown values (poe-queue ADR 0016).
