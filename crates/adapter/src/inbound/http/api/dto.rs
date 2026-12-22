@@ -1,0 +1,429 @@
+//! The API's JSON shapes. They live in the adapter, so the domain knows nothing of utoipa,
+//! and none of them has a seller.
+
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use poe_trade_tracker_application::port::league_repo::LeagueRecord;
+use poe_trade_tracker_application::port::search_repo::SearchRecord;
+use poe_trade_tracker_application::port::snapshot_repo::LatestSnapshot;
+use poe_trade_tracker_domain::Realm;
+use poe_trade_tracker_domain::snapshot::{Outcome, Resolution};
+use poe_trade_tracker_domain::state::SearchState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RealmName {
+    Poe1,
+    Poe2,
+}
+
+impl From<Realm> for RealmName {
+    fn from(realm: Realm) -> Self {
+        match realm {
+            Realm::Poe1 => Self::Poe1,
+            Realm::Poe2 => Self::Poe2,
+        }
+    }
+}
+
+impl From<RealmName> for Realm {
+    fn from(realm: RealmName) -> Self {
+        match realm {
+            RealmName::Poe1 => Self::Poe1,
+            RealmName::Poe2 => Self::Poe2,
+        }
+    }
+}
+
+/// The unit prices are returned in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Unit {
+    /// Exalted on `PoE2`, chaos on `PoE1`.
+    #[default]
+    Base,
+    /// The base price divided by the divine rate frozen on the snapshot.
+    Divine,
+}
+
+impl Unit {
+    /// A price in this unit, from one in the base currency.
+    #[must_use]
+    pub fn convert(self, base: Option<f64>, base_per_divine: Option<f64>) -> Option<f64> {
+        match self {
+            Self::Base => base,
+            Self::Divine => base
+                .zip(base_per_divine)
+                .filter(|(_, d)| *d > 0.0)
+                .map(|(b, d)| b / d),
+        }
+    }
+
+    /// The currency a price in this unit is in.
+    #[must_use]
+    pub fn currency(self, realm: Realm) -> String {
+        match self {
+            Self::Base => realm.base_currency().as_str().to_string(),
+            Self::Divine => "divine".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StateName {
+    Pending,
+    Active,
+    Dormant,
+    Expired,
+    Ended,
+}
+
+impl From<SearchState> for StateName {
+    fn from(state: SearchState) -> Self {
+        match state {
+            SearchState::Pending => Self::Pending,
+            SearchState::Active => Self::Active,
+            SearchState::Dormant => Self::Dormant,
+            SearchState::Expired => Self::Expired,
+            SearchState::Ended => Self::Ended,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeName {
+    Priced,
+    NoListings,
+    Expired,
+    NoRates,
+}
+
+impl From<Outcome> for OutcomeName {
+    fn from(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Priced => Self::Priced,
+            Outcome::NoListings => Self::NoListings,
+            Outcome::Expired => Self::Expired,
+            Outcome::NoRates => Self::NoRates,
+        }
+    }
+}
+
+/// How often a search is refreshed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub enum Tier {
+    #[serde(rename = "15m")]
+    Minutes15,
+    #[serde(rename = "1h")]
+    Hour1,
+    #[serde(rename = "3h")]
+    Hours3,
+    #[serde(rename = "6h")]
+    Hours6,
+    #[serde(rename = "24h")]
+    Hours24,
+}
+
+impl Tier {
+    #[must_use]
+    pub fn of_interval(seconds: u32) -> Option<Self> {
+        match seconds {
+            900 => Some(Self::Minutes15),
+            3_600 => Some(Self::Hour1),
+            10_800 => Some(Self::Hours3),
+            21_600 => Some(Self::Hours6),
+            86_400 => Some(Self::Hours24),
+            _ => None,
+        }
+    }
+}
+
+/// The bucket size of a history read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub enum ResolutionName {
+    #[serde(rename = "15m")]
+    Minutes15,
+    #[serde(rename = "1h")]
+    Hour1,
+    #[serde(rename = "6h")]
+    Hours6,
+    #[serde(rename = "1d")]
+    Day1,
+}
+
+impl From<ResolutionName> for Resolution {
+    fn from(r: ResolutionName) -> Self {
+        match r {
+            ResolutionName::Minutes15 => Self::Minutes15,
+            ResolutionName::Hour1 => Self::Hour1,
+            ResolutionName::Hours6 => Self::Hours6,
+            ResolutionName::Day1 => Self::Day1,
+        }
+    }
+}
+
+/// The newest snapshot of a search, in the requested unit.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Latest {
+    /// Unix seconds.
+    pub taken_at: i64,
+    pub outcome: OutcomeName,
+    /// Median of the 5 cheapest instant buyout listings. Null when there is none to give.
+    pub median: Option<f64>,
+    pub cheapest: Option<f64>,
+    /// Listings the trade site found.
+    pub total: u32,
+    /// The currency of `median` and `cheapest`: `exalted` or `chaos`, or `divine` for `unit=divine`.
+    pub currency: String,
+}
+
+impl Latest {
+    #[must_use]
+    pub fn new(snapshot: &LatestSnapshot, realm: Realm, unit: Unit) -> Self {
+        Self {
+            taken_at: snapshot.taken_at,
+            outcome: snapshot.outcome.into(),
+            median: unit.convert(snapshot.median, snapshot.base_per_divine),
+            cheapest: unit.convert(snapshot.cheapest, snapshot.base_per_divine),
+            total: snapshot.total,
+            currency: unit.currency(realm),
+        }
+    }
+}
+
+/// A tracked search. Its `id` is the first 16 bytes of its hash, in lowercase hex.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Search {
+    #[schema(example = "0123456789abcdef0123456789abcdef")]
+    pub id: String,
+    pub realm: RealmName,
+    pub league: String,
+    /// Made from the query, never typed by a caller.
+    pub label: String,
+    pub state: StateName,
+    /// Null unless the search is refreshed (pending or active) at one of the tiers.
+    pub tier: Option<Tier>,
+    pub refresh_interval_s: u32,
+    /// Unix seconds; null unless pending or active.
+    pub next_refresh_at: Option<i64>,
+    /// Null until the first snapshot.
+    pub latest: Option<Latest>,
+    /// The canonical query, with `include=query`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub query: Option<serde_json::Value>,
+}
+
+impl Search {
+    #[must_use]
+    pub fn new(
+        record: &SearchRecord,
+        latest: Option<&LatestSnapshot>,
+        unit: Unit,
+        with_query: bool,
+    ) -> Self {
+        let refreshed = matches!(record.state, SearchState::Pending | SearchState::Active);
+        Self {
+            id: hex(&record.public_id),
+            realm: record.realm.into(),
+            league: record.league.as_str().to_string(),
+            label: record.label.clone(),
+            state: record.state.into(),
+            tier: refreshed
+                .then(|| Tier::of_interval(record.interval_s))
+                .flatten(),
+            refresh_interval_s: record.interval_s,
+            next_refresh_at: refreshed.then_some(record.next_due),
+            latest: latest.map(|l| Latest::new(l, record.realm, unit)),
+            query: with_query
+                .then(|| serde_json::from_str(&record.query).ok())
+                .flatten(),
+        }
+    }
+}
+
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
+/// One bucket of a history read.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HistoryPoint {
+    /// Bucket start, unix seconds.
+    pub t: i64,
+    /// Median of the snapshots' medians; null in a gap or when nothing was listed.
+    pub median: Option<f64>,
+    pub low: Option<f64>,
+    pub high: Option<f64>,
+    /// Mean listings found; 0 when none were listed.
+    pub total: u32,
+    /// `no_rates` is a gap on our side; `expired` is the end of the series.
+    pub outcome: OutcomeName,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct History {
+    pub id: String,
+    /// The currency of every price here.
+    pub currency: String,
+    pub unit: UnitName,
+    /// The bucket size served, which can differ from the one asked for.
+    pub resolution: ResolutionName,
+    /// Start of the range, unix seconds, inclusive.
+    pub from: i64,
+    /// End of the range, unix seconds, exclusive.
+    pub to: i64,
+    pub points: Vec<HistoryPoint>,
+}
+
+/// [`Unit`] as it is returned.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum UnitName {
+    Base,
+    Divine,
+}
+
+impl From<Unit> for UnitName {
+    fn from(unit: Unit) -> Self {
+        match unit {
+            Unit::Base => Self::Base,
+            Unit::Divine => Self::Divine,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SparkPoint {
+    pub t: i64,
+    pub median: Option<f64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LatestItem {
+    pub id: String,
+    pub state: StateName,
+    pub currency: String,
+    pub latest: Option<Latest>,
+    /// Hourly buckets, oldest first, when `spark` was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spark: Option<Vec<SparkPoint>>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LatestMany {
+    /// In the order asked, without repeats.
+    pub items: Vec<LatestItem>,
+    /// Ids that are not tracked.
+    pub not_found: Vec<String>,
+}
+
+/// A listing of a snapshot. The seller is never part of it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ListingEntry {
+    /// 1 is the cheapest, by converted price.
+    pub rank: u32,
+    pub listed_amount: f64,
+    /// As the seller listed it, e.g. `divine`.
+    pub listed_currency: String,
+    /// The price in the requested unit, converted with the rate frozen at capture.
+    pub amount: Option<f64>,
+    /// When the site indexed the listing, unix seconds.
+    pub listed_at: Option<i64>,
+    pub listing_id: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ListingList {
+    pub id: String,
+    /// The currency of `amount`.
+    pub currency: String,
+    /// When the snapshot was taken; null before the first one.
+    pub taken_at: Option<i64>,
+    pub listings: Vec<ListingEntry>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SearchPage {
+    pub items: Vec<Search>,
+    /// Pass back as `cursor` for the next page; null on the last.
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LeagueState {
+    Running,
+    Ended,
+    Archived,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct League {
+    pub realm: RealmName,
+    pub name: String,
+    pub state: LeagueState,
+    pub first_seen: i64,
+    pub ended_at: Option<i64>,
+    pub archived_at: Option<i64>,
+}
+
+impl From<&LeagueRecord> for League {
+    fn from(record: &LeagueRecord) -> Self {
+        Self {
+            realm: record.realm.into(),
+            name: record.league.as_str().to_string(),
+            state: if record.archived_at.is_some() {
+                LeagueState::Archived
+            } else if record.ended_at.is_some() {
+                LeagueState::Ended
+            } else {
+                LeagueState::Running
+            },
+            first_seen: record.first_seen,
+            ended_at: record.ended_at,
+            archived_at: record.archived_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LeagueList {
+    pub leagues: Vec<League>,
+}
+
+/// Register by a trade site link.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterByLink {
+    /// A `pathofexile.com/trade` or `/trade2` search link.
+    #[schema(example = "https://www.pathofexile.com/trade2/search/poe2/Standard/abc123")]
+    pub link: String,
+}
+
+/// Register by the query itself.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterByQuery {
+    pub realm: RealmName,
+    pub league: String,
+    /// The trade site's query object, or the request body that wraps it as `{"query": …}`.
+    #[schema(value_type = Object)]
+    pub query: serde_json::Value,
+}
+
+/// Exactly one of the two forms; a body with both a link and a query is refused.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum RegisterRequest {
+    Link(RegisterByLink),
+    Query(RegisterByQuery),
+}

@@ -18,6 +18,7 @@ use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 
 use config::AppConfig;
+use inbound::http::api::{ApiPorts, ApiState};
 use outbound::persistence::{
     SqliteLeagueRepository, SqliteSearchRepository, SqliteSnapshotRepository,
 };
@@ -174,12 +175,23 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
             rates: cache.clone(),
             scout,
             demand: demand.clone(),
-            clock,
+            clock: clock.clone(),
         },
         &stop,
     );
 
-    let router = inbound::http::router(pool)
+    let api = ApiState::new(
+        ApiPorts {
+            searches: searches.clone(),
+            snapshots: snapshots.clone(),
+            leagues: leagues.clone(),
+            pricing: pricing.clone(),
+            demand: demand.clone(),
+            clock,
+        },
+        &config.api,
+    );
+    let router = inbound::http::router(pool, api)
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .layer(CatchPanicLayer::new());

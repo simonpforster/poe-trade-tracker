@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}API v1 · poe-trade-tracker{% endblock %}
+{% block content %}
+<style>
+  .api h2{font-size:var(--t-lg);margin:var(--s5) 0 var(--s3);color:var(--accent)}
+  .api h3{font-size:var(--t-md);margin:var(--s3) 0 var(--s2)}
+  .api table{border-collapse:collapse;width:100%;font-size:var(--t-sm);margin-bottom:var(--s3)}
+  .api th,.api td{text-align:left;vertical-align:top;padding:var(--s1) var(--s2);border-bottom:1px solid var(--border)}
+  .api code,.api pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:var(--t-sm)}
+  .api pre{background:var(--bg-raised);border:1px solid var(--border);border-radius:var(--r);padding:var(--s2) var(--s3);overflow-x:auto;margin-bottom:var(--s3)}
+  .api .method{font-weight:700;color:var(--price);margin-right:var(--s2)}
+  .api p{margin-bottom:var(--s2)}
+</style>
+<div class="api">
+<h1>{{ title }} API v1</h1>
+<p>Contract version <code>{{ version }}</code>. The machine-readable spec is <a href="/api/v1/openapi.json">openapi.json</a> (OpenAPI 3.1).</p>
+{% for line in intro %}<p>{{ line }}</p>{% endfor %}
+<p class="dim">Examples assume <code>BASE=https://your-host</code>. There is no sign-in; the only write is registering a search.</p>
+
+{% for tag in tags %}
+<h2>{{ tag.name }}</h2>
+{% if !tag.description.is_empty() %}<p class="dim">{{ tag.description }}</p>{% endif %}
+{% for op in tag.ops %}
+<div class="card" id="{{ op.anchor }}">
+  <h3><span class="method">{{ op.method }}</span><code>{{ op.path }}</code></h3>
+  <p><strong>{{ op.summary }}</strong></p>
+  {% for line in op.description %}<p>{{ line }}</p>{% endfor %}
+  {% if !op.params.is_empty() %}
+  <table>
+    <tr><th>Parameter</th><th>In</th><th>Type</th><th>Description</th></tr>
+    {% for p in op.params %}
+    <tr><td><code>{{ p.name }}</code>{% if p.required %} (required){% endif %}</td><td>{{ p.location }}</td><td>{{ p.ty }}</td><td>{{ p.description }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+  {% if let Some(body) = op.body %}<p>Request body: <a href="#schema-{{ body }}"><code>{{ body }}</code></a> (JSON)</p>{% endif %}
+  <table>
+    <tr><th>Status</th><th>Body</th><th>Meaning</th></tr>
+    {% for r in op.responses %}
+    <tr><td>{{ r.status }}</td><td>{% if let Some(s) = r.schema %}<a href="#schema-{{ s }}"><code>{{ s }}</code></a>{% endif %}</td><td>{{ r.description }}</td></tr>
+    {% endfor %}
+  </table>
+  <pre>{{ op.curl }}</pre>
+</div>
+{% endfor %}
+{% endfor %}
+
+<h2>Errors</h2>
+<p>Errors are <a href="https://www.rfc-editor.org/rfc/rfc9457">RFC 9457</a> problem JSON (<code>application/problem+json</code>). The <code>type</code> is <code>/api/v1/docs#problem-NAME</code> and is stable.</p>
+<table>
+  <tr><th>Name</th><th>Status</th><th>Meaning</th></tr>
+  {% for p in problems %}
+  <tr id="problem-{{ p.name }}"><td><code>{{ p.name }}</code></td><td>{{ p.status }}</td><td>{{ p.title }}</td></tr>
+  {% endfor %}
+</table>
+
+<h2>Shapes</h2>
+{% for s in schemas %}
+<div class="card" id="schema-{{ s.name }}">
+  <h3><code>{{ s.name }}</code></h3>
+  {% if !s.description.is_empty() %}<p>{{ s.description }}</p>{% endif %}
+  {% if !s.variants.is_empty() %}<p>One of: {{ s.variants }}</p>{% endif %}
+  {% if !s.values.is_empty() %}<p>Values: <code>{{ s.values }}</code></p>{% endif %}
+  {% if !s.fields.is_empty() %}
+  <table>
+    <tr><th>Field</th><th>Type</th><th>Description</th></tr>
+    {% for f in s.fields %}
+    <tr><td><code>{{ f.name }}</code>{% if f.required %}{% else %} (optional){% endif %}</td><td>{{ f.ty }}</td><td>{{ f.description }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+</div>
+{% endfor %}
+</div>
+{% endblock %}

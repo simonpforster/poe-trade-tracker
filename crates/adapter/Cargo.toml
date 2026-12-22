@@ -33,6 +33,7 @@ tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
 thiserror = "2"
+utoipa = "6"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

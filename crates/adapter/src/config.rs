@@ -26,6 +26,12 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("LEAGUE_SYNC_ENABLED", "true"),
     ("LEAGUE_SYNC_SECS", "3600"),
     ("LEAGUE_END_AFTER_DAYS", "3"),
+    ("CLIENT_IP_HEADER", ""),
+    ("TRUSTED_PROXIES", ""),
+    ("REGISTER_PER_IP_HOUR", "20"),
+    ("REGISTER_PER_IP_DAY", "25"),
+    ("REGISTER_GLOBAL_HOUR", "200"),
+    ("INTERACTIVE_PER_HOUR", "9"),
 ];
 
 /// The most of a rate-limit window `TRADE_RATE_MARGIN` can keep free.
@@ -55,6 +61,7 @@ pub struct AppConfig {
     pub rates_refresh: Duration,
     pub trade: TradeConfig,
     pub jobs: JobsConfig,
+    pub api: ApiConfig,
 }
 
 /// The background jobs; a job that is `None` is off. `AppConfig::default()` (what tests
@@ -98,6 +105,61 @@ impl JobsConfig {
             league_sync: None,
         }
     }
+}
+
+/// A network a proxy connects from: an address and a prefix length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl Cidr {
+    /// `192.0.2.0/24`, `2001:db8::/32`, or a bare address (a single host).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        let (addr, prefix) = match raw.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix.parse::<u8>().ok()?)),
+            None => (raw, None),
+        };
+        let addr: IpAddr = addr.parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = prefix.unwrap_or(max);
+        (prefix <= max).then_some(Self { addr, prefix })
+    }
+
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u32::from(net) & mask == u32::from(ip) & mask
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u128::from(net) & mask == u128::from(ip) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+/// How the REST API tells clients apart and limits registration (ADR 0003).
+#[derive(Debug, Clone)]
+pub struct ApiConfig {
+    /// The CDN's client-IP header, read only from `trusted_proxies`.
+    pub client_ip_header: Option<String>,
+    pub trusted_proxies: Vec<Cidr>,
+    pub register_per_ip_hour: u32,
+    pub register_per_ip_day: u32,
+    pub register_global_hour: u32,
+    /// First snapshots of new searches an hour (the interactive share).
+    pub interactive_per_hour: u32,
 }
 
 /// How the app talks to the trade site.
@@ -197,9 +259,10 @@ impl AppConfig {
 
         let trade = trade_config(&value, &get, &mut problems);
         let jobs = jobs_config(&value, &mut problems);
+        let api = api_config(&value, &get, &mut problems);
 
-        match (ip, port, refresh, trade, jobs) {
-            (Some(ip), Some(port), Some(refresh), Some(trade), Some(jobs))
+        match (ip, port, refresh, trade, jobs, api) {
+            (Some(ip), Some(port), Some(refresh), Some(trade), Some(jobs), Some(api))
                 if problems.is_empty() =>
             {
                 Ok(Self {
@@ -209,6 +272,7 @@ impl AppConfig {
                     rates_refresh: Duration::from_secs(refresh),
                     trade,
                     jobs,
+                    api,
                 })
             }
             _ => Err(ConfigError(problems)),
@@ -355,6 +419,59 @@ fn jobs_config(value: &impl Fn(&str) -> String, problems: &mut Vec<String>) -> O
     })
 }
 
+/// The `CLIENT_IP_HEADER`, `TRUSTED_PROXIES` and registration limit settings.
+fn api_config(
+    value: &impl Fn(&str) -> String,
+    get: &impl Fn(&str) -> Option<String>,
+    problems: &mut Vec<String>,
+) -> Option<ApiConfig> {
+    let header = get("CLIENT_IP_HEADER").map(|h| h.trim().to_string());
+    if let Some(h) = &header
+        && axum::http::HeaderName::from_bytes(h.as_bytes()).is_err()
+    {
+        problems.push(format!("CLIENT_IP_HEADER is not a header name: {h:?}"));
+    }
+    let mut trusted_proxies = Vec::new();
+    if let Some(list) = get("TRUSTED_PROXIES") {
+        for item in list.split(',') {
+            match Cidr::parse(item) {
+                Some(cidr) => trusted_proxies.push(cidr),
+                None => problems.push(format!(
+                    "TRUSTED_PROXIES must be comma separated addresses or CIDRs, got {item:?}"
+                )),
+            }
+        }
+    }
+    // Trusting the header from anyone would let any client choose its own address.
+    if header.is_some() && trusted_proxies.is_empty() {
+        problems.push(
+            "CLIENT_IP_HEADER needs TRUSTED_PROXIES: the proxy addresses it comes from".into(),
+        );
+    }
+    let count = |name: &str, problems: &mut Vec<String>| {
+        let raw = value(name);
+        let n = raw.trim().parse::<u32>().ok().filter(|n| *n > 0);
+        if n.is_none() {
+            problems.push(format!(
+                "{name} must be a whole number above 0, got {raw:?}"
+            ));
+        }
+        n
+    };
+    let register_per_ip_hour = count("REGISTER_PER_IP_HOUR", problems);
+    let register_per_ip_day = count("REGISTER_PER_IP_DAY", problems);
+    let register_global_hour = count("REGISTER_GLOBAL_HOUR", problems);
+    let interactive_per_hour = count("INTERACTIVE_PER_HOUR", problems);
+    Some(ApiConfig {
+        client_ip_header: header,
+        trusted_proxies,
+        register_per_ip_hour: register_per_ip_hour?,
+        register_per_ip_day: register_per_ip_day?,
+        register_global_hour: register_global_hour?,
+        interactive_per_hour: interactive_per_hour?,
+    })
+}
+
 /// `250ms`, `10s` or `2m`: one number and one lowercase unit, above zero
 /// for the intervals this is used for, and at most [`MAX_MIN_INTERVAL`].
 fn parse_duration(raw: &str) -> Option<Duration> {
@@ -421,6 +538,7 @@ mod tests {
             (_, _sync),
             (_, _sync_secs),
             (_, _end_days),
+            ..,
         ] = SETTINGS
         else {
             panic!("update this test with SETTINGS")
@@ -570,6 +688,66 @@ mod tests {
             let err = AppConfig::from_lookup(lookup(&[(name, bad)])).unwrap_err();
             assert!(err.to_string().contains(name), "{name}={bad}: {err}");
         }
+    }
+
+    #[test]
+    fn reads_api_settings() {
+        let config = AppConfig::from_lookup(lookup(&[
+            ("CLIENT_IP_HEADER", "CF-Connecting-IP"),
+            ("TRUSTED_PROXIES", "192.0.2.0/24, 2001:db8::/32"),
+            ("REGISTER_PER_IP_HOUR", "3"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            config.api.client_ip_header.as_deref(),
+            Some("CF-Connecting-IP")
+        );
+        assert_eq!(config.api.trusted_proxies.len(), 2);
+        assert_eq!(config.api.register_per_ip_hour, 3);
+        assert_eq!(config.api.register_per_ip_day, 25);
+        let defaults = AppConfig::default().api;
+        assert_eq!(defaults.client_ip_header, None);
+        assert_eq!(defaults.interactive_per_hour, 9);
+    }
+
+    #[test]
+    fn rejects_invalid_api_settings() {
+        for (name, bad) in [
+            ("CLIENT_IP_HEADER", "bad header"),
+            ("TRUSTED_PROXIES", "10.0.0.0/33"),
+            ("TRUSTED_PROXIES", "nope"),
+            ("REGISTER_PER_IP_HOUR", "0"),
+            ("INTERACTIVE_PER_HOUR", "-1"),
+        ] {
+            let err = AppConfig::from_lookup(lookup(&[(name, bad)])).unwrap_err();
+            assert!(err.to_string().contains(name), "{name}={bad}: {err}");
+        }
+        // The header alone would be trusted from anyone.
+        let err = AppConfig::from_lookup(lookup(&[("CLIENT_IP_HEADER", "X-Real-IP")])).unwrap_err();
+        assert!(err.to_string().contains("TRUSTED_PROXIES"));
+    }
+
+    #[test]
+    fn cidr_matches_its_network_only() {
+        let net = Cidr::parse("192.0.2.0/24").unwrap();
+        assert!(net.contains("192.0.2.77".parse().unwrap()));
+        assert!(!net.contains("192.0.3.1".parse().unwrap()));
+        assert!(!net.contains("2001:db8::1".parse().unwrap()));
+        assert!(
+            Cidr::parse("0.0.0.0/0")
+                .unwrap()
+                .contains("8.8.8.8".parse().unwrap())
+        );
+        assert!(
+            Cidr::parse("2001:db8::/32")
+                .unwrap()
+                .contains("2001:db8:5::1".parse().unwrap())
+        );
+        assert!(
+            Cidr::parse("192.0.2.1")
+                .unwrap()
+                .contains("192.0.2.1".parse().unwrap())
+        );
     }
 
     #[test]

@@ -1,0 +1,1026 @@
+//! The REST API over HTTP: a real server and `SQLite` file per test, a stub trade site and stub
+//! rates. Every body is checked for a seller as it arrives.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
+use tokio::net::TcpListener;
+
+use poe_trade_tracker_adapter::config::{ApiConfig, AppConfig, Cidr};
+use poe_trade_tracker_adapter::connect_database;
+use poe_trade_tracker_adapter::inbound::http::api::{
+    API_VERSION, ApiPorts, ApiState, router, spec_json,
+};
+use poe_trade_tracker_adapter::outbound::persistence::{
+    SqliteLeagueRepository, SqliteSearchRepository, SqliteSnapshotRepository,
+};
+use poe_trade_tracker_application::port::demand::ClientKey;
+use poe_trade_tracker_application::port::league_repo::LeagueRepository;
+use poe_trade_tracker_application::port::search_repo::{SearchId, SearchRecord, SearchRepository};
+use poe_trade_tracker_application::port::snapshot_repo::{
+    SearchUpdate, SnapshotRepository, SnapshotToStore,
+};
+use poe_trade_tracker_application::port::trade_search::{
+    SearchListings, TradeError, TradePriority,
+};
+use poe_trade_tracker_application::testing::{
+    FixedClock, RecordingDemand, StubRateSource, StubTradeSearch, listing,
+};
+use poe_trade_tracker_application::usecase::pricing::PricingService;
+use poe_trade_tracker_domain::Realm;
+use poe_trade_tracker_domain::league::League;
+use poe_trade_tracker_domain::search::Search;
+use poe_trade_tracker_domain::snapshot::Outcome;
+use poe_trade_tracker_domain::state::SearchState;
+
+/// A whole hour.
+const T0: i64 = 1_800_000_000;
+const HOUR: i64 = 3_600;
+const DAY: i64 = 86_400;
+const SELLER: &str = "SecretSeller#4242";
+
+struct Api {
+    base: String,
+    http: reqwest::Client,
+    pool: SqlitePool,
+    searches: Arc<SqliteSearchRepository>,
+    snapshots: Arc<SqliteSnapshotRepository>,
+    leagues: Arc<SqliteLeagueRepository>,
+    trade: Arc<StubTradeSearch>,
+    demand: Arc<RecordingDemand>,
+    _dir: tempfile::TempDir,
+}
+
+fn found(
+    listings: Vec<poe_trade_tracker_application::port::trade_search::TradeListing>,
+) -> SearchListings {
+    SearchListings {
+        total: 25,
+        listings,
+    }
+}
+
+/// Three listings that convert to 500, 600 and 700 exalted: median 600, or 2 divine.
+fn three() -> SearchListings {
+    found(vec![
+        listing("a", 2.0, "divine", SELLER),
+        listing("b", 50.0, "chaos", SELLER),
+        listing("c", 700.0, "exalted", SELLER),
+    ])
+}
+
+async fn start(answers: Vec<Result<SearchListings, TradeError>>) -> Api {
+    start_with(answers, |_| {}).await
+}
+
+async fn start_with(
+    answers: Vec<Result<SearchListings, TradeError>>,
+    tune: impl FnOnce(&mut ApiConfig),
+) -> Api {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = connect_database(dir.path().join("api.db")).await.unwrap();
+    let searches = Arc::new(SqliteSearchRepository::new(pool.clone()));
+    let snapshots = Arc::new(SqliteSnapshotRepository::new(pool.clone()));
+    let leagues = Arc::new(SqliteLeagueRepository::new(pool.clone()));
+    let trade = Arc::new(StubTradeSearch::answering(answers));
+    let demand = Arc::new(RecordingDemand::default());
+    let clock = Arc::new(FixedClock::at(T0));
+    let pricing = Arc::new(PricingService::new(
+        trade.clone(),
+        Arc::new(StubRateSource::with(Realm::Poe2, 300.0, &[("chaos", 10.0)])),
+        snapshots.clone(),
+        clock.clone(),
+    ));
+    let mut config = AppConfig::default().api;
+    tune(&mut config);
+    let state = ApiState::new(
+        ApiPorts {
+            searches: searches.clone(),
+            snapshots: snapshots.clone(),
+            leagues: leagues.clone(),
+            pricing,
+            demand: demand.clone(),
+            clock,
+        },
+        &config,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    Api {
+        base,
+        http: reqwest::Client::new(),
+        pool,
+        searches,
+        snapshots,
+        leagues,
+        trade,
+        demand,
+        _dir: dir,
+    }
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: reqwest::header::HeaderMap,
+    body: String,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
+    }
+
+    fn header(&self, name: &str) -> &str {
+        self.headers.get(name).map_or("", |v| v.to_str().unwrap())
+    }
+}
+
+impl Api {
+    async fn send(&self, request: reqwest::RequestBuilder) -> Reply {
+        let response = request.send().await.unwrap();
+        let reply = Reply {
+            status: response.status(),
+            headers: response.headers().clone(),
+            body: response.text().await.unwrap(),
+        };
+        assert!(
+            !reply.body.contains("SecretSeller") && !reply.body.contains("4242"),
+            "a seller leaked: {}",
+            reply.body
+        );
+        reply
+    }
+
+    async fn get(&self, path: &str) -> Reply {
+        self.send(self.http.get(format!("{}{path}", self.base)))
+            .await
+    }
+
+    async fn post(&self, body: &str) -> Reply {
+        self.send(
+            self.http
+                .post(format!("{}/api/v1/searches", self.base))
+                .header("content-type", "application/json")
+                .body(body.to_string()),
+        )
+        .await
+    }
+
+    async fn register_query(&self, item: &str) -> Reply {
+        self.post(
+            &json!({"realm": "poe2", "league": "Standard", "query": {"type": item}}).to_string(),
+        )
+        .await
+    }
+
+    /// A search stored directly, without a snapshot.
+    async fn seed(&self, realm: Realm, league: &str, item: &str, at: i64) -> SearchRecord {
+        let search =
+            Search::new(realm, League::new(league).unwrap(), json!({"type": item})).unwrap();
+        self.searches
+            .register(&search, 3_600, at)
+            .await
+            .unwrap()
+            .search
+    }
+
+    async fn snapshot(&self, id: SearchId, at: i64, outcome: Outcome, median: Option<f64>) {
+        let snapshot = SnapshotToStore {
+            search: id,
+            taken_at: at,
+            outcome,
+            total: 10,
+            median,
+            cheapest: median.map(|m| m - 1.0),
+            base_per_divine: median.map(|_| 300.0),
+            unconverted: 0,
+            listings: vec![],
+        };
+        let next = SearchUpdate {
+            state: SearchState::Active,
+            next_due: at + HOUR,
+        };
+        self.snapshots.append(&snapshot, next).await.unwrap();
+    }
+}
+
+fn id_of(reply: &Reply) -> String {
+    reply.json()["id"].as_str().unwrap().to_string()
+}
+
+fn problem_type(reply: &Reply) -> String {
+    assert_eq!(reply.header("content-type"), "application/problem+json");
+    let body = reply.json();
+    assert_eq!(body["status"], reply.status.as_u16());
+    body["type"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn registering_creates_then_finds_and_prices_through_the_interactive_lane() {
+    let api = start(vec![Ok(three())]).await;
+    let link = "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22type%22%3A%22Divine%20Orb%22%7D";
+
+    let created = api.post(&json!({ "link": link }).to_string()).await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert_eq!(created.header("cache-control"), "no-store");
+    let body = created.json();
+    let id = id_of(&created);
+    assert_eq!(id.len(), 32);
+    assert_eq!(created.header("location"), format!("/api/v1/searches/{id}"));
+    assert_eq!(body["realm"], "poe2");
+    assert_eq!(body["league"], "Standard");
+    assert_eq!(body["label"], "Divine Orb");
+    assert_eq!(body["state"], "active");
+    assert_eq!(body["tier"], "1h");
+    assert_eq!(body["latest"]["outcome"], "priced");
+    assert_eq!(body["latest"]["median"], 600.0);
+    assert_eq!(body["latest"]["cheapest"], 500.0);
+    assert_eq!(body["latest"]["currency"], "exalted");
+    assert!(body.get("query").is_none());
+    assert_eq!(
+        *api.trade.priorities.lock().unwrap(),
+        [TradePriority::Interactive]
+    );
+
+    // The same search by its query, in the other form: the same id, and no new snapshot.
+    let again = api
+        .post(
+            &json!({"realm": "poe2", "league": "Standard", "query": {"type": "Divine Orb"}})
+                .to_string(),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(id_of(&again), id);
+    assert_eq!(api.trade.priorities.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn registering_refuses_what_is_not_a_public_search() {
+    let api = start(vec![]).await;
+    let account = json!({"realm": "poe2", "league": "Standard", "query": {
+        "filters": {"trade_filters": {"filters": {"account": {"input": "Someone"}}}}}});
+    let huge =
+        json!({"realm": "poe2", "league": "Standard", "query": {"term": "x".repeat(70_000)}});
+    let cases: Vec<(String, &str)> = vec![
+        (account.to_string(), "account-filter"),
+        (huge.to_string(), "query-too-large"),
+        (
+            json!({"link": "https://www.pathofexile.com/trade/search/Standard/Ab3LSL5Fq"})
+                .to_string(),
+            "undecodable-id",
+        ),
+        (
+            json!({"link": "https://example.com/x"}).to_string(),
+            "not-a-trade-link",
+        ),
+        (
+            json!({"realm": "poe2", "league": "Standard", "query": 5}).to_string(),
+            "invalid-query",
+        ),
+        (
+            json!({"link": "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%7D",
+                   "query": {}, "realm": "poe2", "league": "Standard"})
+            .to_string(),
+            "invalid-body",
+        ),
+        (
+            json!({"realm": "poe2", "league": "Standard"}).to_string(),
+            "invalid-body",
+        ),
+        (
+            json!({"realm": "pc", "league": "Standard", "query": {}}).to_string(),
+            "invalid-body",
+        ),
+        (json!({"link": "x", "extra": 1}).to_string(), "invalid-body"),
+        ("not json".to_string(), "invalid-body"),
+        (
+            json!({"realm": "poe2", "league": "", "query": {}}).to_string(),
+            "invalid-body",
+        ),
+    ];
+    for (body, kind) in cases {
+        let reply = api.post(&body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{kind}: {}",
+            reply.body
+        );
+        assert_eq!(
+            problem_type(&reply),
+            format!("/api/v1/docs#problem-{kind}"),
+            "{}",
+            reply.body
+        );
+        assert_eq!(reply.header("cache-control"), "no-store");
+    }
+    assert!(api.trade.priorities.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_interactive_cap_and_trade_failures_leave_a_pending_search() {
+    let api = start_with(vec![Ok(three()), Err(TradeError::QueueFull)], |c| {
+        c.interactive_per_hour = 1;
+    })
+    .await;
+    assert_eq!(api.register_query("One").await.json()["state"], "active");
+
+    let capped = api.register_query("Two").await;
+    assert_eq!(capped.status, StatusCode::CREATED);
+    let body = capped.json();
+    assert_eq!(body["state"], "pending");
+    assert!(body["latest"].is_null());
+    assert_eq!(body["tier"], "1h");
+    assert_eq!(body["next_refresh_at"], T0);
+    assert_eq!(
+        api.trade.priorities.lock().unwrap().len(),
+        1,
+        "no second interactive search"
+    );
+
+    let failing = start(vec![Err(TradeError::QueueFull)]).await;
+    let reply = failing.register_query("Three").await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    assert_eq!(reply.json()["state"], "pending");
+}
+
+#[tokio::test]
+async fn registration_limits_count_new_searches_only() {
+    let api = start_with(vec![], |c| c.register_per_ip_hour = 2).await;
+    assert_eq!(api.register_query("One").await.status, StatusCode::CREATED);
+    assert_eq!(api.register_query("Two").await.status, StatusCode::CREATED);
+    // Already tracked: a plain read, allowed at the limit.
+    assert_eq!(api.register_query("Two").await.status, StatusCode::OK);
+
+    let refused = api.register_query("Three").await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(problem_type(&refused), "/api/v1/docs#problem-rate-limited");
+    assert_eq!(refused.header("retry-after"), "3600");
+    assert_eq!(refused.json()["retry_after_s"], 3600);
+    // The refused search was not stored.
+    let id = Search::new(
+        Realm::Poe2,
+        League::new("Standard").unwrap(),
+        json!({"type": "Three"}),
+    )
+    .unwrap()
+    .public_id();
+    assert!(api.searches.find(&id).await.unwrap().is_none());
+
+    let global = start_with(vec![], |c| c.register_global_hour = 1).await;
+    assert_eq!(
+        global.register_query("One").await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        global.register_query("Two").await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn a_search_is_read_by_id_in_a_unit_and_counts_as_a_view() {
+    let api = start(vec![Ok(three())]).await;
+    let id = id_of(&api.register_query("Divine Orb").await);
+
+    let read = api.get(&format!("/api/v1/searches/{id}")).await;
+    assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(
+        read.header("cache-control"),
+        "public, max-age=60, stale-while-revalidate=60"
+    );
+    assert_eq!(read.json()["latest"]["median"], 600.0);
+
+    let divine = api
+        .get(&format!("/api/v1/searches/{id}?unit=divine&include=query"))
+        .await
+        .json();
+    assert_eq!(divine["latest"]["median"], 2.0);
+    assert_eq!(divine["latest"]["currency"], "divine");
+    assert_eq!(divine["query"]["type"], "Divine Orb");
+
+    let views = api.demand.views.lock().unwrap().clone();
+    assert_eq!(views.len(), 2);
+    assert_eq!(views[0].1, ClientKey::from_ip("127.0.0.1".parse().unwrap()));
+
+    let missing = api
+        .get(&format!("/api/v1/searches/{}", "0".repeat(32)))
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        problem_type(&missing),
+        "/api/v1/docs#problem-search-not-found"
+    );
+    let bad = api.get("/api/v1/searches/not-an-id").await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert_eq!(problem_type(&bad), "/api/v1/docs#problem-invalid-search-id");
+    let upper = api
+        .get(&format!("/api/v1/searches/{}", id.to_uppercase()))
+        .await;
+    assert_eq!(upper.status, StatusCode::BAD_REQUEST);
+    let param = api.get(&format!("/api/v1/searches/{id}?unit=yen")).await;
+    assert_eq!(param.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        problem_type(&param),
+        "/api/v1/docs#problem-invalid-parameter"
+    );
+    assert_eq!(
+        api.demand.views.lock().unwrap().len(),
+        2,
+        "errors are not views"
+    );
+}
+
+#[tokio::test]
+async fn answers_revalidate_with_their_etag() {
+    let api = start(vec![Ok(three())]).await;
+    let id = id_of(&api.register_query("Divine Orb").await);
+    let path = format!("/api/v1/searches/{id}");
+
+    let first = api.get(&path).await;
+    let etag = first.header("etag").to_string();
+    assert!(etag.starts_with('"'));
+    let revalidated = api
+        .send(
+            api.http
+                .get(format!("{}{path}", api.base))
+                .header("if-none-match", &etag),
+        )
+        .await;
+    assert_eq!(revalidated.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(revalidated.header("etag"), etag);
+    assert_eq!(revalidated.body, "");
+    assert_eq!(
+        api.demand.views.lock().unwrap().len(),
+        2,
+        "a revalidation is a view too"
+    );
+    let stale = api
+        .send(
+            api.http
+                .get(format!("{}{path}", api.base))
+                .header("if-none-match", "\"other\""),
+        )
+        .await;
+    assert_eq!(stale.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn listings_show_both_prices_in_rank_order_and_never_the_seller() {
+    let api = start(vec![Ok(three())]).await;
+    let id = id_of(&api.register_query("Divine Orb").await);
+
+    let reply = api.get(&format!("/api/v1/searches/{id}/listings")).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = reply.json();
+    assert_eq!(body["currency"], "exalted");
+    assert_eq!(body["taken_at"], T0);
+    let rows = body["listings"].as_array().unwrap();
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["rank"].as_u64().unwrap(),
+                r["listed_amount"].as_f64().unwrap(),
+                r["listed_currency"].as_str().unwrap(),
+                r["amount"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (1, 50.0, "chaos", 500.0),
+            (2, 2.0, "divine", 600.0),
+            (3, 700.0, "exalted", 700.0)
+        ]
+    );
+    assert_eq!(rows[0]["listing_id"], "b");
+    assert_eq!(rows[0]["listed_at"], 1_000);
+    for row in rows {
+        let keys: Vec<_> = row.as_object().unwrap().keys().cloned().collect();
+        assert!(
+            keys.iter()
+                .all(|k| !k.contains("seller") && !k.contains("account")),
+            "{keys:?}"
+        );
+    }
+
+    let divine = api
+        .get(&format!("/api/v1/searches/{id}/listings?unit=divine"))
+        .await
+        .json();
+    assert_eq!(divine["currency"], "divine");
+    assert_eq!(divine["listings"][1]["amount"], 2.0);
+    assert_eq!(divine["listings"][1]["listed_amount"], 2.0);
+    assert_eq!(api.demand.views.lock().unwrap().len(), 2);
+
+    let empty = api.register_query("Nothing").await; // no answer queued: stays pending
+    let none = api
+        .get(&format!("/api/v1/searches/{}/listings", id_of(&empty)))
+        .await
+        .json();
+    assert!(none["taken_at"].is_null());
+    assert_eq!(none["listings"], json!([]));
+    assert_eq!(
+        api.get(&format!("/api/v1/searches/{}/listings", "1".repeat(32)))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn history_buckets_in_a_unit_and_reports_its_currency() {
+    let api = start(vec![]).await;
+    let record = api.seed(Realm::Poe2, "Standard", "Divine Orb", T0).await;
+    let id = dto_id(&record);
+    let from = T0 - 6 * HOUR;
+    for (n, median) in [(0, 300.0), (1, 600.0), (2, 900.0)] {
+        api.snapshot(record.id, from + n * HOUR, Outcome::Priced, Some(median))
+            .await;
+    }
+    api.snapshot(record.id, from + 3 * HOUR, Outcome::NoListings, None)
+        .await;
+
+    let reply = api
+        .get(&format!(
+            "/api/v1/searches/{id}/history?from={from}&to={}&resolution=1h",
+            from + 6 * HOUR
+        ))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = reply.json();
+    assert_eq!(body["currency"], "exalted");
+    assert_eq!(body["unit"], "base");
+    assert_eq!(body["resolution"], "1h");
+    assert_eq!(body["from"], from);
+    let points = body["points"].as_array().unwrap();
+    assert_eq!(points.len(), 4);
+    assert_eq!(points[0]["t"], from);
+    assert_eq!(points[1]["median"], 600.0);
+    assert_eq!(points[3]["outcome"], "no_listings");
+    assert!(points[3]["median"].is_null());
+    assert_eq!(points[3]["total"], 10);
+
+    let divine = api
+        .get(&format!(
+            "/api/v1/searches/{id}/history?from={from}&to={}&unit=divine",
+            from + 6 * HOUR
+        ))
+        .await
+        .json();
+    assert_eq!(divine["currency"], "divine");
+    assert_eq!(divine["points"][2]["median"], 3.0);
+
+    // Without a range: the buckets up to now, so a chart can ask for "latest".
+    let default = api.get(&format!("/api/v1/searches/{id}/history")).await;
+    assert_eq!(default.status, StatusCode::OK);
+    assert_eq!(default.json()["to"], T0 + HOUR);
+    assert_eq!(default.json()["points"].as_array().unwrap().len(), 4);
+    assert!(
+        api.demand.views.lock().unwrap().is_empty(),
+        "history is not a view"
+    );
+
+    // A poe1 search reports chaos.
+    let poe1 = api.seed(Realm::Poe1, "Standard", "Chaos Orb", T0).await;
+    let chaos = api
+        .get(&format!("/api/v1/searches/{}/history", dto_id(&poe1)))
+        .await
+        .json();
+    assert_eq!(chaos["currency"], "chaos");
+}
+
+fn dto_id(record: &SearchRecord) -> String {
+    use std::fmt::Write as _;
+    record.public_id.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
+#[tokio::test]
+async fn history_rejects_ranges_that_would_not_cache_or_would_not_fit() {
+    let api = start(vec![]).await;
+    let id = dto_id(&api.seed(Realm::Poe2, "Standard", "Divine Orb", T0).await);
+    let base = format!("/api/v1/searches/{id}/history");
+    for query in [
+        format!("?from={}&to={}", T0 - 1, T0), // not on a bucket boundary
+        format!("?from={}&to={}", T0, T0 - HOUR), // backwards
+        format!("?from={T0}&to={T0}"),         // empty
+        format!("?from={}&to={}", T0 - 2_000 * HOUR, T0), // too many buckets
+        "?resolution=2h".to_string(),
+        "?from=yesterday".to_string(),
+        "?unit=gold".to_string(),
+    ] {
+        let reply = api.get(&format!("{base}{query}")).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(
+            problem_type(&reply),
+            "/api/v1/docs#problem-invalid-parameter",
+            "{query}"
+        );
+    }
+    // 15 minute buckets align to 900, not 3600.
+    let quarter = api
+        .get(&format!(
+            "{base}?resolution=15m&from={}&to={}",
+            T0 - 900,
+            T0
+        ))
+        .await;
+    assert_eq!(quarter.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn only_closed_ranges_that_can_no_longer_change_are_immutable() {
+    let api = start(vec![]).await;
+    let record = api.seed(Realm::Poe2, "Standard", "Divine Orb", T0).await;
+    let id = dto_id(&record);
+    let range = |to: i64| {
+        format!(
+            "/api/v1/searches/{id}/history?from={}&to={to}",
+            to - 6 * HOUR
+        )
+    };
+    let immutable = "public, max-age=31536000, immutable";
+    let short = "public, max-age=60, stale-while-revalidate=60";
+
+    // Over 7 days old: a no_rates snapshot in it is final.
+    let old = api.get(&range(T0 - 8 * DAY)).await;
+    assert_eq!(old.header("cache-control"), immutable);
+    assert!(old.header("etag").starts_with('"'));
+    // Closed, but a no_rates snapshot in it could still be filled.
+    assert_eq!(
+        api.get(&range(T0 - DAY)).await.header("cache-control"),
+        short
+    );
+    // Includes the current bucket, or the future.
+    assert_eq!(api.get(&range(T0)).await.header("cache-control"), short);
+    assert_eq!(
+        api.get(&range(T0 + HOUR)).await.header("cache-control"),
+        short
+    );
+    // Not explicit: never immutable, however old the data is.
+    let implicit = api
+        .get(&format!(
+            "/api/v1/searches/{id}/history?to={}",
+            T0 - 8 * DAY
+        ))
+        .await;
+    assert_eq!(implicit.header("cache-control"), short);
+
+    // An archived league has nothing left to fill.
+    let ended = api
+        .leagues
+        .find(Realm::Poe2, &League::new("Standard").unwrap())
+        .await
+        .unwrap();
+    assert!(ended.is_some());
+    sqlx::query("UPDATE leagues SET archived_at = ?")
+        .bind(T0 - DAY)
+        .execute(&api.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        api.get(&range(T0 - DAY)).await.header("cache-control"),
+        immutable
+    );
+    assert_eq!(
+        api.get(&range(T0 + HOUR)).await.header("cache-control"),
+        short
+    );
+}
+
+#[tokio::test]
+async fn latest_answers_many_ids_without_counting_views() {
+    let api = start(vec![Ok(three())]).await;
+    let first = id_of(&api.register_query("Divine Orb").await);
+    let pending = dto_id(&api.seed(Realm::Poe2, "Standard", "Other", T0).await);
+    let poe1 = api.seed(Realm::Poe1, "Standard", "Chaos Orb", T0).await;
+    api.snapshot(poe1.id, T0 - 10, Outcome::Priced, Some(150.0))
+        .await;
+    let poe1 = dto_id(&poe1);
+    let unknown = "f".repeat(32);
+
+    let reply = api
+        .get(&format!(
+            "/api/v1/latest?ids={first},{pending},{poe1},{unknown},{first}&unit=divine&spark=3"
+        ))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.header("cache-control"),
+        "public, max-age=60, stale-while-revalidate=60"
+    );
+    let body = reply.json();
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "repeats are dropped");
+    assert_eq!(items[0]["id"], first);
+    assert_eq!(items[0]["currency"], "divine");
+    assert_eq!(items[0]["latest"]["median"], 2.0);
+    assert_eq!(items[0]["spark"][0]["median"], 2.0);
+    assert!(items[1]["latest"].is_null());
+    assert_eq!(items[1]["state"], "pending");
+    assert_eq!(items[2]["latest"]["median"], 0.5);
+    assert_eq!(body["not_found"], json!([unknown]));
+    assert!(api.demand.views.lock().unwrap().is_empty());
+
+    let plain = api.get(&format!("/api/v1/latest?ids={first}")).await.json();
+    assert!(plain["items"][0].get("spark").is_none());
+    assert_eq!(plain["items"][0]["currency"], "exalted");
+
+    let too_many = vec![first.clone(); 1]
+        .into_iter()
+        .chain((0..100).map(|n| format!("{n:032x}")))
+        .collect::<Vec<_>>()
+        .join(",");
+    for bad in [
+        "/api/v1/latest".to_string(),
+        "/api/v1/latest?ids=".to_string(),
+        "/api/v1/latest?ids=zzz".to_string(),
+        format!("/api/v1/latest?ids={first},"),
+        format!("/api/v1/latest?ids={first}&spark=49"),
+        format!("/api/v1/latest?ids={too_many}"),
+    ] {
+        let reply = api.get(&bad).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{bad}");
+        problem_type(&reply);
+    }
+}
+
+#[tokio::test]
+async fn browsing_pages_with_a_cursor_and_does_not_count_views() {
+    let api = start(vec![]).await;
+    let league = "Fate of the Vaal";
+    let mut ids = Vec::new();
+    for (n, item) in ["One", "Two", "Three", "Four", "Five"]
+        .into_iter()
+        .enumerate()
+    {
+        let record = api
+            .seed(Realm::Poe2, league, item, T0 + i64::try_from(n).unwrap())
+            .await;
+        ids.push(dto_id(&record));
+    }
+    api.snapshot(SearchId(1), T0, Outcome::Priced, Some(300.0))
+        .await;
+    let path = "/api/v1/leagues/poe2/Fate%20of%20the%20Vaal/searches";
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..3 {
+        let url = match &cursor {
+            Some(c) => format!("{path}?sort=recent&limit=2&cursor={c}"),
+            None => format!("{path}?sort=recent&limit=2"),
+        };
+        let reply = api.get(&url).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            reply.header("cache-control"),
+            "public, max-age=60, stale-while-revalidate=60"
+        );
+        let body = reply.json();
+        for item in body["items"].as_array().unwrap() {
+            assert_eq!(item["league"], league);
+            seen.push(item["id"].as_str().unwrap().to_string());
+        }
+        cursor = body["next_cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(cursor.is_none());
+    ids.reverse();
+    assert_eq!(seen, ids, "newest first, every search once");
+
+    let popular = api.get(&format!("{path}?unit=divine")).await.json();
+    assert_eq!(popular["items"].as_array().unwrap().len(), 5);
+    let priced = popular["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| !i["latest"].is_null())
+        .unwrap();
+    assert_eq!(priced["latest"]["median"], 1.0);
+    assert!(priced.get("query").is_none());
+    assert!(api.demand.views.lock().unwrap().is_empty());
+
+    for (bad, status, kind) in [
+        (
+            "/api/v1/leagues/poe2/Nowhere/searches".to_string(),
+            404,
+            "league-not-found",
+        ),
+        (
+            "/api/v1/leagues/pc/Standard/searches".to_string(),
+            400,
+            "invalid-parameter",
+        ),
+        (format!("{path}?cursor=garbage"), 400, "invalid-parameter"),
+        (format!("{path}?limit=0"), 400, "invalid-parameter"),
+        (format!("{path}?limit=101"), 400, "invalid-parameter"),
+        (format!("{path}?sort=best"), 400, "invalid-parameter"),
+    ] {
+        let reply = api.get(&bad).await;
+        assert_eq!(reply.status.as_u16(), status, "{bad}");
+        assert_eq!(problem_type(&reply), format!("/api/v1/docs#problem-{kind}"));
+    }
+}
+
+#[tokio::test]
+async fn leagues_list_both_realms_with_their_state() {
+    let api = start(vec![]).await;
+    api.seed(Realm::Poe2, "Fate of the Vaal", "A", T0).await;
+    api.seed(Realm::Poe1, "Mirage", "B", T0).await;
+    api.leagues
+        .mark_ended(Realm::Poe1, &League::new("Mirage").unwrap(), T0 + 5)
+        .await
+        .unwrap();
+
+    let reply = api.get("/api/v1/leagues").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.header("cache-control"),
+        "public, max-age=300, stale-while-revalidate=300"
+    );
+    let all = reply.json();
+    let leagues = all["leagues"].as_array().unwrap();
+    assert_eq!(leagues.len(), 2);
+    let state_of =
+        |name: &str| leagues.iter().find(|l| l["name"] == name).unwrap()["state"].clone();
+    assert_eq!(state_of("Fate of the Vaal"), "running");
+    assert_eq!(state_of("Mirage"), "ended");
+    let only = api.get("/api/v1/leagues?realm=poe1").await.json();
+    assert_eq!(only["leagues"].as_array().unwrap().len(), 1);
+    assert_eq!(only["leagues"][0]["realm"], "poe1");
+    assert_eq!(
+        api.get("/api/v1/leagues?realm=pc").await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn clients_are_keyed_by_the_cdn_header_only_from_a_trusted_peer() {
+    let trusted = start_with(vec![], |c| {
+        c.client_ip_header = Some("CF-Connecting-IP".into());
+        c.trusted_proxies = vec![Cidr::parse("127.0.0.0/8").unwrap()];
+    })
+    .await;
+    let id = dto_id(&trusted.seed(Realm::Poe2, "Standard", "A", T0).await);
+    let url = format!("{}/api/v1/searches/{id}", trusted.base);
+    trusted
+        .send(
+            trusted
+                .http
+                .get(&url)
+                .header("cf-connecting-ip", "2001:db8:1:2:aaaa::1"),
+        )
+        .await;
+    trusted
+        .send(
+            trusted
+                .http
+                .get(&url)
+                .header("cf-connecting-ip", "2001:db8:1:2:bbbb::7"),
+        )
+        .await;
+    let views = trusted.demand.views.lock().unwrap().clone();
+    assert_eq!(
+        views[0].1,
+        ClientKey::from_ip("2001:db8:1:2::".parse().unwrap())
+    );
+    assert_eq!(views[0].1, views[1].1, "an IPv6 client is its /64");
+
+    let untrusted = start_with(vec![], |c| {
+        c.client_ip_header = Some("CF-Connecting-IP".into());
+        c.trusted_proxies = vec![Cidr::parse("10.0.0.0/8").unwrap()];
+    })
+    .await;
+    let id = dto_id(&untrusted.seed(Realm::Poe2, "Standard", "A", T0).await);
+    untrusted
+        .send(
+            untrusted
+                .http
+                .get(format!("{}/api/v1/searches/{id}", untrusted.base))
+                .header("cf-connecting-ip", "203.0.113.9"),
+        )
+        .await;
+    assert_eq!(
+        untrusted.demand.views.lock().unwrap()[0].1,
+        ClientKey::from_ip("127.0.0.1".parse().unwrap()),
+        "a spoofed header from anyone else is ignored"
+    );
+}
+
+#[tokio::test]
+async fn the_spec_is_served_and_the_docs_page_describes_every_operation() {
+    let api = start(vec![]).await;
+    let served = api.get("/api/v1/openapi.json").await;
+    assert_eq!(served.status, StatusCode::OK);
+    assert_eq!(served.header("content-type"), "application/json");
+    assert_eq!(served.body, spec_json());
+    let spec = served.json();
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert_eq!(spec["info"]["version"], API_VERSION);
+    assert!(
+        spec["paths"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|p| p.starts_with("/api/v1/"))
+    );
+
+    let docs = api.get("/api/v1/docs").await;
+    assert_eq!(docs.status, StatusCode::OK);
+    assert!(docs.header("content-type").starts_with("text/html"));
+    for path in spec["paths"].as_object().unwrap().keys() {
+        assert!(
+            docs.body.contains(path.as_str()),
+            "{path} is not documented"
+        );
+    }
+    assert!(docs.body.contains("id=\"problem-account-filter\""));
+    assert!(docs.body.contains("id=\"schema-Search\""));
+    // The page's one inline script is the theme toggle; nothing is loaded from anywhere.
+    assert!(!docs.body.contains("src=") && !docs.body.contains("<link"));
+}
+
+/// Every documented operation exists, with the method and the success status it claims.
+#[tokio::test]
+async fn every_operation_in_the_spec_is_served() {
+    let api = start(vec![]).await;
+    let id = dto_id(&api.seed(Realm::Poe2, "Standard", "Divine Orb", T0).await);
+    let spec: Value = serde_json::from_str(&spec_json()).unwrap();
+    let mut operations = 0;
+    for (path, item) in spec["paths"].as_object().unwrap() {
+        let url = path
+            .replace("{id}", &id)
+            .replace("{realm}", "poe2")
+            .replace("{league}", "Standard");
+        for (method, op) in item.as_object().unwrap() {
+            operations += 1;
+            let request = match method.as_str() {
+                "get" => api.http.request(Method::GET, format!("{}{url}", api.base)),
+                "post" => api
+                    .http
+                    .post(format!("{}{url}", api.base))
+                    .header("content-type", "application/json")
+                    .body(
+                        json!({"realm": "poe2", "league": "Standard", "query": {"type": "Spec"}})
+                            .to_string(),
+                    ),
+                other => panic!("{other}"),
+            };
+            let reply = api.send(request).await;
+            let documented: Vec<&str> = op["responses"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert!(
+                documented.contains(&reply.status.as_str()),
+                "{method} {path} answered {} but documents {documented:?}",
+                reply.status
+            );
+        }
+    }
+    assert_eq!(operations, 7);
+}
+
+#[test]
+fn the_committed_spec_matches_the_code() {
+    let committed =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../openapi.json"))
+            .expect("openapi.json at the repository root");
+    assert!(
+        committed == spec_json(),
+        "openapi.json is out of date: run scripts/gen-openapi.sh and commit the result"
+    );
+}
+
+#[test]
+fn the_spec_is_deterministic_with_sorted_keys_and_a_constant_version() {
+    assert_eq!(spec_json(), spec_json());
+    let value: Value = serde_json::from_str(&spec_json()).unwrap();
+    assert_eq!(value["info"]["version"], API_VERSION);
+    assert_ne!(value["info"]["version"], env!("CARGO_PKG_VERSION"));
+    // Re-serialising sorted keys changes nothing.
+    assert_eq!(
+        serde_json::to_string_pretty(&value).unwrap() + "\n",
+        spec_json()
+    );
+}
