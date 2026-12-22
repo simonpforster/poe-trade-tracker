@@ -109,22 +109,36 @@ async fn main() {
 }
 
 /// `GET /healthz` on the local port, with plain std so the check stays cheap.
+/// The whole probe gets one deadline, so a server that trickles bytes can't hang it.
 fn healthy() -> bool {
     use std::io::{Read, Write};
+    use std::time::Instant;
+    let deadline = Instant::now() + Duration::from_secs(4);
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
-    let timeout = Duration::from_secs(3);
     let Ok(addr) = format!("127.0.0.1:{}", port.trim()).parse() else {
         return false;
     };
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
+    let left = || deadline.checked_duration_since(Instant::now());
+    let Some(budget) = left() else { return false };
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, budget) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(timeout));
     let request = "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     let mut status = [0_u8; 12];
-    stream.write_all(request.as_bytes()).is_ok()
-        && stream.read_exact(&mut status).is_ok()
-        && &status == b"HTTP/1.1 200"
+    let mut filled = 0;
+    let _ = stream.set_write_timeout(left());
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    while filled < status.len() {
+        let Some(budget) = left() else { return false };
+        let _ = stream.set_read_timeout(Some(budget));
+        match stream.read(&mut status[filled..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => filled += n,
+        }
+    }
+    &status == b"HTTP/1.1 200"
 }
 
 /// Startup failures exit with the same code as an invalid configuration.

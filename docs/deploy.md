@@ -2,7 +2,9 @@
 
 A small VPS running Docker, a Cloudflare account (R2 and the CDN), and this repository's
 `deploy/` folder are enough. Nothing here has been run against a real R2 bucket yet:
-anything marked **unverified** is documentation from the vendors' docs, not from a run.
+anything marked **unverified** is documentation from the vendors' docs, not from a run. That includes
+Litestream 0.5's auto-detected settings for R2 (path-style addressing, payload signing, checksums): the docs say
+they are set for `*.r2.cloudflarestorage.com`, but no replica has been written to R2 yet.
 The restore drill is still not done (ADR 0002).
 
 ```
@@ -22,8 +24,12 @@ visitors → Cloudflare (cache, TLS) → VPS: app :8080 ── SQLite (WAL) ─�
 git clone https://github.com/simonpforster/poe-trade-tracker && cd poe-trade-tracker
 cp deploy/.env.prod.example deploy/.env.prod   # app settings
 cp deploy/.env.r2.example deploy/.env.r2       # R2 endpoint, bucket, token
-$EDITOR deploy/.env.prod deploy/.env.r2        # set APP_VERSION and TRADE_CONTACT at least
+$EDITOR deploy/.env.prod deploy/.env.r2        # APP_VERSION, TRADE_CONTACT, and a proxy profile (section 3)
 chmod 600 deploy/.env.r2
+# Confirm bucket, path and token before the first start (or when rebuilding, to see the old data is there).
+# A brand new replica errors or lists nothing; a rebuild must list files.
+docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod run --rm --no-deps \
+  --entrypoint litestream litestream ltx -config /etc/litestream.yml /app/data/poe-trade-tracker.db
 docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod up -d
 docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod ps
 ```
@@ -32,9 +38,12 @@ To save typing: `export COMPOSE_FILE=deploy/docker-compose.prod.yml COMPOSE_ENV_
 
 Start-up order is `restore` → `litestream` → `app`:
 
-- **restore** runs once. It fixes the volume's owner, then `litestream restore -if-db-not-exists
-  -if-replica-exists`: with no database file and a replica in R2, it rebuilds the file; otherwise it does nothing.
-  A new machine with the same `.env.r2` therefore comes up with the old data.
+- **restore** (`deploy/restore.sh`) runs on every `up`. It makes the volume writable for the app's user, then does
+  nothing if the database file exists. Otherwise it runs `litestream restore -if-replica-exists` into a temporary
+  file and moves it into place only on success, so a failed restore leaves no half-file. A new machine with the
+  same `.env.r2` therefore comes up with the old data. If no replica is found it logs a loud WARNING and the app starts
+  with an empty database, which Litestream then replicates: a typo in `R2_BUCKET` or `R2_REPLICA_PATH` looks the same,
+  so run the check below before the first start.
 - **litestream** replicates the WAL. On a first deployment the database doesn't exist yet and it waits for the app to create it.
 - **app** starts after Litestream. Compose stops it first on `down`, so Litestream is the last to touch the
   database and ships the final writes.
@@ -73,30 +82,42 @@ generation and needs free disk of up to the database's size, so do it only in a 
 
 - `APP_VERSION`: the release tag without the `v`, from the [releases page](https://github.com/simonpforster/poe-trade-tracker/releases).
 - `TRADE_CONTACT`: yours. The trade site's operator asks API clients to say who they are.
-- `CLIENT_IP_HEADER=CF-Connecting-IP` with `TRUSTED_PROXIES` set to Cloudflare's ranges: the per-IP registration
-  limits and the demand counts use the client address, and the app reads the header only from those addresses.
-  Cloudflare publishes the ranges at <https://www.cloudflare.com/ips/> (`/ips-v4`, `/ips-v6`). **Keep them
-  current:** they change rarely, but a missing range makes the app see Cloudflare's address instead of the visitor's
-  (everybody shares one per-IP limit). The file's copy is from 2026-12-22.
+- `CLIENT_IP_HEADER` and `TRUSTED_PROXIES`: the per-IP registration limits and the demand counts use the client
+  address, and the app reads the header only from the trusted addresses. The example ships two labelled profiles:
+  - **(a) cloudflared or a same-host reverse proxy (recommended).** `BIND_ADDRESS=127.0.0.1`, no inbound port
+    open, `TRUSTED_PROXIES=172.28.250.0/24` (the compose network, pinned in the compose file; the proxy reaches the
+    app through Docker, which shows the app the network's gateway address). Cloudflare puts `CF-Connecting-IP` on
+    the request at its edge and cloudflared and Caddy pass it through. **Unverified** on a real deployment: after
+    deploying, register from two networks and confirm they get separate limits; if they share one, the app is
+    seeing another address, so find it with `docker compose logs app` / `docker network inspect` and trust that.
+  - **(b) Cloudflare straight to the origin.** `BIND_ADDRESS=0.0.0.0`, `TRUSTED_PROXIES` = Cloudflare's ranges
+    (<https://www.cloudflare.com/ips/>, `/ips-v4`, `/ips-v6`; the example's copy is from 2026-12-22). **Keep them
+    current:** a missing range makes the app see Cloudflare's address instead of the visitor's (everybody shares one limit).
 - Job switches and intervals: `SCHEDULER_ENABLED`, `DEMAND_FLUSH_*`, `NO_RATES_FILL_*`, `LEAGUE_SYNC_*`. All on in the example.
-- **The shipped default fits only a setup where Cloudflare's addresses reach the app directly** (`BIND_ADDRESS=0.0.0.0`,
-  firewall limited to Cloudflare). With a reverse proxy or tunnel on the same host, the connection comes from that proxy
-  (the Docker bridge gateway, often `172.x.0.1`, or `127.0.0.1`), which isn't trusted, so `CF-Connecting-IP` is ignored
-  and every visitor shares one per-IP limit. Add the address the app sees to `TRUSTED_PROXIES` (check with the app's
-  debug logs or `docker network inspect`) and make sure the proxy passes `CF-Connecting-IP` through.
 
 ## 4. Cloudflare in front
 
-Proxy (orange cloud) the hostname to the VPS, then:
+Point the hostname at the VPS (a tunnel does this itself; otherwise proxy it with the orange cloud), then:
 
-- **TLS:** set the zone's mode to *Full (strict)* with an Origin CA certificate (or a Let's Encrypt one) on the origin.
-  The app speaks plain HTTP on 8080, so terminate TLS with a reverse proxy on the VPS (Caddy or nginx on
-  443 forwarding to `127.0.0.1:8080`), or use a Cloudflare Tunnel (`cloudflared`) and publish nothing.
-  *Flexible* mode sends visitors' traffic over the internet unencrypted; don't use it. Not covered here, **unverified** for this app.
-- **Origin locked to Cloudflare:** allow inbound 80/443 only from Cloudflare's ranges (the same list as
-  `TRUSTED_PROXIES`) in the VPS firewall or cloud security group, and 22 from your own address. With
-  a tunnel, close inbound ports completely. Without this, anyone can reach the origin directly, skip the cache
-  and forge `CF-Connecting-IP` through any proxy address that is not Cloudflare's.
+- **Recommended: a Cloudflare Tunnel (profile a).** Create the tunnel in the Zero Trust dashboard and point its
+  public hostname at `http://127.0.0.1:8080`; run `cloudflared` on the VPS (a systemd service or
+  `docker run --network host cloudflare/cloudflared tunnel run --token …`; the token is a secret, keep it out of
+  `deploy/.env.prod`). Cloudflare terminates TLS, the VPS opens no inbound port except SSH, and the origin can't be
+  reached or bypassed directly. Not run here, **unverified** for this app.
+- **TLS with profile (b):** set the zone's mode to *Full (strict)* with an Origin CA certificate (or a Let's Encrypt one)
+  on the origin. The app speaks plain HTTP on 8080, so put a reverse proxy (Caddy or nginx on 443) in front of it
+  on the VPS. *Flexible* mode sends visitors' traffic over the internet unencrypted; don't use it.
+- **Origin locked to Cloudflare (profile b):** allow inbound 443 only from Cloudflare's ranges (the same list as
+  `TRUSTED_PROXIES`), and 22 from your own address. **Docker-published ports bypass `ufw` and `firewalld`**:
+  use the cloud provider's security group, or the `DOCKER-USER` chain, which Docker evaluates first, for example
+  (for the published port, here 8080; the ACCEPTs go in after the DROP, so they sit above it; repeat the ACCEPT per
+  range, and use `ip6tables` for the IPv6 ranges):
+  ```bash
+  iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport 8080 -j DROP
+  iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdstport 8080 -s 173.245.48.0/20 -j ACCEPT
+  ```
+  Rules are lost on reboot unless persisted (`iptables-persistent`). Without the lock anyone can reach the origin
+  directly and skip the cache. **Unverified:** these rules were not run here.
 - **Cache rule for the API:** JSON without a file extension is not cached by default. Under *Caching → Cache Rules*, create a rule:
   - When: URI path *starts with* `/api/v1/` and request method *equals* `GET` (HEAD is fine too).
   - Then: *Eligible for cache*, **Edge TTL: use cache-control header if present, bypass cache if not**
@@ -128,6 +149,10 @@ Proxy (orange cloud) the hostname to the VPS, then:
 - Trade site 429s and `no_rates` snapshots in the app logs; both are warnings the app handles itself, but a
   steady stream means the limits or the rates source need attention.
 - A restart loop of `restore`/`litestream` after a config change: see logs.
+- **Free disk, with an alert** (a cron job and an email, or your provider's monitor). If R2 or the token is down,
+  Litestream can't ship and its local state and the WAL grow until the disk is full, which stops the app writing.
+- Docker's restart policy doesn't act on *unhealthy*: a hung app stays up until something restarts it
+  (`docker compose restart app`, or an external watchdog such as a systemd timer on `docker inspect` health).
 
 ### Disk
 
@@ -157,6 +182,8 @@ docker compose up -d              # also needed after any .env.prod change: rest
 
 Migrations are forward only: to go back, restore a backup (below), don't just run an older image.
 Updating Litestream means changing the tag and digest in `deploy/docker-compose.prod.yml` in a commit.
+Dependabot's docker ecosystem is set up for `/deploy`, but whether it reads `docker-compose.prod.yml` (it
+looks for `docker-compose*.yml`) is **unverified**: if no pull request ever appears, bump the pin by hand.
 
 ### Backup and restore
 
@@ -180,12 +207,14 @@ docker compose run --rm --no-deps --entrypoint sh restore -c 'rm -rf /app/data/p
 docker compose up -d
 ```
 
-**Restore to a point in time** (before a mistake), into a scratch file to inspect first. Litestream keeps only
-24 h by default (`snapshot.retention`), so a mistake has to be found within a day, or the retention raised in `litestream.yml`:
+**Restore to a point in time** (before a mistake), into a scratch file in the current directory to inspect first
+(a `--rm` container's own `/tmp` would vanish). Litestream keeps only 24 h by default (`snapshot.retention`), so
+a mistake has to be found within a day, or the retention raised in `litestream.yml`:
 
 ```bash
-docker compose run --rm --no-deps --entrypoint litestream litestream restore \
-  -config /etc/litestream.yml -timestamp 2026-12-22T10:00:00Z -o /tmp/point.db /app/data/poe-trade-tracker.db
+docker compose run --rm --no-deps --user "$(id -u):$(id -g)" -v "$PWD:/out" --entrypoint litestream litestream restore \
+  -config /etc/litestream.yml -timestamp 2026-12-22T10:00:00Z -o /out/point.db /app/data/poe-trade-tracker.db
+sqlite3 point.db 'PRAGMA integrity_check'   # inspect, then: rm point.db  (it holds seller names)
 ```
 
 Restored data stops at the last sync before the loss, seconds in normal operation. The scheduler's next snapshots continue the series; the lost ones are gaps.

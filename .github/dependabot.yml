@@ -21,6 +21,15 @@ updates:
     patterns: ["*"]
     multi-ecosystem-group: toolchain
 
+  # The Litestream image pin in the production compose file (digest and tag).
+  - package-ecosystem: docker
+    directory: /deploy
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+      include: scope
+
   - package-ecosystem: cargo
     directory: /
     schedule:
