@@ -55,7 +55,9 @@ pub struct App {
 impl App {
     pub async fn shutdown(self) {
         drop(self.stop);
-        let _ = self.refresher.await;
+        if let Err(error) = self.refresher.await {
+            tracing::error!(%error, "the rate refresher ended abnormally");
+        }
     }
 }
 
@@ -69,7 +71,7 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, RateError>
     // Four missed refreshes in a row and the rates are treated as unknown.
     let cache = Arc::new(CachedRateSource::new(
         Arc::new(scout),
-        config.rates_refresh * 4,
+        config.rates_refresh.saturating_mul(4),
     ));
     let (stop, stop_rx) = watch::channel(());
     let refresher = tokio::spawn({

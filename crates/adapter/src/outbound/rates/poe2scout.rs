@@ -1,9 +1,6 @@
-//! `PoE2` Scout client (<https://api.poe2scout.com>, spec at `/openapi/v1.json`).
-//!
-//! It serves both games: the API realm is `poe2` for `PoE2` and `pc` for `PoE1` on PC.
-//! Prices are in the league's base currency (exalted, or chaos on `PoE1`).
-
-use std::time::{Duration, SystemTime};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -16,16 +13,23 @@ use poe_trade_tracker_domain::{CurrencyId, RateTable, Realm};
 
 use super::http::Fetcher;
 
-/// Stays inside the 2 requests a second the API allows.
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
-/// A league the source stopped updating must not set rates (an ended or unlisted one).
+/// Under the 2 requests a second the API allows, with room for other users of the IP.
+const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(600);
+/// A currency the source stopped updating must not set rates (an ended or unlisted league).
 const MAX_DATA_AGE: Duration = Duration::from_hours(72);
 /// Points are hourly, so a point much older than this means a gap in the data.
 const MAX_HISTORY_GAP: Duration = Duration::from_hours(6);
 const MAX_PAGES: u32 = 10;
+/// How long a league's currency ids are reused by `at` before the listing is fetched again.
+const ITEM_IDS_TTL: Duration = Duration::from_hours(1);
 
+type ItemIds = Arc<HashMap<CurrencyId, u32>>;
+
+/// `current` and `at` share one request spacing. `at` reuses the item ids that `current`
+/// (the refresher) saw, so a backfill doesn't refetch the listing for every snapshot.
 pub struct Poe2ScoutClient {
     fetcher: Fetcher,
+    item_ids: Mutex<HashMap<(Realm, String), (Instant, ItemIds)>>,
 }
 
 impl Poe2ScoutClient {
@@ -42,10 +46,11 @@ impl Poe2ScoutClient {
     pub fn with_interval(base_url: &str, min_interval: Duration) -> Result<Self, RateError> {
         Ok(Self {
             fetcher: Fetcher::new(base_url, min_interval)?,
+            item_ids: Mutex::new(HashMap::new()),
         })
     }
 
-    async fn currencies(&self, realm: Realm, league: &str) -> Result<Vec<CurrencyDto>, RateError> {
+    async fn listing(&self, realm: Realm, league: &str) -> Result<Vec<CurrencyDto>, RateError> {
         let mut all = Vec::new();
         for page in 1..=MAX_PAGES {
             let page_number = page.to_string();
@@ -68,6 +73,12 @@ impl Poe2ScoutClient {
                     ],
                 )
                 .await?;
+            if body.pages > MAX_PAGES {
+                return Err(RateError::InvalidResponse(format!(
+                    "{} pages of currencies, more than the {MAX_PAGES} read",
+                    body.pages
+                )));
+            }
             // One malformed currency must not cost the league its rates.
             all.extend(
                 body.items
@@ -78,7 +89,39 @@ impl Poe2ScoutClient {
                 break;
             }
         }
+        self.remember_ids(realm, league, &all);
         Ok(all)
+    }
+
+    fn ids_guard(&self) -> std::sync::MutexGuard<'_, HashMap<(Realm, String), (Instant, ItemIds)>> {
+        self.item_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn remember_ids(&self, realm: Realm, league: &str, listing: &[CurrencyDto]) {
+        let ids: HashMap<_, _> = listing
+            .iter()
+            .filter_map(|c| Some((CurrencyId::new(c.api_id.as_deref()?)?, c.item_id)))
+            .collect();
+        self.ids_guard()
+            .insert((realm, league.to_string()), (Instant::now(), Arc::new(ids)));
+    }
+
+    async fn item_ids(&self, realm: Realm, league: &str) -> Result<ItemIds, RateError> {
+        let known = self
+            .ids_guard()
+            .get(&(realm, league.to_string()))
+            .filter(|(at, _)| at.elapsed() < ITEM_IDS_TTL)
+            .map(|(_, ids)| Arc::clone(ids));
+        if let Some(ids) = known {
+            return Ok(ids);
+        }
+        self.listing(realm, league).await?;
+        Ok(self
+            .ids_guard()
+            .get(&(realm, league.to_string()))
+            .map_or_else(ItemIds::default, |(_, ids)| Arc::clone(ids)))
     }
 }
 
@@ -92,32 +135,29 @@ fn api_realm(realm: Realm) -> &'static str {
 #[async_trait]
 impl RateSource for Poe2ScoutClient {
     async fn current(&self, realm: Realm, league: &str) -> Result<RateTable, RateError> {
-        let currencies = self.currencies(realm, league).await?;
-        let divine_updated = currencies
+        let listing = self.listing(realm, league).await?;
+        let now = SystemTime::now();
+        let is_divine =
+            |c: &CurrencyDto| c.api_id.as_deref() == Some(CurrencyId::divine().as_str());
+
+        let divine = listing
             .iter()
-            .filter(|c| c.api_id.as_deref() == Some(CurrencyId::divine().as_str()))
-            .flat_map(|c| c.price_logs.iter().flatten())
-            .filter_map(|log| parse_time(&log.time))
-            .max();
-        match divine_updated {
-            Some(t) if t + MAX_DATA_AGE >= SystemTime::now() => {}
-            Some(t) => {
-                return Err(RateError::Stale(format!(
-                    "{league}: newest divine price is from {}",
-                    OffsetDateTime::from(t)
-                )));
-            }
-            None => {
-                return Err(RateError::Stale(format!(
-                    "{league}: no recent divine price"
-                )));
-            }
+            .find(|c| is_divine(c))
+            .ok_or_else(|| RateError::InvalidResponse("no divine in the currency list".into()))?;
+        if divine.price_logs.is_none() {
+            return Err(RateError::InvalidResponse("PriceLogs is null".into()));
         }
-        let base = realm.base_currency();
+        if !divine.updated_within(MAX_DATA_AGE, now) {
+            return Err(RateError::Stale(format!(
+                "{league}: no divine price in the last {MAX_DATA_AGE:?}"
+            )));
+        }
+        // A currency whose own prices stopped is left out rather than trusted.
         RateTable::new(
-            &base,
-            currencies
-                .into_iter()
+            &realm.base_currency(),
+            listing
+                .iter()
+                .filter(|c| c.updated_within(MAX_DATA_AGE, now))
                 .filter_map(|c| Some((CurrencyId::new(c.api_id.as_deref()?)?, c.current_price?))),
         )
         .ok_or_else(|| RateError::InvalidResponse("no divine rate in the currency list".into()))
@@ -131,7 +171,7 @@ impl RateSource for Poe2ScoutClient {
         time: SystemTime,
     ) -> Result<Option<RateTable>, RateError> {
         let base = realm.base_currency();
-        let listing = self.currencies(realm, league).await?;
+        let ids = self.item_ids(realm, league).await?;
         let end_time = OffsetDateTime::from(time)
             .format(&Rfc3339)
             .map_err(|e| RateError::Unavailable(e.to_string()))?;
@@ -145,10 +185,7 @@ impl RateSource for Poe2ScoutClient {
 
         let mut rates = Vec::new();
         for currency in wanted {
-            let Some(item) = listing
-                .iter()
-                .find(|c| c.api_id.as_deref() == Some(currency.as_str()))
-            else {
+            let Some(item_id) = ids.get(&currency) else {
                 continue;
             };
             let history: HistoryPage = self
@@ -159,7 +196,7 @@ impl RateSource for Poe2ScoutClient {
                         "Leagues",
                         league,
                         "Items",
-                        &item.item_id.to_string(),
+                        &item_id.to_string(),
                         "History",
                     ],
                     &[
@@ -169,11 +206,15 @@ impl RateSource for Poe2ScoutClient {
                     ],
                 )
                 .await?;
-            let near = history.price_history.first().filter(|p| {
-                parse_time(&p.time).is_some_and(|t| t + MAX_HISTORY_GAP >= time && t <= time)
-            });
-            if let Some(point) = near {
-                rates.push((currency, point.price));
+            let near = history
+                .price_history
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|p| serde_json::from_value::<HistoryPoint>(p).ok())
+                .find_map(|p| Some((p.price, parse_time(&p.time)?)))
+                .filter(|(_, t)| *t <= time && *t + MAX_HISTORY_GAP >= time);
+            if let Some((price, _)) = near {
+                rates.push((currency, price));
             }
         }
         Ok(RateTable::new(&base, rates))
@@ -207,7 +248,19 @@ struct CurrencyDto {
     current_price: Option<f64>,
     /// Entries are `null` in leagues the source no longer updates.
     #[serde(default)]
-    price_logs: Vec<Option<PriceLog>>,
+    price_logs: Option<Vec<Option<PriceLog>>>,
+}
+
+impl CurrencyDto {
+    fn updated_within(&self, age: Duration, now: SystemTime) -> bool {
+        self.price_logs
+            .iter()
+            .flatten()
+            .flatten()
+            .filter_map(|log| parse_time(&log.time))
+            .max()
+            .is_some_and(|t| t + age >= now)
+    }
 }
 
 #[derive(Deserialize)]
@@ -219,7 +272,9 @@ struct PriceLog {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct HistoryPage {
-    price_history: Vec<HistoryPoint>,
+    /// Points are parsed one by one, so a bad one doesn't hide the rest.
+    #[serde(default)]
+    price_history: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Deserialize)]

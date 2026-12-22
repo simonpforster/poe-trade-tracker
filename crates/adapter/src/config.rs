@@ -12,6 +12,9 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("RATES_REFRESH_SECS", "900"),
 ];
 
+/// A day: longer would leave rates stale, and keeps the cache's max age from overflowing.
+const MAX_REFRESH_SECS: u64 = 86_400;
+
 fn default_of(name: &str) -> &'static str {
     SETTINGS
         .iter()
@@ -89,14 +92,22 @@ impl AppConfig {
         }
 
         let scout_url = value("POE2SCOUT_URL");
-        if reqwest::Url::parse(scout_url.trim()).is_err() {
-            problems.push(format!("POE2SCOUT_URL must be a URL, got {scout_url:?}"));
+        let scout_ok = reqwest::Url::parse(scout_url.trim())
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && !u.cannot_be_a_base());
+        if !scout_ok {
+            problems.push(format!(
+                "POE2SCOUT_URL must be an http or https URL, got {scout_url:?}"
+            ));
         }
         let refresh = value("RATES_REFRESH_SECS");
-        let refresh = refresh.trim().parse::<u64>().ok().filter(|s| *s > 0);
+        let refresh = refresh
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|s| (1..=MAX_REFRESH_SECS).contains(s));
         if refresh.is_none() {
             problems.push(format!(
-                "RATES_REFRESH_SECS must be a positive number of seconds, got {:?}",
+                "RATES_REFRESH_SECS must be from 1 to {MAX_REFRESH_SECS} seconds, got {:?}",
                 value("RATES_REFRESH_SECS")
             ));
         }
@@ -182,6 +193,21 @@ mod tests {
         .unwrap();
         assert_eq!(config.bind.to_string(), "0.0.0.0:9000");
         assert_eq!(config.database_path, AppConfig::default().database_path);
+    }
+
+    #[test]
+    fn rates_settings_are_checked() {
+        for (name, value) in [
+            ("POE2SCOUT_URL", "ftp://example.test"),
+            ("POE2SCOUT_URL", "mailto:a@b.test"),
+            ("RATES_REFRESH_SECS", "86401"),
+            ("RATES_REFRESH_SECS", "18446744073709551615"),
+        ] {
+            let err = AppConfig::from_lookup(lookup(&[(name, value)])).unwrap_err();
+            assert!(err.to_string().contains(name), "{name}={value}");
+        }
+        let ok = AppConfig::from_lookup(lookup(&[("RATES_REFRESH_SECS", "86400")])).unwrap();
+        assert_eq!(ok.rates_refresh, Duration::from_hours(24));
     }
 
     #[test]

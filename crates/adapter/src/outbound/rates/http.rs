@@ -1,26 +1,34 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use reqwest::Url;
+use reqwest::{StatusCode, Url, header::RETRY_AFTER};
 use serde::de::DeserializeOwned;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use poe_trade_tracker_application::port::rate_source::RateError;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const USER_AGENT: &str = concat!("poe-trade-tracker/", env!("CARGO_PKG_VERSION"));
+/// Used when a 429 carries no usable `Retry-After`.
+const DEFAULT_BACKOFF: Duration = Duration::from_secs(10);
+const MAX_BACKOFF: Duration = Duration::from_mins(1);
 
-/// A JSON GET client that keeps `min_interval` between its requests.
+/// A JSON GET client that keeps `min_interval` between its requests, and
+/// holds off entirely after a 429.
 pub struct Fetcher {
     http: reqwest::Client,
     base: Url,
     min_interval: Duration,
-    last_request: Mutex<Option<Instant>>,
+    /// The earliest moment the next request may start.
+    next_allowed: Mutex<Instant>,
 }
 
 impl Fetcher {
     pub fn new(base_url: &str, min_interval: Duration) -> Result<Self, RateError> {
         let base = Url::parse(base_url)
-            .map_err(|e| RateError::Unavailable(format!("bad base URL {base_url:?}: {e}")))?;
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https") && !u.cannot_be_a_base())
+            .ok_or_else(|| RateError::Unavailable(format!("bad base URL {base_url:?}")))?;
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(REQUEST_TIMEOUT)
@@ -30,11 +38,12 @@ impl Fetcher {
             http,
             base,
             min_interval,
-            last_request: Mutex::new(None),
+            next_allowed: Mutex::new(Instant::now()),
         })
     }
 
-    /// `segments` are percent-encoded one by one, so league names are safe.
+    /// `segments` are percent-encoded one by one. A 400 or 404 is an unknown
+    /// league (the API answers 400 for one), a 429 pauses all requests.
     pub async fn get<T: DeserializeOwned>(
         &self,
         segments: &[&str],
@@ -53,7 +62,7 @@ impl Fetcher {
             .extend(segments);
         url.query_pairs_mut().extend_pairs(query);
 
-        self.space_out().await;
+        self.wait_turn().await;
         let response = self
             .http
             .get(url.clone())
@@ -61,6 +70,27 @@ impl Fetcher {
             .await
             .map_err(|e| RateError::Unavailable(e.to_string()))?;
         let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let pause = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map_or(DEFAULT_BACKOFF, Duration::from_secs)
+                .min(MAX_BACKOFF);
+            let mut next = self.next_allowed.lock().await;
+            *next = (*next).max(Instant::now() + pause);
+            return Err(RateError::Unavailable(format!(
+                "{} returned 429, pausing {pause:?}",
+                url.path()
+            )));
+        }
+        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND) {
+            return Err(RateError::UnknownLeague(format!(
+                "{} returned {status}",
+                url.path()
+            )));
+        }
         if !status.is_success() {
             return Err(RateError::Unavailable(format!(
                 "{} returned {status}",
@@ -73,14 +103,10 @@ impl Fetcher {
             .map_err(|e| RateError::InvalidResponse(e.to_string()))
     }
 
-    async fn space_out(&self) {
-        let mut last = self.last_request.lock().await;
-        if let Some(at) = *last {
-            let wait = self.min_interval.saturating_sub(at.elapsed());
-            if !wait.is_zero() {
-                tokio::time::sleep(wait).await;
-            }
-        }
-        *last = Some(Instant::now());
+    /// Callers take turns: each waits until the previous one's slot has passed.
+    async fn wait_turn(&self) {
+        let mut next = self.next_allowed.lock().await;
+        tokio::time::sleep_until(*next).await;
+        *next = Instant::now() + self.min_interval;
     }
 }

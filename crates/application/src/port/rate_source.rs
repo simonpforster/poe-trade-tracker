@@ -11,6 +11,8 @@ pub enum RateError {
     Unavailable(String),
     /// The source answered with something we can't read.
     InvalidResponse(String),
+    /// The source doesn't know the league (HTTP 400 or 404), which retrying won't fix.
+    UnknownLeague(String),
     /// The source answered, but its newest data is too old to freeze onto a snapshot.
     Stale(String),
 }
@@ -20,6 +22,7 @@ impl fmt::Display for RateError {
         match self {
             Self::Unavailable(m) => write!(f, "rate source unavailable: {m}"),
             Self::InvalidResponse(m) => write!(f, "rate source sent an unreadable response: {m}"),
+            Self::UnknownLeague(m) => write!(f, "rate source doesn't know the league: {m}"),
             Self::Stale(m) => write!(f, "rate source data is stale: {m}"),
         }
     }
