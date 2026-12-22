@@ -15,6 +15,34 @@ pub(super) struct SearchResult {
     pub(super) result: Vec<String>,
 }
 
+/// `GET /api/trade*/data/leagues`: `{result: [{id, realm, text}]}`, with `PoE1`'s entries
+/// repeated once per platform.
+#[derive(Deserialize)]
+pub(super) struct LeaguesResult {
+    #[serde(default)]
+    result: Vec<LeagueEntry>,
+}
+
+#[derive(Deserialize)]
+struct LeagueEntry {
+    id: String,
+    realm: Option<String>,
+}
+
+impl LeaguesResult {
+    /// League ids once each, in the site's order, for the PC platform: the console
+    /// copies of a league carry the same name.
+    pub(super) fn names(self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.result
+            .into_iter()
+            .filter(|l| !matches!(l.realm.as_deref(), Some("xbox" | "sony")))
+            .map(|l| l.id)
+            .filter(|id| seen.insert(id.clone()))
+            .collect()
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct FetchResult {
     /// `null` for listings removed since the search. Each is parsed on its

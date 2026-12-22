@@ -3,7 +3,7 @@
 use sqlx::SqlitePool;
 
 use super::search_repo::{NEXT_DUE_SQL, browse_sql};
-use super::snapshot_repo::{HISTORY_SQL, latest_sql};
+use super::snapshot_repo::{HISTORY_SQL, UNPRICED_SQL, latest_sql};
 use crate::connect_database;
 use poe_trade_tracker_application::port::search_repo::BrowseSort;
 
@@ -103,4 +103,11 @@ async fn the_database_frees_pages_in_steps() {
         .await
         .unwrap();
     assert_eq!(mode, 2, "incremental");
+}
+
+#[tokio::test]
+async fn the_fill_query_uses_the_no_rates_index() {
+    let (pool, _dir) = pool().await;
+    let plan = plan(&pool, UNPRICED_SQL, 2).await;
+    assert!(plan.contains("USING INDEX snapshots_no_rates"), "{plan}");
 }

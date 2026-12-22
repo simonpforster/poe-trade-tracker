@@ -10,9 +10,12 @@ use async_trait::async_trait;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::Instant;
 
+use poe_trade_tracker_application::port::budget::TradeBudget;
+use poe_trade_tracker_application::port::league_source::TradeLeagues;
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority, TradeSearch,
 };
+use poe_trade_tracker_domain::realm::Realm;
 use poe_trade_tracker_domain::search::Search;
 
 use super::limits::LimitState;
@@ -31,10 +34,31 @@ const STATS_EVERY: Duration = Duration::from_secs(60);
 
 type Reply = Result<SearchListings, TradeError>;
 
+/// What the queue sends: a search, or a realm's league list.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Request {
+    Search(Search),
+    Leagues(Realm),
+}
+
+#[derive(Debug, Clone)]
+enum Found {
+    Listings(SearchListings),
+    Leagues(Vec<String>),
+}
+
+type Answer = Result<Found, TradeError>;
+
 /// What the queue sends: the trade client, or a stand-in in tests.
 #[async_trait]
 pub trait Upstream: Send + Sync + 'static {
     async fn run(&self, request: &Search) -> Reply;
+    /// The site's league list for a realm.
+    async fn leagues(&self, _realm: Realm) -> Result<Vec<String>, TradeError> {
+        Err(TradeError::Unavailable(
+            "league lists aren't supported".into(),
+        ))
+    }
     /// The fullest rate-limit window, for logs.
     fn limit_state(&self) -> Option<LimitState>;
     /// Searches an hour the site's limits sustain, once the margin is kept free.
@@ -67,7 +91,7 @@ impl Lane {
 }
 
 struct Pending {
-    waiters: Vec<oneshot::Sender<Reply>>,
+    waiters: Vec<oneshot::Sender<Answer>>,
     queued_at: Instant,
     lane: Lane,
 }
@@ -75,10 +99,10 @@ struct Pending {
 #[derive(Default)]
 struct State {
     /// Requests not yet taken by the worker, oldest first.
-    interactive: VecDeque<Search>,
-    background: VecDeque<Search>,
+    interactive: VecDeque<Request>,
+    background: VecDeque<Request>,
     /// Every request waiting or running, with who waits for it.
-    pending: HashMap<Search, Pending>,
+    pending: HashMap<Request, Pending>,
     paused_until: Option<Instant>,
     waited_ms: Vec<u64>,
     stopped: bool,
@@ -179,7 +203,7 @@ impl<U: Upstream> QueuedTradeSearch<U> {
         let _ = self.stop.send(true);
     }
 
-    async fn submit(&self, request: Search, priority: TradePriority) -> Reply {
+    async fn submit(&self, request: Request, priority: TradePriority) -> Answer {
         let shared = &self.shared;
         let lane = Lane::of(priority);
         let stopped = || Err(TradeError::Unavailable("trade queue stopped".into()));
@@ -255,7 +279,7 @@ fn millis(d: Duration) -> u64 {
 }
 
 /// The next request that someone still waits for, interactive ones first.
-async fn take<U: Upstream>(shared: &Shared<U>) -> (Search, Lane) {
+async fn take<U: Upstream>(shared: &Shared<U>) -> (Request, Lane) {
     loop {
         {
             let mut state = shared.state();
@@ -308,7 +332,7 @@ async fn supervise<U: Upstream>(shared: Arc<Shared<U>>, mut stop: watch::Receive
     }
 }
 
-fn nobody_waits<U>(shared: &Shared<U>, request: &Search) -> bool {
+fn nobody_waits<U>(shared: &Shared<U>, request: &Request) -> bool {
     shared
         .state()
         .pending
@@ -381,10 +405,13 @@ fn report<U>(shared: &Shared<U>) {
 
 /// Run one request, waiting out rate limits.
 /// `None` when nobody waits for it any more.
-async fn send<U: Upstream>(shared: &Shared<U>, request: &Search, lane: Lane) -> Option<Reply> {
+async fn send<U: Upstream>(shared: &Shared<U>, request: &Request, lane: Lane) -> Option<Answer> {
     let mut holds = 0;
     loop {
-        let reply = shared.upstream.run(request).await;
+        let reply = match request {
+            Request::Search(search) => shared.upstream.run(search).await.map(Found::Listings),
+            Request::Leagues(realm) => shared.upstream.leagues(*realm).await.map(Found::Leagues),
+        };
         if nobody_waits(shared, request) {
             return None;
         }
@@ -424,7 +451,33 @@ impl<U: Upstream> TradeSearch for QueuedTradeSearch<U> {
         search: &Search,
         priority: TradePriority,
     ) -> Result<SearchListings, TradeError> {
-        self.submit(search.clone(), priority).await
+        match self
+            .submit(Request::Search(search.clone()), priority)
+            .await?
+        {
+            Found::Listings(listings) => Ok(listings),
+            Found::Leagues(_) => Err(TradeError::InvalidResponse("unexpected answer".into())),
+        }
+    }
+}
+
+#[async_trait]
+impl<U: Upstream> TradeLeagues for QueuedTradeSearch<U> {
+    /// Always the background lane: the list is never urgent.
+    async fn leagues(&self, realm: Realm) -> Result<Vec<String>, TradeError> {
+        match self
+            .submit(Request::Leagues(realm), TradePriority::Background)
+            .await?
+        {
+            Found::Leagues(names) => Ok(names),
+            Found::Listings(_) => Err(TradeError::InvalidResponse("unexpected answer".into())),
+        }
+    }
+}
+
+impl<U: Upstream> TradeBudget for QueuedTradeSearch<U> {
+    fn sustained_searches_per_hour(&self) -> Option<f64> {
+        Self::sustained_searches_per_hour(self)
     }
 }
 

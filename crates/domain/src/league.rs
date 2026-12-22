@@ -28,6 +28,17 @@ impl League {
         Ok(Self(name.to_string()))
     }
 
+    /// Standard and Hardcore and their variants never end (ADR 0001).
+    #[must_use]
+    pub fn is_permanent(&self) -> bool {
+        let name = self.0.to_lowercase();
+        name.contains("standard")
+            || matches!(
+                name.as_str(),
+                "hardcore" | "hc" | "ssf hardcore" | "hardcore ssf" | "hc ssf" | "ssf hc"
+            )
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -43,6 +54,16 @@ impl fmt::Display for League {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_and_hardcore_are_permanent() {
+        for name in ["Standard", "Hardcore", "SSF Standard", "Hardcore SSF"] {
+            assert!(League::new(name).unwrap().is_permanent(), "{name}");
+        }
+        for name in ["Fate of the Vaal", "Hardcore Fate of the Vaal"] {
+            assert!(!League::new(name).unwrap().is_permanent(), "{name}");
+        }
+    }
 
     #[test]
     fn names_are_trimmed_and_bounded() {

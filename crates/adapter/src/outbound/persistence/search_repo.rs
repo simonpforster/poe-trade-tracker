@@ -110,6 +110,8 @@ impl SearchRow {
             state: record.state,
             interval_s: record.interval_s,
             next_due: record.next_due,
+            last_view: record.last_view,
+            demand_score: record.demand_score,
         })
     }
 }
@@ -278,6 +280,16 @@ impl SearchRepository for SqliteSearchRepository {
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| db_err(&e))?;
+                // A view wakes a dormant search; it is due at once, at the slowest tier.
+                sqlx::query(
+                    "UPDATE searches SET state = 'active', next_due = ?, interval_s = 86400
+                     WHERE id = ? AND state = 'dormant'",
+                )
+                .bind(now)
+                .bind(d.search.0)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| db_err(&e))?;
             }
         }
         // Also the searches nobody viewed today, whose old days leave the window.
@@ -296,5 +308,35 @@ impl SearchRepository for SqliteSearchRepository {
             .await
             .map_err(|e| db_err(&e))?;
         tx.commit().await.map_err(|e| db_err(&e))
+    }
+
+    async fn active_scores(&self) -> Result<Vec<i64>, RepoError> {
+        sqlx::query_scalar("SELECT demand_score FROM searches WHERE state IN ('pending', 'active')")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| db_err(&e))
+    }
+
+    async fn defer(&self, id: SearchId, next_due: i64) -> Result<(), RepoError> {
+        sqlx::query(
+            "UPDATE searches SET next_due = ? WHERE id = ? AND state IN ('pending', 'active')",
+        )
+        .bind(next_due)
+        .bind(id.0)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| db_err(&e))?;
+        Ok(())
+    }
+
+    async fn set_dormant(&self, id: SearchId) -> Result<(), RepoError> {
+        sqlx::query(
+            "UPDATE searches SET state = 'dormant' WHERE id = ? AND state IN ('pending', 'active')",
+        )
+        .bind(id.0)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| db_err(&e))?;
+        Ok(())
     }
 }

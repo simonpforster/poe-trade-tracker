@@ -294,6 +294,8 @@ mod tests {
             state: SearchState::Pending,
             interval_s: 900,
             next_due: NOW,
+            last_view: NOW,
+            demand_score: 0,
         }
     }
 

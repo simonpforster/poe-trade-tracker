@@ -30,9 +30,9 @@ mod limits;
 mod listings;
 mod queue;
 
-use codec::{encode_component, fetch_path, search_body, search_path};
+use codec::{encode_component, fetch_path, leagues_path, search_body, search_path};
 use limits::{DEFAULT_RETRY, RateLimiter};
-use listings::{FetchResult, SearchResult};
+use listings::{FetchResult, LeaguesResult, SearchResult};
 pub use queue::QueuedTradeSearch;
 use queue::Upstream;
 
@@ -61,6 +61,8 @@ const RETRY_BACKOFFS: [Duration; 2] = [Duration::from_secs(2), Duration::from_se
 enum Endpoint {
     Search(Realm),
     Fetch(Realm),
+    /// Static data such as the league list.
+    Data(Realm),
 }
 
 pub struct PoeTradeClient {
@@ -251,6 +253,15 @@ impl PoeTradeClient {
 impl Upstream for PoeTradeClient {
     async fn run(&self, search: &Search) -> Result<SearchListings, TradeError> {
         self.listings(search, TradePriority::Background).await
+    }
+
+    async fn leagues(&self, realm: Realm) -> Result<Vec<String>, TradeError> {
+        let url = format!("{}{}", self.base_url, leagues_path(realm));
+        let response = self
+            .send(Endpoint::Data(realm), self.http.get(&url))
+            .await?;
+        let body: LeaguesResult = json_body(response).await?;
+        Ok(body.names())
     }
 
     fn sustained_searches_per_hour(&self) -> Option<f64> {

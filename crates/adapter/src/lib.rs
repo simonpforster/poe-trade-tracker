@@ -1,3 +1,4 @@
+pub mod background;
 pub mod config;
 pub mod inbound;
 pub mod outbound;
@@ -22,13 +23,19 @@ use outbound::persistence::{
 };
 use outbound::rates::{CachedRateSource, Poe2ScoutClient};
 use outbound::trade::{PoeTradeClient, QueuedTradeSearch};
-use poe_trade_tracker_application::port::clock::SystemClock;
+use poe_trade_tracker_application::port::clock::{Clock, SystemClock};
+use poe_trade_tracker_application::port::demand::DemandRecorder;
 use poe_trade_tracker_application::port::league_repo::LeagueRepository;
+use poe_trade_tracker_application::port::league_source::{CurrentLeagues, TradeLeagues};
 use poe_trade_tracker_application::port::rate_source::{RateError, RateSource};
 use poe_trade_tracker_application::port::search_repo::SearchRepository;
 use poe_trade_tracker_application::port::snapshot_repo::SnapshotRepository;
 use poe_trade_tracker_application::port::trade_search::TradeError;
+use poe_trade_tracker_application::usecase::demand::{DemandCounter, DemandFlush};
+use poe_trade_tracker_application::usecase::fill::{FillConfig, NoRatesFill};
+use poe_trade_tracker_application::usecase::league_sync::LeagueSync;
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricingService};
+use poe_trade_tracker_application::usecase::scheduler::Scheduler;
 
 /// Open the `SQLite` database (creating it if missing) and run migrations.
 ///
@@ -82,8 +89,11 @@ pub struct App {
     pub leagues: Arc<dyn LeagueRepository>,
     /// Price one search and store the snapshot; the scheduler's entry point.
     pub pricing: Arc<dyn PriceSearch>,
+    /// Where views are noted; the demand flush job writes them out in batches.
+    pub demand: Arc<dyn DemandRecorder>,
     stop: watch::Sender<()>,
     refresher: JoinHandle<()>,
+    jobs: Vec<JoinHandle<()>>,
 }
 
 impl App {
@@ -92,6 +102,11 @@ impl App {
         drop(self.stop);
         if let Err(error) = self.refresher.await {
             tracing::error!(%error, "the rate refresher ended abnormally");
+        }
+        for job in self.jobs {
+            if let Err(error) = job.await {
+                tracing::error!(%error, "a background job ended abnormally");
+            }
         }
     }
 }
@@ -113,7 +128,7 @@ pub enum BuildError {
 /// Returns the error when the rate source's or the trade site's client can't
 /// be built.
 pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError> {
-    let scout = Poe2ScoutClient::new(&config.poe2scout_url)?;
+    let scout = Arc::new(Poe2ScoutClient::new(&config.poe2scout_url)?);
     let trade = Arc::new(QueuedTradeSearch::new(
         PoeTradeClient::new(
             &config.trade.url,
@@ -125,7 +140,7 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
     ));
     // Four missed refreshes in a row and the rates are treated as unknown.
     let cache = Arc::new(CachedRateSource::new(
-        Arc::new(scout),
+        scout.clone(),
         config.rates_refresh.saturating_mul(4),
     ));
     let (stop, stop_rx) = watch::channel(());
@@ -145,6 +160,24 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
         Arc::new(SystemClock),
     ));
 
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let demand = Arc::new(DemandCounter::new(clock.clone()));
+    let jobs = spawn_jobs(
+        config,
+        &Services {
+            searches: searches.clone(),
+            snapshots: snapshots.clone(),
+            leagues: leagues.clone(),
+            pricing: pricing.clone(),
+            trade: trade.clone(),
+            rates: cache.clone(),
+            scout,
+            demand: demand.clone(),
+            clock,
+        },
+        &stop,
+    );
+
     let router = inbound::http::router(pool)
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
@@ -157,7 +190,85 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
         snapshots,
         leagues,
         pricing,
+        demand,
         stop,
         refresher,
+        jobs,
     })
+}
+
+struct Services {
+    searches: Arc<dyn SearchRepository>,
+    snapshots: Arc<dyn SnapshotRepository>,
+    leagues: Arc<dyn LeagueRepository>,
+    pricing: Arc<dyn PriceSearch>,
+    trade: Arc<QueuedTradeSearch>,
+    rates: Arc<dyn RateSource>,
+    scout: Arc<Poe2ScoutClient>,
+    demand: Arc<DemandCounter>,
+    clock: Arc<dyn Clock>,
+}
+
+/// Start the jobs the configuration enables; they stop when `stop` is dropped.
+fn spawn_jobs(config: &AppConfig, s: &Services, stop: &watch::Sender<()>) -> Vec<JoinHandle<()>> {
+    let jobs = &config.jobs;
+    let mut handles = Vec::new();
+    if jobs.scheduler {
+        let scheduler = Arc::new(Scheduler::new(
+            s.searches.clone(),
+            s.pricing.clone(),
+            s.trade.clone(),
+            s.clock.clone(),
+        ));
+        handles.push(tokio::spawn(background::run_scheduler(
+            scheduler,
+            stop.subscribe(),
+        )));
+    }
+    if let Some(every) = jobs.demand_flush {
+        let flush = Arc::new(DemandFlush::new(
+            s.demand.clone(),
+            s.searches.clone(),
+            s.clock.clone(),
+        ));
+        handles.push(tokio::spawn(background::run_demand_flush(
+            flush,
+            every,
+            stop.subscribe(),
+        )));
+    }
+    if let Some(job) = jobs.no_rates_fill {
+        let fill = Arc::new(NoRatesFill::new(
+            s.snapshots.clone(),
+            s.rates.clone(),
+            s.clock.clone(),
+            FillConfig {
+                deadline_s: i64::try_from(job.deadline.as_secs()).unwrap_or(i64::MAX),
+                batch: job.batch,
+                retry_after_s: 3_600,
+            },
+        ));
+        handles.push(tokio::spawn(background::run_fill(
+            fill,
+            job.every,
+            stop.subscribe(),
+        )));
+    }
+    if let Some(job) = jobs.league_sync {
+        let trade: Arc<dyn TradeLeagues> = s.trade.clone();
+        let scout: Arc<dyn CurrentLeagues> = s.scout.clone();
+        let sync = Arc::new(LeagueSync::new(
+            trade,
+            scout,
+            s.leagues.clone(),
+            s.clock.clone(),
+            i64::try_from(job.end_after.as_secs()).unwrap_or(i64::MAX),
+        ));
+        handles.push(tokio::spawn(background::run_league_sync(
+            sync,
+            job.every,
+            stop.subscribe(),
+        )));
+    }
+    handles
 }

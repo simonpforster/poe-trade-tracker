@@ -27,6 +27,7 @@ pub(super) struct LeagueRow {
     pub first_seen: i64,
     pub ended_at: Option<i64>,
     pub archived_at: Option<i64>,
+    pub last_listed: Option<i64>,
 }
 
 impl LeagueRow {
@@ -37,6 +38,7 @@ impl LeagueRow {
             first_seen: self.first_seen,
             ended_at: self.ended_at,
             archived_at: self.archived_at,
+            last_listed: self.last_listed,
         })
     }
 }
@@ -57,7 +59,7 @@ pub(super) async fn ensure(
     .bind(now)
     .execute(&mut *conn)
     .await?;
-    sqlx::query_as("SELECT id, realm, name, first_seen, ended_at, archived_at FROM leagues WHERE realm = ? AND name = ?")
+    sqlx::query_as("SELECT id, realm, name, first_seen, ended_at, archived_at, last_listed FROM leagues WHERE realm = ? AND name = ?")
         .bind(realm.as_str())
         .bind(league.as_str())
         .fetch_one(&mut *conn)
@@ -81,7 +83,7 @@ impl LeagueRepository for SqliteLeagueRepository {
 
     async fn find(&self, realm: Realm, league: &League) -> Result<Option<LeagueRecord>, RepoError> {
         sqlx::query_as::<_, LeagueRow>(
-            "SELECT id, realm, name, first_seen, ended_at, archived_at
+            "SELECT id, realm, name, first_seen, ended_at, archived_at, last_listed
              FROM leagues WHERE realm = ? AND name = ?",
         )
         .bind(realm.as_str())
@@ -95,7 +97,7 @@ impl LeagueRepository for SqliteLeagueRepository {
 
     async fn list(&self) -> Result<Vec<LeagueRecord>, RepoError> {
         sqlx::query_as::<_, LeagueRow>(
-            "SELECT id, realm, name, first_seen, ended_at, archived_at
+            "SELECT id, realm, name, first_seen, ended_at, archived_at, last_listed
              FROM leagues ORDER BY first_seen, id",
         )
         .fetch_all(&self.pool)
@@ -104,6 +106,28 @@ impl LeagueRepository for SqliteLeagueRepository {
         .into_iter()
         .map(LeagueRow::into_record)
         .collect()
+    }
+
+    async fn note_listed(
+        &self,
+        realm: Realm,
+        leagues: &[League],
+        now: i64,
+    ) -> Result<(), RepoError> {
+        let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
+        for league in leagues {
+            ensure(&mut tx, realm, league, now)
+                .await
+                .map_err(|e| db_err(&e))?;
+            sqlx::query("UPDATE leagues SET last_listed = ? WHERE realm = ? AND name = ?")
+                .bind(now)
+                .bind(realm.as_str())
+                .bind(league.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| db_err(&e))?;
+        }
+        tx.commit().await.map_err(|e| db_err(&e))
     }
 
     async fn mark_ended(&self, realm: Realm, league: &League, at: i64) -> Result<(), RepoError> {

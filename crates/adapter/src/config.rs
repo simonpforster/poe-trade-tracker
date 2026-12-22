@@ -15,6 +15,16 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("TRADE_MIN_INTERVAL", "250ms"),
     ("TRADE_RATE_MARGIN", "10"),
     ("TRADE_QUEUE_SIZE", "200"),
+    ("SCHEDULER_ENABLED", "true"),
+    ("DEMAND_FLUSH_ENABLED", "true"),
+    ("DEMAND_FLUSH_SECS", "60"),
+    ("NO_RATES_FILL_ENABLED", "true"),
+    ("NO_RATES_FILL_SECS", "300"),
+    ("NO_RATES_FILL_DEADLINE_HOURS", "168"),
+    ("NO_RATES_FILL_BATCH", "5"),
+    ("LEAGUE_SYNC_ENABLED", "true"),
+    ("LEAGUE_SYNC_SECS", "3600"),
+    ("LEAGUE_END_AFTER_DAYS", "3"),
 ];
 
 /// The most of a rate-limit window `TRADE_RATE_MARGIN` can keep free.
@@ -43,6 +53,48 @@ pub struct AppConfig {
     /// How often the in-memory current rates are refreshed.
     pub rates_refresh: Duration,
     pub trade: TradeConfig,
+    pub jobs: JobsConfig,
+}
+
+/// The background jobs; a job that is `None` is off. `AppConfig::default()` (what tests
+/// and the e2e runs use) switches them all off so nothing searches or fills on its own.
+#[derive(Debug, Clone)]
+pub struct JobsConfig {
+    /// Refreshes searches at the pace the trade budget allows.
+    pub scheduler: bool,
+    /// How often counted views are written out.
+    pub demand_flush: Option<Duration>,
+    pub no_rates_fill: Option<FillJob>,
+    pub league_sync: Option<LeagueSyncJob>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FillJob {
+    pub every: Duration,
+    /// Snapshots older than this stay `no_rates` for good.
+    pub deadline: Duration,
+    /// Snapshots tried per run.
+    pub batch: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LeagueSyncJob {
+    pub every: Duration,
+    /// A league missing from the trade list this long has ended.
+    pub end_after: Duration,
+}
+
+impl JobsConfig {
+    /// The settings' values with every job off.
+    #[must_use]
+    pub fn off(self) -> Self {
+        Self {
+            scheduler: false,
+            demand_flush: None,
+            no_rates_fill: None,
+            league_sync: None,
+        }
+    }
 }
 
 /// How the app talks to the trade site.
@@ -62,7 +114,9 @@ pub struct TradeConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self::from_lookup(|_| None).expect("the defaults in SETTINGS are valid")
+        let mut config = Self::from_lookup(|_| None).expect("the defaults in SETTINGS are valid");
+        config.jobs = config.jobs.off();
+        config
     }
 }
 
@@ -139,15 +193,21 @@ impl AppConfig {
         }
 
         let trade = trade_config(&value, &get, &mut problems);
+        let jobs = jobs_config(&value, &mut problems);
 
-        match (ip, port, refresh, trade) {
-            (Some(ip), Some(port), Some(refresh), Some(trade)) if problems.is_empty() => Ok(Self {
-                bind: SocketAddr::new(ip, port),
-                database_path: value("DATABASE_PATH").into(),
-                poe2scout_url: scout_url.trim().to_string(),
-                rates_refresh: Duration::from_secs(refresh),
-                trade,
-            }),
+        match (ip, port, refresh, trade, jobs) {
+            (Some(ip), Some(port), Some(refresh), Some(trade), Some(jobs))
+                if problems.is_empty() =>
+            {
+                Ok(Self {
+                    bind: SocketAddr::new(ip, port),
+                    database_path: value("DATABASE_PATH").into(),
+                    poe2scout_url: scout_url.trim().to_string(),
+                    rates_refresh: Duration::from_secs(refresh),
+                    trade,
+                    jobs,
+                })
+            }
             _ => Err(ConfigError(problems)),
         }
     }
@@ -163,7 +223,7 @@ impl AppConfig {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "bind={} database={} trade_url={} trade_contact={} trade_min_interval={:?} trade_rate_margin={}% trade_queue_size={}",
+            "bind={} database={} trade_url={} trade_contact={} trade_min_interval={:?} trade_rate_margin={}% trade_queue_size={} jobs=[scheduler={} demand_flush={} no_rates_fill={} league_sync={}]",
             self.bind,
             self.database_path.display(),
             self.trade.url,
@@ -174,7 +234,11 @@ impl AppConfig {
             },
             self.trade.min_interval,
             self.trade.rate_margin_percent,
-            self.trade.queue_size
+            self.trade.queue_size,
+            self.jobs.scheduler,
+            self.jobs.demand_flush.is_some(),
+            self.jobs.no_rates_fill.is_some(),
+            self.jobs.league_sync.is_some()
         )
     }
 }
@@ -226,6 +290,63 @@ fn trade_config(
         min_interval: min_interval?,
         rate_margin_percent: rate_margin_percent?,
         queue_size: queue_size?,
+    })
+}
+
+/// The longest job interval or age: a year.
+const MAX_JOB_SECS: u64 = 365 * 86_400;
+
+/// The job settings, noting each invalid one in `problems`.
+fn jobs_config(value: &impl Fn(&str) -> String, problems: &mut Vec<String>) -> Option<JobsConfig> {
+    let mut flag = |name: &str| {
+        let raw = value(name);
+        let parsed = match raw.trim() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        };
+        if parsed.is_none() {
+            problems.push(format!("{name} must be true or false, got {raw:?}"));
+        }
+        parsed
+    };
+    let scheduler = flag("SCHEDULER_ENABLED");
+    let demand_flush = flag("DEMAND_FLUSH_ENABLED");
+    let no_rates_fill = flag("NO_RATES_FILL_ENABLED");
+    let league_sync = flag("LEAGUE_SYNC_ENABLED");
+    // A count in `1..=max`, scaled by `unit` seconds.
+    let mut count = |name: &str, max: u64| {
+        let raw = value(name);
+        let parsed = raw
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=max).contains(n));
+        if parsed.is_none() {
+            problems.push(format!(
+                "{name} must be a whole number from 1 to {max}, got {raw:?}"
+            ));
+        }
+        parsed
+    };
+    let flush_secs = count("DEMAND_FLUSH_SECS", 86_400);
+    let fill_secs = count("NO_RATES_FILL_SECS", 86_400);
+    let deadline_hours = count("NO_RATES_FILL_DEADLINE_HOURS", MAX_JOB_SECS / 3_600);
+    let batch = count("NO_RATES_FILL_BATCH", 100);
+    let sync_secs = count("LEAGUE_SYNC_SECS", 86_400);
+    let end_days = count("LEAGUE_END_AFTER_DAYS", MAX_JOB_SECS / 86_400);
+    Some(JobsConfig {
+        scheduler: scheduler?,
+        demand_flush: demand_flush?.then_some(Duration::from_secs(flush_secs?)),
+        no_rates_fill: no_rates_fill?.then_some(FillJob {
+            every: Duration::from_secs(fill_secs?),
+            deadline: Duration::from_hours(deadline_hours?),
+            batch: u32::try_from(batch?).ok()?,
+        }),
+        league_sync: league_sync?.then_some(LeagueSyncJob {
+            every: Duration::from_secs(sync_secs?),
+            end_after: Duration::from_hours(end_days?.checked_mul(24)?),
+        }),
     })
 }
 
@@ -284,6 +405,16 @@ mod tests {
             (_, _interval),
             (_, _margin),
             (_, _queue),
+            (_, _scheduler),
+            (_, _flush),
+            (_, _flush_secs),
+            (_, _fill),
+            (_, _fill_secs),
+            (_, _deadline),
+            (_, _batch),
+            (_, _sync),
+            (_, _sync_secs),
+            (_, _end_days),
         ] = SETTINGS
         else {
             panic!("update this test with SETTINGS")
@@ -391,6 +522,44 @@ mod tests {
             ("TRADE_RATE_MARGIN", "2.5"),
             ("TRADE_QUEUE_SIZE", "0"),
             ("TRADE_QUEUE_SIZE", "many"),
+        ] {
+            let err = AppConfig::from_lookup(lookup(&[(name, bad)])).unwrap_err();
+            assert!(err.to_string().contains(name), "{name}={bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn jobs_are_on_in_the_settings_and_off_in_the_default() {
+        let from_settings = AppConfig::from_lookup(lookup(&[])).unwrap().jobs;
+        assert!(from_settings.scheduler);
+        assert_eq!(from_settings.demand_flush, Some(Duration::from_mins(1)));
+        let fill = from_settings.no_rates_fill.unwrap();
+        assert_eq!((fill.deadline, fill.batch), (Duration::from_hours(168), 5));
+        assert_eq!(
+            from_settings.league_sync.unwrap().end_after,
+            Duration::from_hours(72)
+        );
+        let off = AppConfig::default().jobs;
+        assert!(!off.scheduler);
+        assert!(
+            off.demand_flush.is_none() && off.no_rates_fill.is_none() && off.league_sync.is_none()
+        );
+    }
+
+    #[test]
+    fn job_settings_are_checked() {
+        let ok = AppConfig::from_lookup(lookup(&[
+            ("SCHEDULER_ENABLED", "false"),
+            ("LEAGUE_SYNC_SECS", "120"),
+        ]))
+        .unwrap();
+        assert!(!ok.jobs.scheduler);
+        assert_eq!(ok.jobs.league_sync.unwrap().every, Duration::from_secs(120));
+        for (name, bad) in [
+            ("SCHEDULER_ENABLED", "yes"),
+            ("DEMAND_FLUSH_SECS", "0"),
+            ("NO_RATES_FILL_BATCH", "101"),
+            ("LEAGUE_END_AFTER_DAYS", "many"),
         ] {
             let err = AppConfig::from_lookup(lookup(&[(name, bad)])).unwrap_err();
             assert!(err.to_string().contains(name), "{name}={bad}: {err}");

@@ -1,0 +1,258 @@
+//! The refresh schedule (ADR 0003): which search is priced next and when it is due
+//! again. The adapter owns the clock tick; [`Scheduler::step`] is one slot of it.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use crate::port::RepoError;
+use crate::port::budget::TradeBudget;
+use crate::port::clock::Clock;
+use crate::port::search_repo::{DueSearch, SearchId, SearchRepository};
+use crate::port::trade_search::{TradeError, TradePriority};
+use crate::usecase::pricing::{PriceSearch, PricingError};
+
+/// Share of the sustained search budget the scheduled refreshes may use. The rest is
+/// the interactive lane (at most 10 percent) and headroom (15), ADR 0003.
+pub const SCHEDULED_SHARE: f64 = 0.75;
+/// No view for this long and a search goes dormant.
+pub const DORMANT_AFTER_S: i64 = 14 * 86_400;
+/// Searches an hour assumed until a response has shown the site's limits: under any
+/// limit seen so far.
+const FALLBACK_PER_HOUR: f64 = 60.0;
+const MIN_PER_HOUR: f64 = 1.0;
+/// Rows read per query. A short or empty page doesn't mean nothing is due: rows that
+/// can't be rebuilt are skipped.
+const PAGE: u32 = 16;
+const MAX_EMPTY_PAGES: u32 = 3;
+const BACKOFF_BASE_S: u64 = 60;
+const BACKOFF_MAX_S: u64 = 3_600;
+const MAX_TRACKED_FAILURES: usize = 10_000;
+
+/// How often a search is refreshed, from its demand score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    Minutes15,
+    Hour1,
+    Hours3,
+    Hours6,
+    Hours24,
+}
+
+impl Tier {
+    #[must_use]
+    pub fn interval_s(self) -> u32 {
+        match self {
+            Self::Minutes15 => 900,
+            Self::Hour1 => 3_600,
+            Self::Hours3 => 10_800,
+            Self::Hours6 => 21_600,
+            Self::Hours24 => 86_400,
+        }
+    }
+
+    /// Thresholds are untuned starting points (ADR 0003). A score of 0 is still 24 h:
+    /// dormancy, not the tier, ends refreshing.
+    #[must_use]
+    pub fn for_score(score: i64) -> Self {
+        match score {
+            50.. => Self::Minutes15,
+            20.. => Self::Hour1,
+            10.. => Self::Hours3,
+            8.. => Self::Hours6,
+            _ => Self::Hours24,
+        }
+    }
+}
+
+/// How much every interval is stretched so that the searches' refreshes fit in
+/// `per_hour`: 1 when they do.
+#[must_use]
+pub fn stretch_factor(scores: &[i64], per_hour: f64) -> f64 {
+    let load: f64 = scores
+        .iter()
+        .map(|s| 3_600.0 / f64::from(Tier::for_score(*s).interval_s()))
+        .sum();
+    (load / per_hour.max(MIN_PER_HOUR)).max(1.0)
+}
+
+/// A tier's interval in seconds under `stretch`.
+#[must_use]
+pub fn stretched_interval_s(tier: Tier, stretch: f64) -> u32 {
+    let secs = (f64::from(tier.interval_s()) * stretch).ceil();
+    Duration::try_from_secs_f64(secs)
+        .ok()
+        .and_then(|d| u32::try_from(d.as_secs()).ok())
+        .unwrap_or(u32::MAX)
+}
+
+/// What one slot did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Nothing was due.
+    Idle,
+    Priced(SearchId),
+    /// A snapshot at this second already exists; the search is due again later.
+    Duplicate(SearchId),
+    /// The trade site couldn't answer; the search was moved `retry_in_s` out.
+    /// `pause` holds the whole loop when the site asked us to stop.
+    Retry {
+        id: SearchId,
+        retry_in_s: u64,
+        pause: Option<Duration>,
+    },
+    /// A storage failure; nothing was priced.
+    Failed,
+}
+
+impl Step {
+    /// How much longer than usual the loop waits before the next slot.
+    #[must_use]
+    pub fn pause(&self) -> Duration {
+        match self {
+            Self::Retry { pause: Some(p), .. } => *p,
+            _ => Duration::ZERO,
+        }
+    }
+}
+
+pub struct Scheduler {
+    searches: Arc<dyn SearchRepository>,
+    pricing: Arc<dyn PriceSearch>,
+    budget: Arc<dyn TradeBudget>,
+    clock: Arc<dyn Clock>,
+    /// Failures in a row per search, for the backoff. Lost on restart, which is fine.
+    failures: Mutex<HashMap<SearchId, u32>>,
+}
+
+impl Scheduler {
+    #[must_use]
+    pub fn new(
+        searches: Arc<dyn SearchRepository>,
+        pricing: Arc<dyn PriceSearch>,
+        budget: Arc<dyn TradeBudget>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            searches,
+            pricing,
+            budget,
+            clock,
+            failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Scheduled refreshes an hour the budget allows right now.
+    #[must_use]
+    pub fn scheduled_per_hour(&self) -> f64 {
+        let sustained = self
+            .budget
+            .sustained_searches_per_hour()
+            .filter(|s| s.is_finite())
+            .unwrap_or(FALLBACK_PER_HOUR);
+        (sustained * SCHEDULED_SHARE).max(MIN_PER_HOUR)
+    }
+
+    /// The time between slots: one search per slot, evenly, never a burst to catch up.
+    #[must_use]
+    pub fn pace(&self) -> Duration {
+        Duration::from_secs_f64(3_600.0 / self.scheduled_per_hour())
+    }
+
+    /// Price the longest overdue search, if one is due.
+    pub async fn step(&self) -> Step {
+        match self.step_inner().await {
+            Ok(step) => step,
+            Err(error) => {
+                tracing::error!(%error, "scheduler could not read or write searches");
+                Step::Failed
+            }
+        }
+    }
+
+    async fn step_inner(&self) -> Result<Step, RepoError> {
+        let mut pages = 0;
+        loop {
+            let due = self.searches.next_due(self.clock.now(), PAGE).await?;
+            if due.is_empty() {
+                pages += 1;
+                if pages >= MAX_EMPTY_PAGES {
+                    return Ok(Step::Idle);
+                }
+                continue;
+            }
+            for search in due {
+                if self.clock.now().saturating_sub(search.last_view) > DORMANT_AFTER_S {
+                    self.searches.set_dormant(search.id).await?;
+                    tracing::info!(search = search.id.0, "search went dormant");
+                    continue;
+                }
+                return self.price(search).await;
+            }
+            // A page of dormant searches: they left the due set, so look again.
+            pages = 0;
+        }
+    }
+
+    async fn price(&self, mut search: DueSearch) -> Result<Step, RepoError> {
+        let scores = self.searches.active_scores().await?;
+        let stretch = stretch_factor(&scores, self.scheduled_per_hour());
+        if stretch > 1.0 {
+            tracing::warn!(
+                stretch,
+                "demand exceeds the budget: every interval is stretched"
+            );
+        }
+        search.interval_s = stretched_interval_s(Tier::for_score(search.demand_score), stretch);
+        let id = search.id;
+        match self.pricing.price(&search, TradePriority::Background).await {
+            Ok(_) => {
+                self.failures().remove(&id);
+                Ok(Step::Priced(id))
+            }
+            Err(PricingError::Repo(RepoError::Duplicate(why))) => {
+                tracing::debug!(search = id.0, %why, "snapshot already stored");
+                Ok(Step::Duplicate(id))
+            }
+            Err(PricingError::Repo(error)) => Err(error),
+            Err(PricingError::Trade(error)) => self.retry_later(id, &error).await,
+        }
+    }
+
+    async fn retry_later(&self, id: SearchId, error: &TradeError) -> Result<Step, RepoError> {
+        let attempts = {
+            let mut failures = self.failures();
+            if failures.len() >= MAX_TRACKED_FAILURES {
+                failures.clear();
+            }
+            let n = failures.entry(id).or_insert(0);
+            *n = n.saturating_add(1);
+            *n
+        };
+        let backoff = BACKOFF_BASE_S
+            .saturating_mul(1_u64 << (attempts - 1).min(6))
+            .min(BACKOFF_MAX_S);
+        let (retry_in_s, pause) = match error {
+            TradeError::RateLimited { retry_after_secs } => {
+                let wait = (*retry_after_secs).min(BACKOFF_MAX_S);
+                (backoff.max(wait), Some(Duration::from_secs(wait)))
+            }
+            _ => (backoff, None),
+        };
+        tracing::warn!(search = id.0, %error, attempts, retry_in_s, "refresh failed; trying again later");
+        let at = self
+            .clock
+            .now()
+            .saturating_add(i64::try_from(retry_in_s).unwrap_or(i64::MAX));
+        self.searches.defer(id, at).await?;
+        Ok(Step::Retry {
+            id,
+            retry_in_s,
+            pause,
+        })
+    }
+
+    fn failures(&self) -> std::sync::MutexGuard<'_, HashMap<SearchId, u32>> {
+        self.failures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
