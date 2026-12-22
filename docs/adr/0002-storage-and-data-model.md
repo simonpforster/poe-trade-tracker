@@ -86,8 +86,6 @@ CREATE TABLE searches (
     label       TEXT NOT NULL,          -- public, derived from the query, never caller-supplied
     created_at  INTEGER NOT NULL,
     state       TEXT NOT NULL,          -- 'pending' | 'active' | 'dormant' | 'expired' | 'ended'
-    pinned      INTEGER NOT NULL DEFAULT 0,   -- poe-queue pin (ADR 0003)
-    pin_expires INTEGER,
     interval_s  INTEGER NOT NULL,       -- current refresh interval (ADR 0003)
     next_due    INTEGER NOT NULL,       -- unix seconds
     last_view   INTEGER NOT NULL,       -- last view, for dormancy
@@ -182,7 +180,7 @@ Notes:
 | **Scheduler: next due** | `SELECT id FROM searches WHERE state = 'active' AND next_due <= ? ORDER BY next_due LIMIT n` on the partial index. The worker takes the oldest, hands it to the trade queue, and sets `next_due = taken_at + interval_s` when the snapshot is written. A request in flight when the process stops is just due again. |
 | **Append snapshot + listings** | One transaction: upsert sellers and listings (by `listing_id`), insert the snapshot, insert up to 10 `snapshot_listings`, update `next_due` and the search's `state`. One write transaction per snapshot, so about 6 writes a minute: nowhere near SQLite's limits. |
 | **History range read with downsampling** | `SELECT … FROM snapshots WHERE search_id = ? AND taken_at >= ? AND taken_at < ?`, then buckets (a time bucket derived from the requested resolution) taking the median, min and max of the snapshot medians. Grouped by `taken_at / :bucket` in Rust (SQLite has no median). Resolutions are fixed (15m, 1h, 6h, 1d) so that URLs repeat and cache. |
-| **Batch latest + sparkline for many ids** | `WHERE search_id IN (…)` with the latest snapshot per search (a correlated subselect on the unique key) and the last N buckets. One query per batch, capped at, say, 100 ids. It is the poe-queue read path. |
+| **Batch latest + sparkline for many ids** | `WHERE search_id IN (…)` with the latest snapshot per search (a correlated subselect on the unique key) and the last N buckets. One query per batch, capped at, say, 100 ids.  |
 | **Browse a league / popular searches** | `searches_popular` for `sort=popular`, `searches_recent` for `sort=recent`, keyset paging on `(score or created_at, id)` so ties page stably. Public fields only: label, public id, latest price. |
 | **Currency rates over time** | Range read on `currency_rates` by league and currency; the same downsampling. |
 | **Bulk export** | A league's rows streamed to Parquet by a job that runs after the league ends (and for a current league, as a nightly snapshot of closed days if the owner wants it), without sellers. Read-only transaction on the live file; never blocks the writer under WAL. |

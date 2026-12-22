@@ -2,32 +2,31 @@
 
 ## Status
 
-**Part 1 (budget policy): Decided by the owner on 2026-12-22**: option C (rank by demand), with tiers from 15 minutes to 24 hours, the poe-queue service token with pinned registrations and a 25 percent share. The numbers (thresholds, per-IP limits, shares) are **Proposed**, to be tuned against real traffic.
+**Part 1 (budget policy): Decided by the owner on 2026-12-22**: option C (rank by demand), with tiers from 15 minutes to 24 hours and the per-IP limits. The numbers (thresholds, per-IP limits, shares) are **Proposed**, to be tuned against real traffic.
 
-**Part 2 (REST API v1):** the endpoints are **Proposed**, a sketch to build from. That the API publishes an OpenAPI 3.1 spec generated from the code is **Decided** (owner requirement, 2026-12-22); the tools and rules used to do it are **Proposed**. The endpoints poe-queue needs are marked.
+**Part 2 (REST API v1):** the endpoints are **Proposed**, a sketch to build from. That the API publishes an OpenAPI 3.1 spec generated from the code is **Decided** (owner requirement, 2026-12-22); the tools and rules used to do it are **Proposed**. poe-queue integration (service token, pinned registrations) is deferred and appears only as a short future section.
 
 ## Context
 
 Everything the service learns costs trade site requests, and the limit was about 30 searches per 300s per IP when poe-queue ADR 0011 was tested: **360 searches an hour** (derived from the headers seen then; the limiter follows the live headers, ADR 0001). Whether PoE1 and PoE2 share that budget or have separate policies is **unverified** (ADR 0001); the numbers below assume one shared budget, the worse case. Anyone may register searches, with no accounts, so demand can exceed capacity.
 
-The raw budget, split into shares (percent of 360 an hour):
+The raw budget, split into shares (percent of 360 an hour; 10 + 15 + 75 = 100):
 
 | Share | Percent | Refreshes an hour | Used for |
 |---|---|---|---|
-| Pinned | 25 | 90 | poe-queue's pinned searches |
 | Interactive | at most 10 | 36 | the first snapshot of a new public search |
 | Headroom | 15 | 54 | retries, the safety margin, the league list, the fetch if it counts against the same limit |
-| Public scheduled | 50 | 180 | refreshes of public searches by tier |
+| Public scheduled | 75 | 270 | refreshes of public searches by tier |
 
 These add up to 100. The fetch of listings may count against the same limit as the search; if it does, every row above halves (unconfirmed, ADR 0002).
 
-How many searches the public share holds at one interval (180 an hour divided by refreshes an hour per search):
+How many searches the public share holds at one interval (270 an hour divided by refreshes an hour per search):
 
 | Interval | 15 min | 1 h | 3 h | 6 h | 24 h |
 |---|---|---|---|---|---|
-| Searches the public share can hold, all at that interval | 45 | 180 | 540 | 1,080 | 4,320 |
+| Searches the public share can hold, all at that interval | 67 | 270 | 810 | 1,620 | 6,480 |
 
-A realistic mix, for scale: 10 searches at 15 min use 40 an hour, 40 at 1 h use 40, 150 at 3 h use 50, 200 at 6 h use 33 and 400 at 24 h use 17: 163 an hour, **about 800 searches** kept at least daily. A few dozen searches get a fresh chart; most get one point a day. That is a hard ceiling, not something to tune.
+A realistic mix, for scale: 10 searches at 15 min use 40 an hour, 40 at 1 h use 40, 150 at 3 h use 50, 200 at 6 h use 33 and 400 at 24 h use 17: 163 an hour of the 270, **about 800 searches** kept at least daily, with room to spare. A few dozen searches get a fresh chart; most get one point a day. That is a hard ceiling, not something to tune.
 
 ## Part 1: Budget policy
 
@@ -45,33 +44,25 @@ A realistic mix, for scale: 10 searches at 15 min use 40 an hour, 40 at 1 h use 
 2. **What demand is.** A *view* is a request for the search's page, `GET /searches/{id}`, its listings or `latest`, from one client. Clients are keyed by IP (IPv6 by its /64). Long-cached immutable history URLs are not views: behind a CDN they don't reach the origin (ADR 0002), while pages and `latest` responses have a TTL of a minute or two so every active hour reaches it. The **demand score** of a search is the sum, over the last **7 calendar days (UTC)**, of the number of *distinct clients* that viewed it that day. One client counts once a day, however often it asks, so a cron job from one IP adds at most 7 to a score.
    - Stored in `search_demand (search_id, day, clients)`, at most 7 live rows per search plus today's (older rows deleted). Today's distinct set lives in memory as truncated hashes (capped, say 1,000 per search) and its count is flushed every minute; a restart loses the day's set and undercounts, which is acceptable.
    - Suggested thresholds on the score (**tune**): 50 or more for 15 min, 20 for 1 h, 10 for 3 h, 8 for 6 h, 1 for 24 h. A single script therefore can't buy a tier above 24 h (its best score is 7); it takes eight or more distinct clients a week to reach 6 h.
-   - The poe-queue proxy's reads don't count as views (its pin already keeps its searches alive).
-3. **The budget guard.** The tiers are tuned so that the sum of `1 / interval` of public searches stays under the public share (180 an hour). When it doesn't, the scheduler stretches all tiers by the same factor, slowest tier first reaching dormancy earlier, and `/status` says so. That is (B) as a fallback inside (C).
-4. **Dormancy.** A search without a view for **14 days** goes dormant: history kept and readable, no refresh. A view of a dormant search in a running league **wakes** it: the wake is recorded in the same batched demand flush (the read path doesn't write), and the next scheduler pass takes it as a background request, starting at the 24 h tier until demand builds. Wakes are limited per IP (suggest 10 an hour) and globally (suggest 30 an hour, inside the headroom and public shares). A search in an ended league is `ended`, not dormant, and never wakes.
-5. **First snapshot.** A *new public* search gets one snapshot at once through the **interactive lane** (poe-queue ADR 0015), which has its own cap of 10 percent (36 an hour). When the cap is reached the registration still succeeds, and the first snapshot joins the schedule (state `pending`). **Pinned and batch registrations never take an immediate snapshot**; they join the schedule (due now, ordered after anything already due), so a 50-link batch from poe-queue can't starve the pinned searches already tracked.
+3. **The budget guard.** The tiers are tuned so that the sum of `1 / interval` of public searches stays under the public share (270 an hour). When it doesn't, the scheduler stretches all tiers by the same factor, slowest tier first reaching dormancy earlier, and `/status` says so. That is (B) as a fallback inside (C).
+4. **Dormancy.** A search without a view for **14 days** goes dormant: history kept and readable, no refresh. A view of a dormant search in a running league **wakes** it: the wake is recorded in the same batched demand flush (the read path doesn't write), and the next scheduler pass takes it as a background request, starting at the 24 h tier until demand builds. Wakes are limited per IP (suggest 10 an hour) and globally (suggest 30 an hour, inside the public share). A search in an ended league is `ended`, not dormant, and never wakes.
+5. **First snapshot.** A *new public* search gets one snapshot at once through the **interactive lane** (poe-queue ADR 0015), which has its own cap of 10 percent (36 an hour). When the cap is reached the registration still succeeds, and the first snapshot joins the schedule (state `pending`). A batch registration (future, below) would never take an immediate snapshot either: it joins the schedule, due now and ordered after anything already due.
 6. **Per-IP limits against abuse**, since there are no accounts (suggest, **tune**): 20 registrations per IP per hour; 25 distinct new searches per IP per day; a global circuit breaker of 200 registrations an hour. They apply to registering, not reading: reads of existing data are limited only by a plain request rate limit at the edge. Registering a search that is *already tracked* is a plain read: it returns 200, is not counted against the limits and is allowed even at capacity.
-7. **A hard ceiling.** If the public share can't hold the active searches even at the 24 h tier and with dormancy (more than about **4,320** active, see the table), registering a *new* search returns "at capacity" (A, as the last resort).
+7. **A hard ceiling.** If the public share can't hold the active searches even at the 24 h tier and with dormancy (more than about **6,480** active, see the table), registering a *new* search returns "at capacity" (A, as the last resort).
 
 Why (C) over the others: (A) wastes the budget on squatters and punishes late arrivals; (B) makes every chart worthless at scale. (C) matches the point of the product, which is that the searches people look at have recent data.
 
-### poe-queue's registrations
+### Future: poe-queue integration (Proposed)
 
-poe-queue's entries are real demand from real users, a small and predictable set (poe-queue ADR 0015 puts it at about 300 open links at most). Decided by the owner:
-
-- poe-queue registers through the same endpoints with a **service token** (a static secret configured on both sides; no accounts, ADR 0001). The token marks a registration as **pinned**: not subject to the per-IP limits, never dormant while poe-queue keeps renewing it.
-- Pinned searches share a **reserved 25 percent of the raw budget**: 90 refreshes an hour. They can't starve the public and the public can't starve them.
-- **The pinned interval is the share divided by the number of pins**: `interval = pins / 90 hours`, with 15 minutes as the minimum. 22 pins are refreshed every 15 minutes; 90 pins every hour; **300 pins every 3.3 hours** (300 / 90). Past 22 pins the pinned searches are slower than the public floor. That is the cost of a fixed share, and it is why `degraded` exists: a pinned search whose interval is above 15 minutes, or that is overdue, carries `degraded: true`, so poe-queue can show "price may be stale". At poe-queue's expected scale `degraded` is the normal state, not an alarm. If it matters, the share is the knob: the owner can raise it, at the cost of the public share.
-- poe-queue **renews** its pins with `PUT /api/v1/pins` (its full current set), so entries that leave its queues stop costing budget. A pin not renewed for 48 hours expires.
-- Without the token poe-queue would be an anonymous client behind the per-IP limits, which it would exceed on day one.
+poe-queue integration is deferred by the owner (2026-12-22); the service comes first, and nothing below is built or designed further. The idea: poe-queue registers through the same endpoints with a **service token** (a static secret, no accounts) that marks its searches **pinned**: exempt from the per-IP limits and never dormant, drawing on a **reserved share of the budget** (suggested 25 percent, 90 refreshes an hour, taken out of the public share) with a renewal call so abandoned entries stop costing budget. A pinned search's interval is the share divided by the number of pins (`pins / 90` hours, at least 15 minutes), so 300 pins refresh every 3.3 hours and a `degraded` flag would be the normal state at that scale. The `searches` table, the API and the shares above leave room for it; none of it is in v1.
 
 ### Still open
 
 - The exact thresholds, shares and per-IP numbers above; they are starting points.
-- Whether to raise the pinned share if poe-queue's real pin count stays high (the owner is considering it separately).
 
 ## Part 2: REST API v1 (sketch)
 
-JSON over HTTPS, `/api/v1`. A search's id is the hex of the first 16 bytes of its hash (32 characters); that is the only form. Realm and league are in the data, not the path, except where noted. Prices are returned in the requested `unit` (`divine`, `chaos` or `exalted`) and also as listed where it makes sense. **Seller names never appear.** Everything is public and read-only except registration and the pin renewal, which needs the service token. The OpenAPI document is generated from the code (next section).
+JSON over HTTPS, `/api/v1`. A search's id is the hex of the first 16 bytes of its hash (32 characters); that is the only form. Realm and league are in the data, not the path, except where noted. Prices are returned in the requested `unit` (`divine`, `chaos` or `exalted`) and also as listed where it makes sense. **Seller names never appear.** Everything is public and read-only except registration. The OpenAPI document is generated from the code (next section).
 
 ```yaml
 openapi: 3.1.0
@@ -94,20 +85,12 @@ paths:
                     realm:  { enum: [poe1, poe2] }
                     league: { type: string }
                     query:  { type: object }
-      security: [ {}, { serviceToken: [] } ]  # anonymous, or the token for pinned registrations
       responses:
         '201': { description: new search; body is Search }
         '200': { description: already tracked (also at capacity, and not counted against limits); body is Search }
         '400': { description: not a trade search, id not decodable, account filter in the query, or unknown league }
         '429': { description: per-IP registration limit }
         '503': { description: at capacity, new searches only }
-  /api/v1/searches/batch:
-    post:                       # register many (up to 50), poe-queue
-      summary: Register many links or queries; one result per input, in order; never an immediate snapshot
-  /api/v1/pins:
-    put:                        # poe-queue renews its pinned set
-      security: [ { serviceToken: [] } ]
-      summary: Replace the caller's pinned set with these search ids; others stop being pinned
   /api/v1/searches/{id}:
     get: { summary: A search, its state and its latest price }
   /api/v1/searches/{id}/history:
@@ -123,7 +106,7 @@ paths:
   /api/v1/searches/{id}/listings:
     get: { summary: The listings of the latest snapshot, or ?at=, without sellers }
   /api/v1/latest:
-    get:                        # batch latest + sparkline, poe-queue
+    get:                        # batch latest + sparkline for a board or watch list
       parameters:
         - { name: ids,   in: query, schema: { type: string }, description: up to 100, comma separated }
         - { name: spark, in: query, schema: { type: integer, maximum: 48 }, description: last N hourly buckets }
@@ -138,10 +121,9 @@ paths:
     get: { summary: Finished leagues and their Parquet download URLs on R2 }
   /api/v1/status:
     get: { summary: Budget use per share, queue depth, tier stretch factor, paused state (a ban or restriction) }
-components:
-  securitySchemes:
-    serviceToken: { type: http, scheme: bearer }   # the poe-queue token
 ```
+
+Future, not in v1: `POST /searches/batch`, `PUT /pins` and a bearer `serviceToken` security scheme, for the poe-queue integration.
 
 ### The published spec
 
@@ -167,11 +149,11 @@ The REST API ships with a spec, and the spec is the contract between this servic
 
 Shapes:
 
-- **Search:** `id`, `realm`, `league`, `label` (generated from the query, never typed by a caller; ADR 0001), `state` (`pending` before its first snapshot, `active`, `dormant`, `expired`, `ended`), `pinned` (bool), `tier` (`15m` to `24h`), `refresh_interval_s`, `next_refresh_at`, `latest` (`taken_at`, `outcome`, `median`, `cheapest`, `total`, in the requested unit) and `degraded` (true for a pinned search whose interval is above 15 minutes or that is overdue). `query` is included on request (`?include=query`); it is public anyway, and has no account filter (ADR 0001).
+- **Search:** `id`, `realm`, `league`, `label` (generated from the query, never typed by a caller; ADR 0001), `state` (`pending` before its first snapshot, `active`, `dormant`, `expired`, `ended`), `tier` (`15m` to `24h`), `refresh_interval_s`, `next_refresh_at`, `latest` (`taken_at`, `outcome`, `median`, `cheapest`, `total`, in the requested unit). `query` is included on request (`?include=query`); it is public anyway, and has no account filter (ADR 0001).
 - **History point:** `t`, `median`, `low`, `high`, `total`, `outcome`. A `no_listings` bucket carries `total: 0` and no prices; an `expired` search ends with one marker point (poe-queue ADR 0016's rules).
 - **Errors:** RFC 9457 problem JSON, with a stable `type` for each case so poe-queue can switch on it.
 
-**What poe-queue needs** (the marked endpoints): `POST /searches` and `/searches/batch` to register an entry's link (the response says whether it can be priced, so it can show "not a trade search" or "expired"), `GET /latest` for the value of every entry on a board in one call, and `GET /searches/{id}/history` for the entry's chart. It replaces `trade_link_prices` and `price_points` (poe-queue ADRs 0012 and 0016) with these reads. The statistic stays the median of the 5 cheapest instant buyout listings; poe-queue converts to its group's display unit with `unit=`.
+poe-queue, when it integrates, needs only what v1 has: `POST /searches` (the response says whether the link can be priced), `GET /latest` and `GET /searches/{id}/history`, with `unit=` for its display unit. The statistic stays the median of the 5 cheapest instant buyout listings.
 
 Caching headers follow ADR 0002; versioning is in "The published spec" above.
 
@@ -179,9 +161,7 @@ Caching headers follow ADR 0002; versioning is in "The published spec" above.
 
 - The tiers are all numbers to tune. The first build can ship with fewer tiers (a fixed 15 minute interval, a cap on active searches and the per-IP limits) and add the rest when demand data exists.
 - A public registration endpoint with no accounts will attract abuse. The per-IP limits are the only defence; behind a CDN they must use the real client IP header, which needs to be configured and trusted carefully.
-- poe-queue's migration is a swap of its read path to these endpoints, plus a token.
 - Demand counters mean reads do cause (batched) writes, kept off the request path.
-- At poe-queue's expected scale (hundreds of pins) pinned prices refresh every few hours, not every 15 minutes, and `degraded` is the normal state.
 - Cloudflare caching claims in ADR 0002 are unverified: JSON without a file extension needs a Cache Rule to be cached at all, and each edge location fetches from the origin separately, so the origin sees more than one request per URL per TTL.
 
 ## Not done

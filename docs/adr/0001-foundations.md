@@ -22,7 +22,7 @@ poe-trade-tracker becomes the **only client of the trade site**. poe-queue will 
 
 Why: two apps sharing one IP would split the same rate-limit budget without knowing about each other. One queue in front of the site, owned by one process, keeps us under the limits by construction (poe-queue ADR 0015).
 
-Until poe-queue switches, both run side by side. They must not share an IP during that time, or the first to run out of budget starves the other. That is a rollout constraint, not a design one.
+The poe-queue integration itself is **deferred** by the owner (2026-12-22): the service comes first. Until poe-queue switches, both run side by side. They must not share an IP during that time, or the first to run out of budget starves the other. That is a rollout constraint, not a design one.
 
 ### 2. Code is copied, not shared
 
@@ -138,7 +138,7 @@ What a public service changes:
 
 ## Not done
 
-- Authentication of any kind. The gateway is open and limited per IP (ADR 0003). A service token for poe-queue is proposed there and **Open**.
+- Authentication of any kind. The gateway is open and limited per IP (ADR 0003). A service token for poe-queue is a deferred idea (ADR 0003, future section).
 - PoE1 currency exchange (`/api/trade/exchange`) tracking. Only item searches for now.
 - Alerts when a price moves.
 - Following a search from a temporary league into Standard.
