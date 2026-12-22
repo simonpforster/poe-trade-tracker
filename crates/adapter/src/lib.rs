@@ -16,7 +16,9 @@ use tower_http::trace::TraceLayer;
 
 use config::AppConfig;
 use outbound::rates::{CachedRateSource, Poe2ScoutClient};
+use outbound::trade::{PoeTradeClient, QueuedTradeSearch};
 use poe_trade_tracker_application::port::rate_source::{RateError, RateSource};
+use poe_trade_tracker_application::port::trade_search::TradeError;
 
 /// Open the `SQLite` database (creating it if missing) and run migrations.
 ///
@@ -48,12 +50,15 @@ pub struct App {
     pub router: Router,
     /// Current rates from memory, refreshed in the background.
     pub rates: Arc<dyn RateSource>,
+    /// The queue in front of the trade site.
+    pub trade: Arc<QueuedTradeSearch>,
     stop: watch::Sender<()>,
     refresher: JoinHandle<()>,
 }
 
 impl App {
     pub async fn shutdown(self) {
+        self.trade.shutdown();
         drop(self.stop);
         if let Err(error) = self.refresher.await {
             tracing::error!(%error, "the rate refresher ended abnormally");
@@ -61,13 +66,33 @@ impl App {
     }
 }
 
-/// The router with its middleware, and the rate refresh task.
+/// Why the app can't start.
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    #[error("rate source: {0}")]
+    Rates(#[from] RateError),
+    #[error("trade client: {0}")]
+    Trade(#[from] TradeError),
+}
+
+/// The router with its middleware, the rate refresh task and the trade queue.
+/// Needs a running tokio runtime.
 ///
 /// # Errors
 ///
-/// Returns the error when the rate source's client can't be built.
-pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, RateError> {
+/// Returns the error when the rate source's or the trade site's client can't
+/// be built.
+pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError> {
     let scout = Poe2ScoutClient::new(&config.poe2scout_url)?;
+    let trade = Arc::new(QueuedTradeSearch::new(
+        PoeTradeClient::new(
+            &config.trade.url,
+            config.trade.contact.as_deref(),
+            config.trade.min_interval,
+            config.trade.rate_margin_percent,
+        )?,
+        config.trade.queue_size,
+    ));
     // Four missed refreshes in a row and the rates are treated as unknown.
     let cache = Arc::new(CachedRateSource::new(
         Arc::new(scout),
@@ -87,6 +112,7 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, RateError>
     Ok(App {
         router,
         rates: cache,
+        trade,
         stop,
         refresher,
     })

@@ -54,7 +54,7 @@ async fn main() {
     };
     let app = match build_app(pool.clone(), &config) {
         Ok(app) => app,
-        Err(e) => fail(&format!("could not start the rate source: {e}")),
+        Err(e) => fail(&format!("could not start the app: {e}")),
     };
 
     let listener = match TcpListener::bind(config.bind).await {

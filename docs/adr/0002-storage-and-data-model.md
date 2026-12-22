@@ -6,17 +6,17 @@
 
 ## Context
 
-The service writes slowly and is read by anyone. Writes are bounded by the trade site's per-IP rate limit, which was about 30 searches per 300s when poe-queue ADR 0011 was tested (2026-12; the limiter follows the live headers). That is **about 360 snapshots an hour for the whole service**, however many people use it. Only reads scale with popularity. Multi-IP scraping to raise the write rate is ruled out (ADR 0001, Terms of Use).
+The service writes slowly and is read by anyone. Writes are bounded by the trade site's per-IP rate limit, which a live check on 2026-12-22 measured at 600 searches per 6 hours (ADR 0001; the limiter follows the live headers). That is **about 100 snapshots an hour for the whole service**, 90 after the safety margin, however many people use it. Only reads scale with popularity. Multi-IP scraping to raise the write rate is ruled out (ADR 0001, Terms of Use).
 
 ### Size, checked
 
 Arithmetic, assuming the budget is used 24 hours a day and a snapshot is one search plus one fetch of 10 listings:
 
-- A 4 month league is about 2,900 hours: 360 × 2,900 ≈ **1.04 million snapshots** and about **10.4 million listing rows**.
-- All sizes here are approximate. One listing row stored in full is roughly 110 bytes in SQLite with its index (a 32-byte listing id, a 16-byte item id, amount, currency, listed time, seller reference, rank). That gives **about 1 GB** a league, which matches the owner's estimate. It is an upper bound: it assumes a fully used budget and every listing new.
-- Interning (below) stores each listing's fixed facts once. A listing stays on the market for hours or days, so it appears in many snapshots. The per-snapshot row shrinks to about 40 bytes (with the frozen `rate` column), so a league falls to roughly 0.5 to 0.8 GB, depending on how often listings turn over. I haven't measured turnover; it is the number to check first once data exists.
-- If the fetch counts against the same limit as the search (poe-queue ADR 0011 saw separate limits, ADR 0015 could not confirm it), the budget and these figures halve.
-- Snapshots themselves (one row each, about 85 bytes with the frozen median, cheapest and `base_per_divine`): about 90 MB a league.
+- A 4 month league is about 2,900 hours: 90 × 2,900 ≈ **0.26 million snapshots** and about **2.6 million listing rows**.
+- All sizes here are approximate. One listing row stored in full is roughly 110 bytes in SQLite with its index (a 32-byte listing id, amount, currency, listed time, seller reference, rank). That gives **about 0.3 GB** a league (the owner estimated 1 GB at the old 360 an hour). It is an upper bound: it assumes a fully used budget and every listing new.
+- Interning (below) stores each listing's fixed facts once. A listing stays on the market for hours or days, so it appears in many snapshots. The per-snapshot row shrinks to about 40 bytes (with the frozen `rate` column), so a league falls to roughly 0.13 to 0.2 GB, depending on how often listings turn over. I haven't measured turnover; it is the number to check first once data exists.
+- The fetch has its own limit (1,000 per 6 hours, ADR 0001), so it doesn't reduce these figures while a snapshot is one page.
+- Snapshots themselves (one row each, about 85 bytes with the frozen median, cheapest and `base_per_divine`): about 22 MB a league.
 
 Either way a league fits on one disk and in one SQLite file.
 
@@ -123,7 +123,6 @@ CREATE TABLE sellers (
 CREATE TABLE listings (                 -- fixed facts, stored once per listing
     id         INTEGER PRIMARY KEY,
     listing_id BLOB NOT NULL UNIQUE,    -- the site's listing id (hash)
-    item_id    BLOB,
     seller_id  INTEGER REFERENCES sellers(id) ON DELETE SET NULL,  -- retention can delete sellers
     listed_at  INTEGER NOT NULL         -- the site's 'indexed' time
 );

@@ -10,7 +10,7 @@ poe-trade-tracker is a public service that records the listing prices of Path of
 
 Facts from poe-queue that shape this ADR (read from its ADRs, checked 2026-12-22):
 
-- The trade site's search endpoint allowed 5 searches per 10s, 15 per minute and 30 per 5 minutes per IP when poe-queue ADR 0011 was tested. The limits arrive in `X-Rate-Limit-*` headers and "can change at any time" (GGG developer docs). 30 per 300s is about **360 searches an hour**, and the numbers below are derived from that, not from GGG guidance.
+- The trade site's search endpoint allowed 5 searches per 10s, 15 per minute and 30 per 5 minutes per IP when poe-queue ADR 0011 was tested. The limits arrive in `X-Rate-Limit-*` headers and "can change at any time" (GGG developer docs). 30 per 300s would be about 360 searches an hour, but the live check found a fourth rule, 600 per 6 hours, which makes it **about 100 searches an hour** in all (see "PoE1 search ids"). The numbers below are derived from the headers, not from GGG guidance.
 - A search id on trade2 is the `query` object, gzipped and base64url-encoded without padding. There is no saved-search lookup (404), and the website page is behind a Cloudflare challenge (poe-queue ADR 0012).
 - The trade endpoints are not in GGG's developer docs. Using them depends on tolerance, not permission (poe-queue ADR 0015).
 
@@ -30,7 +30,7 @@ The trade client, the rate limiter, the FIFO request queue (poe-queue ADR 0015) 
 
 ### 3. Both realms
 
-PoE1 and PoE2. **Realm is part of every key**: search identity, league, API paths. Endpoints differ by realm (`/api/trade/*` for PoE1, `/api/trade2/*` for PoE2, see "PoE1 search ids" below). One rate-limit queue serves both, on the assumption that the budget is per IP and not per realm. That is **unverified**: PoE1 and PoE2 may have separate rate-limit policies (different `X-Rate-Limit-Policy` values), which would double the capacity numbers in ADR 0003. The limiter maps requests to policies by the header, so it copes either way; the one live request below checks it.
+PoE1 and PoE2. **Realm is part of every key**: search identity, league, API paths. Endpoints differ by realm (`/api/trade/*` for PoE1, `/api/trade2/*` for PoE2, see "PoE1 search ids" below). One rate-limit queue serves both: the budget is per IP and not per realm. **Verified** by the live check below: both realms answer with the same `X-Rate-Limit-Policy` and one set of counters. The limiter maps requests to policies by the header, so it would have coped with two.
 
 ### 4. Instant buyout only
 
@@ -62,7 +62,7 @@ Leagues are matched case-sensitively as the site spells them, after percent-deco
 
 ### 6. Raw listings are kept
 
-Each snapshot keeps **at least the 10 cheapest** listings (one fetch page): amount and currency as listed, listing id, indexed (listed) time, item id and the **seller account name**. Prices are stored as listed, and each snapshot is converted once with the rate current when it was taken, which is stored on it and frozen (ADR 0002).
+Each snapshot keeps **at least the 10 cheapest** listings (one fetch page): amount and currency as listed, listing id (the item id is the same hash, so not kept apart), indexed (listed) time and the **seller account name**. Prices are stored as listed, and each snapshot is converted once with the rate current when it was taken, which is stored on it and frozen (ADR 0002).
 
 A search returns listings in whatever currency each seller listed (exalted, divine, chaos and so on). We keep **amount and currency as listed on every listing**, and convert **per row** with the frozen rate. A client can therefore see each listing in its listed currency as well as in base or divine, and compare which is cheapest.
 
@@ -122,7 +122,15 @@ Decision. Items 2 and 3 were decided by the coordinator on the owner's behalf on
 2. An id that doesn't decode (a legacy short id) is refused at registration with a clear message. It is **never** sent to the site to be resolved.
 3. Registration also accepts a **query object** directly (JSON in the request body), for either realm. It goes through the same canonicalisation, so it dedupes with link-based registrations. This is the way for anything we can't decode, and what an API client like poe-queue would use if it already holds the query.
 
-**Open, one check before the PoE1 adapter is built:** one live request, at the normal rate, to confirm that a PoE1 search returns a gzip id that decodes to the submitted query, that `/api/trade/*` has the headers and shapes assumed above, that `securable` is the right status value on PoE1, **and whether PoE1 and PoE2 report the same `X-Rate-Limit-Policy`** (one shared budget or two). A live lookup per registration (to resolve short ids) is not part of the decision: no endpoint is known for it.
+**Live check, 2026-12-22** (owner-approved; `scripts/live-probe.sh` at 12s spacing (5 requests; the first PoE1 search was refused with a 400 for a bad base type and run again, 6 in all), then 2 more run by hand for the mixed-currency check, 8 trade requests in all; no login or cookie, no contact in the User-Agent, no 429 or restriction). Results, each marked:
+
+- **Verified:** `securable` is accepted on PoE1 (`/api/trade/search/{league}` answered 200, and the returned id's query keeps it).
+- **Verified:** a PoE1 search returns an id that is the base64url, gzipped query, and it decodes to exactly the submitted query. The same holds on PoE2. (The first PoE1 attempt got a 400, `Unknown item base type`: my query gave a unique's name as `type`; `type` is the base type and `name` the unique.)
+- **Verified:** `/api/trade/*` has the same shapes as `/api/trade2/*`: search gives `{id, total, result: [ids]}`, fetch gives `{result: [{id, listing, item}]}`. The PoE1 leagues list is `GET /api/trade/data/leagues`, `{result: [{id, realm, text}]}` (each league repeated three times in the answer, so a client dedupes it).
+- **Verified, and it changes the capacity numbers:** the rate limits are the same in both realms, and **PoE1 and PoE2 share one budget** (same `X-Rate-Limit-Policy`, one set of counters). Search is policy `trade-search-request-limit`, rule `Ip`: `5:10:60, 15:60:300, 30:300:1800, 600:21600:3600`. Fetch is its own policy, `trade-fetch-request-limit`: `12:4:10, 16:12:300, 50:300:300, 1000:21600:1800`. The fourth search rule, **600 per 6 hours, is about 100 searches an hour**, not the 360 an hour the 30 per 5 minutes suggested. Fetch does not count against the search limit, and one fetch per search stays under its own (1000 per 6 hours).
+- **Refuted:** that a listing's item id is separate information. In both realms `item.id` equals the listing id (`id`), so storage keeps one hash (ADR 0002).
+- **Verified:** fetch carries the listing id, `listing.indexed` (RFC 3339, `Z`), the price (`{type, amount, currency}`) and `listing.account` (`name`, `online`, `lastCharacterName`, `language`, `realm`).
+- **Still unverified:** how `sort: {price: asc}` orders mixed currencies. A third and fourth request tried a PoE2 search filtered to 0.9 to 3 divine; the filter's `option: divine` matches only listings priced in divine, so all 10 came back in divine (Scout, same day: 1 divine is about 322.5 exalted and 1 chaos about 11.3). A query whose cheapest page mixes currencies needs another approach. Also unverified: the exact path of the account filter. 8 requests in all.
 
 ## Terms of Use risk
 
@@ -141,7 +149,7 @@ What a public service changes:
 ## Consequences
 
 - Prices for any search, in both realms, are available to anyone, and poe-queue can drop its own trade code.
-- Capacity is the scarce resource, about 360 searches an hour for everything (ADR 0003 deals with how to share it). The service can't promise fresh data for every search anyone registers.
+- Capacity is the scarce resource, about 100 searches an hour for everything, both realms together (ADR 0003 deals with how to share it). The service can't promise fresh data for every search anyone registers.
 - Everything is public, so there is nothing private to protect, and nothing to personalise server-side.
 - Two copies of the trade client exist until poe-queue lets go of its own.
 - A search the site later rejects (an unknown stat after a patch) goes `expired` and stops being refreshed, as in poe-queue ADR 0016.
