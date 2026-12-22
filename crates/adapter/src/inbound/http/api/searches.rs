@@ -119,6 +119,8 @@ pub async fn register(
             state: record.state,
             interval_s: record.interval_s,
             next_due: record.next_due,
+            last_view: record.last_view,
+            demand_score: record.demand_score,
         };
         match tokio::time::timeout(
             state.first_snapshot_wait,
