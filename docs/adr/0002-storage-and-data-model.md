@@ -2,7 +2,7 @@
 
 ## Status
 
-**Decided** (approved by the project owner on 2026-12-22): the persistence approach: SQLite, Litestream to R2, Parquet exports of finished leagues, HTTP caching for read scale, repository ports. **Proposed:** the tables, access patterns, caching rules and retention below, which follow from it and will be adjusted when built. The currency rates source for PoE2 is decided; the PoE1 source is proposed.
+**Decided** (approved by the project owner on 2026-12-22): the persistence approach: SQLite, Litestream to R2, Parquet exports of finished leagues (public without sellers, private with them), HTTP caching for read scale, repository ports. **Proposed:** the tables, access patterns, caching rules and retention below, which follow from it and will be adjusted when built. The currency rates source for PoE2 is decided; the PoE1 source is proposed.
 
 ## Context
 
@@ -36,9 +36,8 @@ Why not Postgres now: the writes are tiny and the data is append-only. A single 
 
 Reads dominate, and most of them ask for data that can't change.
 
-- A history response depends on the data **and on the rates version** used to convert it. The request takes `rv` (default: the current version) and the response always echoes the `rv` it used, in the body and in the ETag.
-- A response may get `public, max-age=31536000, immutable` only when **all** hold: `rv` was given explicitly, `from` and `to` are explicit and fully in the past (closed buckets), and **no snapshot in the range is `no_rates`** (those can still be repriced). Otherwise it is short-lived. Without an explicit `rv` a client can't cache for a year, which is how stale data under a long TTL is ruled out.
-- `currency_rates` takes **corrections**: a correction or a new rates source inserts rows under a new `rates_version`; nothing is rewritten. Old versions stay readable, so an old URL with its `rv` stays valid and correct. The UI reads the current `rv` from a short-lived endpoint and puts it in the URLs it builds.
+- A snapshot's prices are converted once, when it is taken, with the rate then, and **frozen** (see Notes). So a history response for a closed range never changes, with one exception: a `no_rates` snapshot (taken when no rate was available) is filled once later and then frozen.
+- A response may get `public, max-age=31536000, immutable` only when `from` and `to` are explicit and fully in the past (closed buckets) **and no snapshot in the range is still an unfilled `no_rates`**. Otherwise it is short-lived. Ranges that include the current bucket are always short-lived.
 - Recent data and "latest" are short: `max-age` of one to a few minutes, plus `stale-while-revalidate`.
 - ETags on every response; `If-None-Match` answers 304 without touching the data.
 - A CDN in front (Cloudflare, free tier) takes the load. The origin would then see roughly one request per cacheable URL per TTL per edge location. **Unverified:** that Cloudflare's free tier caches these responses at all (JSON without a file extension is not cached by default and needs a Cache Rule), and how many requests the origin really sees, since each edge location fetches separately. Measure before relying on it.
@@ -52,10 +51,12 @@ When a league ends (ADR 0001) its history is exported to **Parquet** files on R2
 
 - is the **public bulk download** (a stable URL under R2's public bucket or a custom domain), with a schema document;
 - **never contains seller names** (ADR 0001), and sits in the public bucket, separate from the private Litestream replica;
-- keeps prices as listed, plus the currency rates table, so any consumer can convert;
-- lets the live database stay small: after the grace period the league's snapshots and listings are deleted and the file is vacuumed.
+- keeps prices as listed plus each snapshot's frozen median and cheapest in the base currency. It contains **no rates and no catalogue prices**: those are PoE2 Scout's and poe.ninja's to publish, not ours (ADR 0001);
+- lets the live database stay small: after the grace period the league's snapshots and listings leave it, in batches (see Consequences).
 
-**Archived charts come from the live database, not from Parquet:** when a league ends, a job fills `archive_series` (below) with each search's downsampled series at the fixed resolutions, and charts of that league are served from it, so they cost nothing and add no dependency. The Parquet files are only for downloads.
+**Seller data is archived privately, not discarded.** Sellers are kept indefinitely (ADR 0001), so before the league's listings leave the live database a second export writes them, **with seller accounts**, to a **private** Parquet partition in a private bucket (the Litestream one under another prefix is fine; never the public bucket). The public export has the same rows without sellers.
+
+**Archived charts come from the live database, not from Parquet:** when a league ends, a job fills `archive_series` (below) with each search's downsampled series at the fixed resolutions, and charts of that league are served from it, so they cost nothing and add no dependency. The Parquet files are only for downloads. `archive_series` has only 1 h, 6 h and 1 d buckets; a request for `15m` on an archived league is answered at `1h` and the response says which resolution it used.
 
 ### Repository ports
 
@@ -85,13 +86,13 @@ CREATE TABLE searches (
     query       TEXT NOT NULL,          -- canonical JSON, stored once
     label       TEXT NOT NULL,          -- public, derived from the query, never caller-supplied
     created_at  INTEGER NOT NULL,
-    state       TEXT NOT NULL,          -- 'pending' | 'active' | 'dormant' | 'expired' | 'ended'
+    state       TEXT NOT NULL,          -- 'pending' (no snapshot yet) | 'active' | 'dormant' | 'expired' | 'ended'
     interval_s  INTEGER NOT NULL,       -- current refresh interval (ADR 0003)
     next_due    INTEGER NOT NULL,       -- unix seconds
     last_view   INTEGER NOT NULL,       -- last view, for dormancy
     demand_score INTEGER NOT NULL DEFAULT 0   -- sum of search_demand over the last 7 days, refreshed with the flush
 );
-CREATE INDEX searches_due ON searches (next_due) WHERE state IN ('pending', 'active');
+CREATE INDEX searches_due ON searches (next_due) WHERE state IN ('pending', 'active');   -- the scheduler query repeats this predicate verbatim; check with EXPLAIN QUERY PLAN in a test
 CREATE INDEX searches_popular ON searches (league_id, demand_score DESC, id DESC);   -- keyset (score, id)
 CREATE INDEX searches_recent  ON searches (league_id, created_at DESC, id DESC);    -- keyset (created_at, id)
 
@@ -108,9 +109,9 @@ CREATE TABLE snapshots (
     taken_at   INTEGER NOT NULL,
     outcome    TEXT NOT NULL,           -- priced | no_listings | expired | no_rates
     total      INTEGER NOT NULL,        -- the site's result count
-    median     REAL,                    -- median of the 5 cheapest, in the league's base currency at taken_at; NULL unless priced
+    median     REAL,                    -- median of the 5 cheapest, in the base currency, converted when taken, then frozen
     cheapest   REAL,
-    rates_version INTEGER,              -- which rates produced the two columns above
+    base_per_divine REAL,               -- the divine rate used, so a chart can show divine; frozen with the two above
     UNIQUE (search_id, taken_at)
 );
 
@@ -133,30 +134,14 @@ CREATE TABLE snapshot_listings (        -- what the snapshot saw
     listing_ref INTEGER NOT NULL REFERENCES listings(id),
     amount      REAL NOT NULL,
     currency    TEXT NOT NULL,          -- as listed: 'chaos', 'divine', ...
+    rate        REAL,                   -- base currency per unit of `currency` when taken; NULL for a no_rates snapshot until filled
     PRIMARY KEY (snapshot_id, rank)
-) WITHOUT ROWID;
-
-CREATE TABLE rates_versions (
-    version    INTEGER PRIMARY KEY,
-    created_at INTEGER NOT NULL,
-    source     TEXT NOT NULL,           -- 'poe2scout', 'poe.ninja', 'correction', ...
-    note       TEXT
-);
-
-CREATE TABLE currency_rates (           -- append-only: a correction is a new version
-    league_id INTEGER NOT NULL REFERENCES leagues(id),
-    currency  TEXT NOT NULL,
-    taken_at  INTEGER NOT NULL,
-    version   INTEGER NOT NULL REFERENCES rates_versions(version),
-    per_divine REAL NOT NULL,           -- or per exalted/chaos: the base is decided with the source
-    PRIMARY KEY (league_id, currency, taken_at, version)
 ) WITHOUT ROWID;
 
 CREATE TABLE archive_series (           -- filled when a league ends; serves archived charts
     search_id  INTEGER NOT NULL REFERENCES searches(id),
     resolution TEXT NOT NULL,           -- '1h' | '6h' | '1d'
     bucket     INTEGER NOT NULL,        -- bucket start, unix seconds
-    rates_version INTEGER NOT NULL,
     median_mid REAL, median_low REAL, median_high REAL,
     total_avg  REAL,
     PRIMARY KEY (search_id, resolution, bucket)
@@ -165,24 +150,24 @@ CREATE TABLE archive_series (           -- filled when a league ends; serves arc
 
 Notes:
 
-- **Prices are stored as listed** and converted at read time with the rates in effect at that snapshot's time (`currency_rates`, newest `taken_at` not after the snapshot's, for the chosen version). A better rate source later re-prices old history under a new version without touching the old.
-- **Rates sources.** PoE2: **PoE2 Scout** (decided, poe-queue ADR 0003). PoE1: PoE2 Scout doesn't cover PoE1. **Proposed:** poe.ninja, which poe-queue ADR 0003 already uses as a complement; I did not check that its PoE1 currency data is available the same way, so that is unverified. poe-queue needs the league's divine rate, not a full table.
-- **Snapshots with no listings** (`no_listings`, `expired`) have no `snapshot_listings` rows. `no_rates` ones keep their rows so they can be priced later (as poe-queue ADR 0016).
+- **Prices are stored as listed, converted once and frozen.** When a snapshot is taken, each listing is converted with the **current rate** from the rates source and the rate used is stored on the row (`rate`, plus `base_per_divine` on the snapshot), together with the median and cheapest computed from them. Nothing is converted again at read time. There is **no rates table of our own**: the current rates are fetched from the source and held in memory, and only the rates actually used are kept, on the rows. Units for display are `base` (exalted on PoE2, chaos on PoE1) and `divine`, using the snapshot's `base_per_divine`.
+- **`no_rates` snapshots.** If no rate exists when the snapshot is taken, its rows keep their listed prices with `rate = NULL`, `outcome = no_rates`. A background job fills them once rates for that time exist, **from PoE2 Scout's rate history** (for example `GET /{realm}/Leagues/{league}/Currencies/Pairs/{a}/{b}/History?limit&endEpoch`, poe-queue ADR 0016), sets `rate`, `median`, `cheapest`, `base_per_divine` and `outcome = priced`, and then the snapshot is frozen like any other. **Unverified, pending one live request:** how fine-grained that history is, how far back it goes, whether past leagues stay available, and PoE1 (poe.ninja) history coverage. A snapshot that can't be filled stays `no_rates` and charts as a gap.
+- **Rates sources.** PoE2: **PoE2 Scout** (decided by the owner, 2026-12-22). PoE1: PoE2 Scout doesn't cover PoE1. **Proposed:** poe.ninja, which poe-queue ADR 0003 already uses as a complement; unverified that its PoE1 currency data and history are available the same way.
+- **Snapshots with no listings** (`no_listings`, `expired`) have no `snapshot_listings` rows. `no_rates` ones keep their rows so they can be priced later.
 - **No `CHECK` constraints on text enums**: SQLite can't alter them without a rebuild; the Rust side parses and rejects unknown values (poe-queue ADR 0016).
 - **Rollups only if needed.** A history read over a long range must downsample (below); if that is too slow on the live table, add `snapshot_rollups (search_id, bucket, start, median_low, median_mid, median_high, total_avg)` written when a bucket closes. Don't build it first: the unique index on `snapshots (search_id, taken_at)` (a covering one if the build needs it) makes one search's range a single scan, and the 15 minute floor means **at most 96 snapshots a search a day**, so a month is under 3,000 rows. SQLite has no median aggregate, so buckets are computed in Rust over that range.
-- **Medians are computed once**, in the application, and stored on the snapshot (`median`, `cheapest`) so charts don't re-derive them from listings. They are a cache of a pure function of the listings and the rates; a new `rates_version` recomputes them in a background job, and a `no_rates` snapshot is repriced the same way once rates exist. Reads convert them to the requested unit with the rates of that version.
+- **Medians are computed once**, in the application, when the snapshot is taken (or filled), and stored on it so charts don't re-derive them from listings. They are frozen: no job recomputes them later.
 
 ### Access patterns
 
 | Pattern | How |
 |---|---|
-| **Register** (idempotent) | Canonicalise and hash in the domain. `INSERT … ON CONFLICT(hash) DO NOTHING`, then select the row. A new search gets `next_due = now` and `state = active`, subject to the budget policy (ADR 0003). |
-| **Scheduler: next due** | `SELECT id FROM searches WHERE state = 'active' AND next_due <= ? ORDER BY next_due LIMIT n` on the partial index. The worker takes the oldest, hands it to the trade queue, and sets `next_due = taken_at + interval_s` when the snapshot is written. A request in flight when the process stops is just due again. |
+| **Register** (idempotent) | Canonicalise and hash in the domain. `INSERT … ON CONFLICT(hash) DO NOTHING`, then select the row. A new search gets `next_due = now` and `state = 'pending'` (it becomes `active` when its first snapshot is written), subject to the budget policy (ADR 0003). |
+| **Scheduler: next due** | `SELECT id FROM searches WHERE state IN ('pending', 'active') AND next_due <= ? ORDER BY next_due LIMIT n`, which repeats the partial index's predicate exactly (SQLite only uses a partial index when the query's condition matches it; a plain `state = 'active'` would not use this one). The worker takes the oldest, hands it to the trade queue, and sets `next_due = taken_at + interval_s` when the snapshot is written. A request in flight when the process stops is just due again. |
 | **Append snapshot + listings** | One transaction: upsert sellers and listings (by `listing_id`), insert the snapshot, insert up to 10 `snapshot_listings`, update `next_due` and the search's `state`. One write transaction per snapshot, so about 6 writes a minute: nowhere near SQLite's limits. |
-| **History range read with downsampling** | `SELECT … FROM snapshots WHERE search_id = ? AND taken_at >= ? AND taken_at < ?`, then buckets (a time bucket derived from the requested resolution) taking the median, min and max of the snapshot medians. Grouped by `taken_at / :bucket` in Rust (SQLite has no median). Resolutions are fixed (15m, 1h, 6h, 1d) so that URLs repeat and cache. |
+| **History range read with downsampling** | `SELECT … FROM snapshots WHERE search_id = ? AND taken_at >= ? AND taken_at < ?`, then buckets (a time bucket derived from the requested resolution) taking the median, min and max of the snapshot medians. Grouped by `taken_at / :bucket` in Rust (SQLite has no median). Resolutions are fixed (15m, 1h, 6h, 1d) so that URLs repeat and cache; archived leagues have 1h, 6h and 1d only. |
 | **Batch latest + sparkline for many ids** | `WHERE search_id IN (…)` with the latest snapshot per search (a correlated subselect on the unique key) and the last N buckets. One query per batch, capped at, say, 100 ids.  |
-| **Browse a league / popular searches** | `searches_popular` for `sort=popular`, `searches_recent` for `sort=recent`, keyset paging on `(score or created_at, id)` so ties page stably. Public fields only: label, public id, latest price. |
-| **Currency rates over time** | Range read on `currency_rates` by league and currency; the same downsampling. |
+| **Browse a league / popular searches** | `searches_popular` for `sort=popular`, `searches_recent` for `sort=recent`, keyset paging on `(score or created_at, id)` so ties page stably. Popular paging is **best effort**: scores change between page requests, so a client can see a search twice or miss one. Public fields only: label, public id, latest price. |
 | **Bulk export** | A league's rows streamed to Parquet by a job that runs after the league ends (and for a current league, as a nightly snapshot of closed days if the owner wants it), without sellers. Read-only transaction on the live file; never blocks the writer under WAL. |
 | **Demand counters** | Views are noted in memory as distinct clients per search per day and flushed in a batch every minute into `search_demand`, `last_view` and `demand_score` (definition in ADR 0003), so a read never causes a write transaction. Losing the day's in-memory set on a crash undercounts, which is fine. |
 
@@ -192,9 +177,9 @@ Notes:
 - Reads scale with the CDN, not with the database. Cache correctness depends on cache headers and on the UI using round ranges; both must be tested.
 - The write path never competes with reads for locks in WAL mode, but a very long read transaction (the export) holds back checkpointing and grows the WAL. The export reads from a copy or in bounded chunks (**Open**).
 - Deleting rows doesn't shrink the file, and a full `VACUUM` rewrites it and **blocks the single writer** for its duration. So the database is created with `auto_vacuum = INCREMENTAL` (it can only be set at creation or by a `VACUUM`), deletes run in small batches, and `PRAGMA incremental_vacuum(N)` returns pages in steps between snapshots. Freed pages are reused anyway, so the file stops growing once leagues turn over. A full `VACUUM` is for maintenance windows only, and needs free disk of up to the DB's size.
-- **Permanent leagues** (Standard, Hardcore) never end, so they would grow for ever. Proposed: full detail (listings) for 90 days; older `snapshot_listings` rows are exported to a Parquet partition per month, then deleted in batches; `snapshots` (small, with their medians) are kept and older ones are folded into `archive_series` at 1 h and 1 d. Their searches get the normal budget tiers, so growth is low. The 90 days is **Proposed**.
-- Seller accounts live in their own table, so a retention rule (ADR 0001) can null or delete them without touching prices.
-- The disk is the one thing to lose between two Litestream syncs. That is accepted: it is public data we gathered ourselves, and the series continues.
+- **Permanent leagues** (Standard, Hardcore) never end, so they would grow for ever. Proposed: full detail (listings) for 90 days; older `snapshot_listings` rows (with sellers) are exported to a private Parquet partition per month, and a public one without sellers, then deleted in batches; `snapshots` (small, with their medians) are kept and older ones are folded into `archive_series` at 1 h and 1 d. Their searches get the normal budget tiers, so growth is low. The 90 days is **Proposed**.
+- Seller accounts live in their own table, so a deletion on request can null or delete them without touching prices; it must also rewrite the private Parquet partitions that hold them. By default nothing deletes sellers: the archive moves them to the private bucket.
+- The disk is the one thing to lose between two Litestream syncs. That is accepted: the data is gathered again by the next snapshot, and the series continues.
 
 ## Not done
 

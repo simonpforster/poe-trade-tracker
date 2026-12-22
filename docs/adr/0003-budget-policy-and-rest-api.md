@@ -26,7 +26,7 @@ How many searches the public share holds at one interval (270 an hour divided by
 |---|---|---|---|---|---|
 | Searches the public share can hold, all at that interval | 67 | 270 | 810 | 1,620 | 6,480 |
 
-A realistic mix, for scale: 10 searches at 15 min use 40 an hour, 40 at 1 h use 40, 150 at 3 h use 50, 200 at 6 h use 33 and 400 at 24 h use 17: 163 an hour of the 270, **about 800 searches** kept at least daily, with room to spare. A few dozen searches get a fresh chart; most get one point a day. That is a hard ceiling, not something to tune.
+A realistic mix, for scale: 10 searches at 15 min use 40 an hour, 40 at 1 h use 40, 150 at 3 h use 50, 200 at 6 h use 33 and 400 at 24 h use 17: 180 an hour of the 270, **about 800 searches** in all, kept at least daily, with room to spare. That mix is a typical load, not the limit. A few dozen searches get a fresh chart; most get one point a day. **The hard ceiling** is every search at the 24 h tier: 270 an hour × 24 hours = **6,480 searches**, and it halves to 3,240 if the fetch counts against the same limit, or if the realms turn out to share a budget in a way worse than assumed. It is a limit of the trade site, not something to tune.
 
 ## Part 1: Budget policy
 
@@ -41,14 +41,14 @@ A realistic mix, for scale: 10 searches at 15 min use 40 an hour, 40 at 1 h use 
 ### Decision: (C), with tiers, a floor and caps
 
 1. **Demand sets the tier.** The tiers are **15 min, 1 h, 3 h, 6 h and 24 h**, then **dormant** after 14 days without a view. The scheduler picks the tier each time it writes a snapshot.
-2. **What demand is.** A *view* is a request for the search's page, `GET /searches/{id}`, its listings or `latest`, from one client. Clients are keyed by IP (IPv6 by its /64). Long-cached immutable history URLs are not views: behind a CDN they don't reach the origin (ADR 0002), while pages and `latest` responses have a TTL of a minute or two so every active hour reaches it. The **demand score** of a search is the sum, over the last **7 calendar days (UTC)**, of the number of *distinct clients* that viewed it that day. One client counts once a day, however often it asks, so a cron job from one IP adds at most 7 to a score.
+2. **What demand is.** A *view* is a request for the search's page, `GET /searches/{id}`, its listings or `latest`, from one client. Clients are keyed by IP (IPv6 by its /64), taken from the trusted CDN's client-IP header and accepted only from the CDN's addresses. A `GET /latest?ids=` batch is **not** a view of each id (a script could inflate a hundred searches at once); only a single search's page, `GET /searches/{id}` or its listings count. Long-cached immutable history URLs are not views: behind a CDN they don't reach the origin (ADR 0002), while pages and search responses have a TTL of a minute or two, so every day in which anyone looks reaches the origin. Demand is therefore a **proxy** for real interest and depends on the CDN's behaviour; the thresholds below are **untested** guesses. The **demand score** of a search is the sum, over the last **7 calendar days (UTC)**, of the number of *distinct clients* that viewed it that day, so the score counts **client-days**. One client counts once a day, however often it asks, so a cron job from one IP adds at most 7 to a score.
    - Stored in `search_demand (search_id, day, clients)`, at most 7 live rows per search plus today's (older rows deleted). Today's distinct set lives in memory as truncated hashes (capped, say 1,000 per search) and its count is flushed every minute; a restart loses the day's set and undercounts, which is acceptable.
-   - Suggested thresholds on the score (**tune**): 50 or more for 15 min, 20 for 1 h, 10 for 3 h, 8 for 6 h, 1 for 24 h. A single script therefore can't buy a tier above 24 h (its best score is 7); it takes eight or more distinct clients a week to reach 6 h.
-3. **The budget guard.** The tiers are tuned so that the sum of `1 / interval` of public searches stays under the public share (270 an hour). When it doesn't, the scheduler stretches all tiers by the same factor, slowest tier first reaching dormancy earlier, and `/status` says so. That is (B) as a fallback inside (C).
-4. **Dormancy.** A search without a view for **14 days** goes dormant: history kept and readable, no refresh. A view of a dormant search in a running league **wakes** it: the wake is recorded in the same batched demand flush (the read path doesn't write), and the next scheduler pass takes it as a background request, starting at the 24 h tier until demand builds. Wakes are limited per IP (suggest 10 an hour) and globally (suggest 30 an hour, inside the public share). A search in an ended league is `ended`, not dormant, and never wakes.
+   - Suggested thresholds on the score (**tune**): 50 or more for 15 min, 20 for 1 h, 10 for 3 h, 8 for 6 h, 1 for 24 h. A single script therefore can't buy a tier above 24 h (its best score is 7); it takes eight or more client-days a week to reach 6 h. A search with score 0 (no view in 7 days) that was viewed 8 to 13 days ago has no tier of its own: it **stays at 24 h** until the 14 days pass and it goes dormant.
+3. **The budget guard.** The tiers are tuned so that the sum of `1 / interval` of public searches stays under the public share (270 an hour). When it would not, the scheduler stretches **every tier's interval by the same factor** (the sum divided by 270); no search is made dormant early by this, only by the 14 day rule. `/status` reports the factor. That is (B) as a fallback inside (C).
+4. **Dormancy.** A search without a view for **14 days** goes dormant: history kept and readable, no refresh. A view of a dormant search in a running league **wakes** it: the wake is recorded in the same batched demand flush (the read path doesn't write), and the next scheduler pass takes it as a background request, starting at the 24 h tier until demand builds. A `POST /searches` for a dormant search wakes it too. Wakes are limited per IP (suggest 10 an hour) and globally (suggest 30 an hour, inside the public share). A search in an ended league is `ended`, not dormant, and never wakes.
 5. **First snapshot.** A *new public* search gets one snapshot at once through the **interactive lane** (poe-queue ADR 0015), which has its own cap of 10 percent (36 an hour). When the cap is reached the registration still succeeds, and the first snapshot joins the schedule (state `pending`). A batch registration (future, below) would never take an immediate snapshot either: it joins the schedule, due now and ordered after anything already due.
 6. **Per-IP limits against abuse**, since there are no accounts (suggest, **tune**): 20 registrations per IP per hour; 25 distinct new searches per IP per day; a global circuit breaker of 200 registrations an hour. They apply to registering, not reading: reads of existing data are limited only by a plain request rate limit at the edge. Registering a search that is *already tracked* is a plain read: it returns 200, is not counted against the limits and is allowed even at capacity.
-7. **A hard ceiling.** If the public share can't hold the active searches even at the 24 h tier and with dormancy (more than about **6,480** active, see the table), registering a *new* search returns "at capacity" (A, as the last resort).
+7. **A hard ceiling.** If the public share can't hold the active searches even at the 24 h tier and with dormancy (more than about **6,480** active: 270 an hour × 24 hours, see the table), registering a *new* search returns "at capacity" (A, as the last resort).
 
 Why (C) over the others: (A) wastes the budget on squatters and punishes late arrivals; (B) makes every chart worthless at scale. (C) matches the point of the product, which is that the searches people look at have recent data.
 
@@ -62,7 +62,7 @@ poe-queue integration is deferred by the owner (2026-12-22); the service comes f
 
 ## Part 2: REST API v1 (sketch)
 
-JSON over HTTPS, `/api/v1`. A search's id is the hex of the first 16 bytes of its hash (32 characters); that is the only form. Realm and league are in the data, not the path, except where noted. Prices are returned in the requested `unit` (`divine`, `chaos` or `exalted`) and also as listed where it makes sense. **Seller names never appear.** Everything is public and read-only except registration. The OpenAPI document is generated from the code (next section).
+JSON over HTTPS, `/api/v1`. A search's id is the hex of the first 16 bytes of its hash (32 characters); that is the only form. Realm and league are in the data, not the path, except where noted. Prices are returned in the requested `unit` (`base`, which is exalted on PoE2 and chaos on PoE1, or `divine`, from the rate frozen on each snapshot) and also as listed where it makes sense. **Seller names never appear.** Everything is public and read-only except registration. The OpenAPI document is generated from the code (next section).
 
 ```yaml
 openapi: 3.1.0
@@ -98,8 +98,8 @@ paths:
       parameters:
         - { name: from,       in: query, schema: { type: integer }, description: unix seconds, bucket aligned }
         - { name: to,         in: query, schema: { type: integer } }
-        - { name: resolution, in: query, schema: { enum: [15m, 1h, 6h, 1d] } }
-        - { name: unit,       in: query, schema: { enum: [divine, chaos, exalted] } }
+        - { name: resolution, in: query, schema: { enum: [15m, 1h, 6h, 1d] }, description: archived leagues serve 1h, 6h and 1d; 15m is answered at 1h and the response says so }
+        - { name: unit,       in: query, schema: { enum: [base, divine] } }
       responses:
         '200':
           description: points with median, low, high, listing total; gaps marked by outcome
@@ -110,13 +110,11 @@ paths:
       parameters:
         - { name: ids,   in: query, schema: { type: string }, description: up to 100, comma separated }
         - { name: spark, in: query, schema: { type: integer, maximum: 48 }, description: last N hourly buckets }
-        - { name: unit,  in: query, schema: { enum: [divine, chaos, exalted] } }
+        - { name: unit,  in: query, schema: { enum: [base, divine] } }
   /api/v1/leagues:
     get: { summary: Leagues of both realms with state (running, ended, archived) }
   /api/v1/leagues/{realm}/{league}/searches:
     get: { summary: Browse, sort=popular|recent, keyset paged on (sort key, id), public fields only }
-  /api/v1/leagues/{realm}/{league}/rates:
-    get: { summary: Currency rates over time, with from, to, resolution }
   /api/v1/exports:
     get: { summary: Finished leagues and their Parquet download URLs on R2 }
   /api/v1/status:

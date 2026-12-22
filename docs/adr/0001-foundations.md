@@ -2,7 +2,7 @@
 
 ## Status
 
-The decisions 1 to 10 below were made by the project owner on 2026-12-22 and are **Decided**, as are the seller-name rule (6) and the budget policy (ADR 0003). The following are **Proposed** (the author's design, for the owner to confirm): the canonicalisation details in 5, the chart specifics in 9, the whole league lifecycle section and the PoE1 id handling, which the coordinator chose and the owner may overrule. Anything marked **Open** or **unverified** is not settled. Storage is ADR 0002; the budget policy and the REST API are ADR 0003.
+The decisions 1 to 11 below were made by the project owner on 2026-12-22 and are **Decided**, as are the seller-name rule (6) and the budget policy (ADR 0003). The PoE1 id handling is **Decided** too: the coordinator chose it and the owner didn't object. The following are **Proposed** (the author's design, for the owner to confirm): the canonicalisation details in 5, the chart specifics in 9 and the whole league lifecycle section. Anything marked **Open** or **unverified** is not settled. Storage is ADR 0002; the budget policy and the REST API are ADR 0003.
 
 ## Context
 
@@ -48,11 +48,11 @@ A search is identified by its query, not by its URL. Registration does this:
    - set `status` to `{"option": "securable"}`. On PoE1 that status value is **unverified**; check it in the live request below;
    - drop `sort` from the canonical form. It is **restored before sending**: the request is sent with `"sort": {"price": "asc"}`, as poe-queue ADR 0012 does, so the 10 listings fetched are the cheapest;
    - **reject** a query that filters on an account (the trade site's `trade_filters` account filter; the exact path is unverified). The canonical query is public, and an account name in it would publish a seller. Rejecting, not stripping, because stripping would change what the search means and record the wrong data (error type `account-filter`);
-   - serialise as **RFC 8785 (JCS)**: keys sorted recursively, numbers in their shortest form, strings in Unicode NFC. Array order is kept, because it can matter (stat groups). Without a fixed number and Unicode form two clients that mean the same search would hash differently.
+   - serialise as **JCS plus NFC**: first convert every string and key to Unicode NFC, then serialise as RFC 8785 (keys sorted recursively, numbers in their shortest form). RFC 8785 doesn't normalise Unicode itself, so an off-the-shelf JCS crate alone would hash differently from us. **Reject** numbers outside ±2^53, which JCS can't represent exactly. Array order is kept, because it can matter (stat groups). Without a fixed number and Unicode form two clients that mean the same search would hash differently.
 4. Hash `realm \0 league \0 canon_version \0 canonical JSON` with SHA-256 (NUL-separated, so the fields can't run together). The search's **public id is the first 16 bytes, in hex, stored in its own unique column** (ADR 0002), not recomputed as a prefix. The full hash is stored but not exposed. A collision on those 16 bytes is rejected at insert as an error.
 5. Store the canonical query once.
 
-Public labels are **derived from the query** (item name or type and a short filter summary), never typed by a caller, so nobody can publish arbitrary text through a registration.
+Public labels are **derived from the query** (item name or type and a short filter summary), never typed by a caller. It still contains text from the query (an item name, or free text in a filter), so it is length-limited and escaped, and not guaranteed to be harmless. The query itself is public (`include=query` in the API), because users need it to reproduce the search on the trade site; the account filter is the one thing rejected.
 
 Different URLs for the same search (`/live`, a query string, a differently ordered key, a `sort` change) collapse to one tracked search. Registering it again is a no-op that returns the existing search.
 
@@ -62,7 +62,7 @@ Leagues are matched case-sensitively as the site spells them, after percent-deco
 
 ### 6. Raw listings are kept
 
-Each snapshot keeps **at least the 10 cheapest** listings (one fetch page): amount and currency as listed, listing id, indexed (listed) time, item id and the **seller account name**. Prices are stored as listed and converted when read (ADR 0002), so a better rate source can be applied to old points under a new rates version.
+Each snapshot keeps **at least the 10 cheapest** listings (one fetch page): amount and currency as listed, listing id, indexed (listed) time, item id and the **seller account name**. Prices are stored as listed, and each snapshot is converted once with the rate current when it was taken, which is stored on it and frozen (ADR 0002).
 
 Seller names are stored and **kept indefinitely** (owner, 2026-12-22), and are **never exposed publicly**: not in the API, not in the Parquet dumps, not in any public bucket, not in a query label. Republishing sellers in bulk is a GDPR and ToS concern, and a seller name is personal data. Because they live in the database, its Litestream replica goes in a **private** bucket, separate from the public export bucket (ADR 0002). A deletion on request (a seller asking to be removed) is possible, since sellers have their own table, but there is no process for it yet.
 
@@ -88,14 +88,18 @@ Server-rendered HTML, inline critical CSS, small pages, lazy-loaded enhancement 
 
 Hexagonal architecture in a three-crate Cargo workspace (`domain`, `application`, `adapter`; poe-queue ADR 0001), Axum, sqlx with SQLite, Askama templates, the same Conventional Commits and git hooks (cheapest check first), the same CI chain and release-please releases. The scaffolding is a separate piece of work; this ADR doesn't specify it.
 
+### 11. Don't duplicate what others already publish
+
+PoE2 Scout and poe.ninja already publish currency rates and catalogue prices, and they keep their history. We publish **only what only we have: trade search snapshots and listings**. So there is no public currency-history endpoint, no mirroring of catalogue prices, and no rates in the dumps. Rates are used only to convert listed prices into the base currency, and the only rates we keep are those actually used, stored on the snapshots that used them (ADR 0002). PoE2 Scout is the rates source for PoE2 (decided); poe.ninja for PoE1 is Proposed.
+
 ## League lifecycle (Proposed)
 
 Leagues are discovered, not configured.
 
-- **Sources, Proposed and unverified.** PoE2: PoE2 Scout's league list (poe-queue ADR 0003 reads league names from it; its OpenAPI spec is scoped by realm and league, and I did not check the list endpoint). PoE1: the trade site's leagues data (I believe `/api/trade/data/leagues`, from memory, not checked) or PoE2 Scout doesn't cover PoE1. A source that doesn't use trade budget is preferred; if the only source is the trade site, the poll is one request an hour from the headroom share (ADR 0003). The adapter records each league with realm, `first_seen` and `ended_at`.
+- **Sources, Proposed and unverified.** PoE2: PoE2 Scout's league list (poe-queue ADR 0003 reads league names from it; its OpenAPI spec is scoped by realm and league, and I did not check the list endpoint). PoE1: the trade site's leagues data (I believe `/api/trade/data/leagues`, from memory, not checked), since PoE2 Scout doesn't cover PoE1. A source that doesn't use trade budget is preferred; if the only source is the trade site, the poll is one request an hour from the headroom share (ADR 0003). The adapter records each league with realm, `first_seen` and `ended_at`.
 - **Detect end:** a league ends when it disappears from the list or is flagged ended. The exact signal needs checking against a real league end (**Open**). Temporary leagues turn into Standard at their end; the service doesn't follow a search across that move. Standard and Hardcore (permanent leagues) never end and get the retention rules in ADR 0002 instead of an archive.
 - **On end:** mark the league `ended` (a search state, not dormancy), stop refreshing all its searches for good, keep reading allowed.
-- **Archive:** export the league's history to Parquet on R2 for download (ADR 0002), and **precompute** each search's downsampled series into a table in the live database (`archive_series`, ADR 0002). Charts of archived leagues are served from that table, so the Parquet files are only downloads. After a grace period (default 30 days) the raw snapshots and listings leave the live database.
+- **Archive:** export the league's history to Parquet on R2 for download (ADR 0002), and **precompute** each search's downsampled series into a table in the live database (`archive_series`, ADR 0002). Charts of archived leagues are served from that table, so the Parquet files are only downloads. After a grace period (default 30 days) the raw snapshots and listings leave the live database, after a private export that keeps the seller names (ADR 0002).
 - **Leagues that start mid-flight:** registering a search for a league we don't know yet triggers the league-list poll once; if it is still unknown the registration is refused ("unknown league").
 
 ## PoE1 search ids
@@ -123,7 +127,7 @@ What a public service changes:
 - **Visibility.** A public site that lists trade prices is easier for GGG to notice than a private queue. The risk is higher than it was for poe-queue.
 - **Blast radius.** A ban or restriction of our IP stops every search. Once poe-queue is proxied, it stops poe-queue's prices too. The gateway is a single point of failure for both.
 - **Demand-driven load.** Anonymous users can ask us to track searches. Every limit that keeps one person from spending the whole budget (ADR 0003) is also a ToS safeguard.
-- **Republished data.** We republish prices and, in the dumps, listings. GGG's terms about reusing site data haven't been checked by me and **should be read by the owner**. The seller-names rule (decision 6) is part of this.
+- **Republished data.** We republish prices and, in the public dumps, listings without sellers. GGG's terms about reusing site data haven't been checked by me and **should be read by the owner**. The seller-names rule (decision 6) is part of this.
 - **Mitigations:** one queue, the live headers as the only source of limits, a safety margin (poe-queue's `TRADE_RATE_MARGIN`), never retrying on 4xx, a User-Agent with a contact (`TRADE_CONTACT`), and a switch that pauses all trade requests while the service keeps serving stored data. History survives a ban of the IP; that is one reason the data is replicated off the machine.
 - **Multi-IP scraping to get more budget is ruled out** (ADR 0002, Context). It would be evading the limits, and it would make a ban far more likely.
 - **Open:** the OAuth client id and User-Agent form (poe-queue ADR 0015, undecided there); new applications couldn't be registered when that ADR was written.
