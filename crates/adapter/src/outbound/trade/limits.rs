@@ -32,7 +32,8 @@ struct Window {
     max: u64,
     period: Duration,
     /// Hits the site counted that we didn't send (another client on our
-    /// address). They are assumed to expire together, at the end of the window.
+    /// address). They are assumed to expire together, at the end of the window:
+    /// their real times are unknown, and this errs on the safe side.
     other: u64,
     observed_at: Instant,
 }
@@ -707,6 +708,20 @@ mod tests {
         // allows with the margin. Twelve hours is twice the longest window.
         let (_, longest) = pace(&mut limiter, &mut sent, Instant::now(), 1100, secs(41), 0);
         assert_eq!(longest, Duration::ZERO);
+        assert_never_at_the_limit(&sent);
+    }
+
+    /// Replays the sends against the real rules: no window ever holds `max`.
+    fn assert_never_at_the_limit(sent: &[Instant]) {
+        for (max, period) in [(5, 10), (15, 60), (30, 300), (600, 21_600)] {
+            for (i, at) in sent.iter().enumerate() {
+                let in_window = sent[..=i]
+                    .iter()
+                    .filter(|s| at.duration_since(**s) < secs(period))
+                    .count();
+                assert!(in_window < max, "{max}:{period} reached at send {i}");
+            }
+        }
     }
 
     #[test]
@@ -720,6 +735,7 @@ mod tests {
         // oldest send to leave (400s from now), never for a whole 6 hours.
         let (_, longest) = pace(&mut limiter, &mut sent, now, 60, Duration::ZERO, 0);
         assert!(longest <= secs(401), "{longest:?}");
+        assert_never_at_the_limit(&sent);
     }
 
     #[test]

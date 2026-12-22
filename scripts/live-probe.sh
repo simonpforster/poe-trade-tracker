@@ -9,6 +9,9 @@
 # OUT_DIR holds raw responses with seller account names: keep it outside the
 # repository, and never commit or publish it.
 #
+# The 8 requests of ADR 0001's live check: this script's run (6, one search
+# being run again after a 400) and 2 by hand for the mixed-currency check.
+#
 # Needs curl, jq, gzip and base64. Raw headers and bodies go to OUT_DIR; the
 # facts the ADRs list as unverified are printed.
 set -euo pipefail

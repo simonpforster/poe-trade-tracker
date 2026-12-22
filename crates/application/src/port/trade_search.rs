@@ -3,7 +3,7 @@ use poe_trade_tracker_domain::search::Search;
 
 /// One listing as the trade site returned it: the price in the currency the
 /// seller chose, and what storage keeps about the listing (ADR 0002).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct TradeListing {
     /// The site's listing id (a hash), the listing's identity. The item's id
     /// is the same hash, so it isn't kept apart.
@@ -15,6 +15,19 @@ pub struct TradeListing {
     pub indexed_at: Option<i64>,
     /// The seller's account name. Personal data: never public (ADR 0001).
     pub seller: Option<String>,
+}
+
+// Written by hand so that `{:?}` never prints a seller's account name.
+impl std::fmt::Debug for TradeListing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TradeListing")
+            .field("listing_id", &self.listing_id)
+            .field("amount", &self.amount)
+            .field("currency", &self.currency)
+            .field("indexed_at", &self.indexed_at)
+            .field("seller", &self.seller.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// What a search found: the site's count, and its cheapest instant buyout
@@ -68,4 +81,27 @@ pub trait TradeSearch: Send + Sync {
         search: &Search,
         priority: TradePriority,
     ) -> Result<SearchListings, TradeError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_never_has_the_seller() {
+        let listing = TradeListing {
+            listing_id: "abc".into(),
+            amount: 1.5,
+            currency: "divine".into(),
+            indexed_at: Some(1),
+            seller: Some("SomeAccount#1234".into()),
+        };
+        let found = SearchListings {
+            total: 1,
+            listings: vec![listing.clone()],
+        };
+        let shown = format!("{listing:?} {found:?}");
+        assert!(!shown.contains("SomeAccount"), "{shown}");
+        assert!(shown.contains("abc"));
+    }
 }

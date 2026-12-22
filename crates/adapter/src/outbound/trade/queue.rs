@@ -19,6 +19,8 @@ use super::limits::LimitState;
 use super::with_jitter;
 
 /// How often a request waits for a rate limit to lift before giving up.
+/// The most callers that wait on one search; more are refused as a full queue.
+const MAX_WAITERS: usize = 64;
 const MAX_LIMIT_HOLDS: u32 = 3;
 /// The longest the queue holds itself for a rate limit. A longer one (a
 /// penalty of minutes or hours) is reported to the caller instead, who tries
@@ -193,6 +195,11 @@ impl<U: Upstream> QueuedTradeSearch<U> {
                 Lane::Background => shared.capacity - shared.capacity / 4,
             };
             if let Some(pending) = state.pending.get_mut(&request) {
+                if pending.waiters.len() >= MAX_WAITERS {
+                    drop(state);
+                    shared.warn_refused("waiters", lane, "trade request refused");
+                    return Err(TradeError::QueueFull);
+                }
                 pending.waiters.push(tx);
                 // Someone now wants what a refresh was going to fetch.
                 if lane == Lane::Interactive && pending.lane == Lane::Background {

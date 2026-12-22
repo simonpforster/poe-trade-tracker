@@ -122,7 +122,7 @@ Decision. Items 2 and 3 were decided by the coordinator on the owner's behalf on
 2. An id that doesn't decode (a legacy short id) is refused at registration with a clear message. It is **never** sent to the site to be resolved.
 3. Registration also accepts a **query object** directly (JSON in the request body), for either realm. It goes through the same canonicalisation, so it dedupes with link-based registrations. This is the way for anything we can't decode, and what an API client like poe-queue would use if it already holds the query.
 
-**Live check, 2026-12-22** (owner-approved; `scripts/live-probe.sh`, 6 requests at 12s spacing, no login or cookie, no contact in the User-Agent, no 429 or restriction). Results, each marked:
+**Live check, 2026-12-22** (owner-approved; `scripts/live-probe.sh` at 12s spacing (5 requests; the first PoE1 search was refused with a 400 for a bad base type and run again, 6 in all), then 2 more run by hand for the mixed-currency check, 8 trade requests in all; no login or cookie, no contact in the User-Agent, no 429 or restriction). Results, each marked:
 
 - **Verified:** `securable` is accepted on PoE1 (`/api/trade/search/{league}` answered 200, and the returned id's query keeps it).
 - **Verified:** a PoE1 search returns an id that is the base64url, gzipped query, and it decodes to exactly the submitted query. The same holds on PoE2. (The first PoE1 attempt got a 400, `Unknown item base type`: my query gave a unique's name as `type`; `type` is the base type and `name` the unique.)

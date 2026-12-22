@@ -541,3 +541,18 @@ async fn a_panic_tells_waiters_the_worker_restarted() {
         TradeError::Unavailable("trade worker restarted".into())
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn waiters_on_one_search_are_bounded() {
+    let script = Arc::new(Script::new(secs(10), vec![]));
+    let queue = queue(&script, 10);
+    let mut waiting = Vec::new();
+    for _ in 0..MAX_WAITERS {
+        waiting.push(ask(&queue, "a").await);
+    }
+    let refused = queue.listings(&link("a"), TradePriority::Interactive).await;
+    assert_eq!(refused.unwrap_err(), TradeError::QueueFull);
+    for task in waiting {
+        task.await.unwrap().unwrap();
+    }
+}
