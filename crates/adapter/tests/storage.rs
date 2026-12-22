@@ -659,3 +659,82 @@ async fn ending_a_league_ends_its_searches_and_stays_ended() {
         SearchState::Ended
     );
 }
+
+#[tokio::test]
+async fn a_snapshot_does_not_wake_a_dormant_search_and_idle_scores_decay() {
+    let f = fixture().await;
+    let a = f
+        .searches
+        .register(&search("A"), 900, T0)
+        .await
+        .unwrap()
+        .search;
+    sqlx::query("UPDATE searches SET state = 'dormant'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let snapshot = SnapshotToStore {
+        search: a.id,
+        taken_at: T0,
+        outcome: Outcome::NoListings,
+        total: 0,
+        median: None,
+        cheapest: None,
+        base_per_divine: None,
+        listings: vec![],
+    };
+    let next = SearchUpdate {
+        state: SearchState::Active,
+        next_due: T0 + 900,
+    };
+    f.snapshots.append(&snapshot, next).await.unwrap();
+    assert_eq!(
+        f.searches.find(&a.public_id).await.unwrap().unwrap().state,
+        SearchState::Dormant
+    );
+
+    f.searches
+        .record_demand(
+            100,
+            &[Demand {
+                search: a.id,
+                clients: 0,
+            }],
+            T0 + 5,
+        )
+        .await
+        .unwrap();
+    let record = f.searches.find(&a.public_id).await.unwrap().unwrap();
+    assert_eq!(record.last_view, T0, "no clients is no view");
+    f.searches
+        .record_demand(
+            100,
+            &[Demand {
+                search: a.id,
+                clients: 4,
+            }],
+            T0 + 5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(score(&f).await, 4);
+    // Days later nobody viewed it, and another search's flush ages the score out.
+    let b = f
+        .searches
+        .register(&search("B"), 900, T0)
+        .await
+        .unwrap()
+        .search;
+    f.searches
+        .record_demand(
+            110,
+            &[Demand {
+                search: b.id,
+                clients: 1,
+            }],
+            T0 + 9,
+        )
+        .await
+        .unwrap();
+    assert_eq!(score(&f).await, 0);
+}

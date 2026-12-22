@@ -244,19 +244,25 @@ impl SearchRepository for SqliteSearchRepository {
             .execute(&mut *tx)
             .await
             .map_err(|e| db_err(&e))?;
-            sqlx::query(
-                "UPDATE searches SET last_view = MAX(last_view, ?1),
-                     demand_score = (SELECT COALESCE(SUM(clients), 0) FROM search_demand
-                                     WHERE search_id = searches.id AND day > ?2 - 7 AND day <= ?2)
-                 WHERE id = ?3",
-            )
-            .bind(now)
-            .bind(day)
-            .bind(d.search.0)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| db_err(&e))?;
+            if d.clients > 0 {
+                sqlx::query("UPDATE searches SET last_view = MAX(last_view, ?) WHERE id = ?")
+                    .bind(now)
+                    .bind(d.search.0)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| db_err(&e))?;
+            }
         }
+        // Also the searches nobody viewed today, whose old days leave the window.
+        sqlx::query(
+            "UPDATE searches SET demand_score = (SELECT COALESCE(SUM(clients), 0)
+                 FROM search_demand WHERE search_id = searches.id AND day > ?1 - 7 AND day <= ?1)
+             WHERE demand_score > 0 OR id IN (SELECT search_id FROM search_demand WHERE day = ?1)",
+        )
+        .bind(day)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| db_err(&e))?;
         sqlx::query("DELETE FROM search_demand WHERE day < ? - 7")
             .bind(day)
             .execute(&mut *tx)

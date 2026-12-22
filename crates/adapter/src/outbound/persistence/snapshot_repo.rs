@@ -147,11 +147,15 @@ impl SnapshotRepository for SqliteSnapshotRepository {
             .map_err(|e| db_err(&e))?;
         }
 
-        // A league that ended while the search ran stays ended.
+        // Only pending moves to the given state (and any search to expired). A search
+        // that went dormant or ended while its request ran keeps that state.
         let updated = sqlx::query(
-            "UPDATE searches SET next_due = ?,
-                 state = CASE WHEN state = 'ended' THEN 'ended' ELSE ? END
-             WHERE id = ?",
+            "UPDATE searches SET next_due = ?1,
+                 state = CASE WHEN state = 'ended' THEN 'ended'
+                              WHEN ?2 = 'expired' THEN 'expired'
+                              WHEN state = 'pending' THEN ?2
+                              ELSE state END
+             WHERE id = ?3",
         )
         .bind(update.next_due)
         .bind(update.state.as_str())

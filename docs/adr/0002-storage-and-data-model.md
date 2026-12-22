@@ -184,8 +184,8 @@ Where the first build differs from the proposal above:
 
 - `snapshots (search_id, taken_at)` is a named unique index, `snapshots_search_time`, not a table constraint, so the plan tests can assert on it.
 - `listings.listed_at` is nullable (the site may omit `indexed`), and `listing_id` holds the site's id as its bytes (64 hex characters in practice), so any id the site sends is stored as it came.
-- A search registered into an ended league starts `ended`; a snapshot never moves an `ended` search back to `active`.
-- Not built yet: the `no_rates` fill job, reads from `archive_series` (the table exists), the sparkline in the batch read, and the demand flush that decays scores of searches nobody viewed.
+- A search registered into an ended league starts `ended`; a snapshot never moves an `ended` or `dormant` search back to `active` (only `pending` becomes `active`; an `expired` outcome always sets `expired`). Each demand flush also recomputes the score of every search with a nonzero one, so scores age out.
+- Not built yet: the `no_rates` fill job, reads from `archive_series` (the table exists), and the sparkline in the batch read.
 
 ## Consequences
 
