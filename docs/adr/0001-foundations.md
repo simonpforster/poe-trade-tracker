@@ -64,6 +64,12 @@ Leagues are matched case-sensitively as the site spells them, after percent-deco
 
 Each snapshot keeps **at least the 10 cheapest** listings (one fetch page): amount and currency as listed, listing id, indexed (listed) time, item id and the **seller account name**. Prices are stored as listed, and each snapshot is converted once with the rate current when it was taken, which is stored on it and frozen (ADR 0002).
 
+A search returns listings in whatever currency each seller listed (exalted, divine, chaos and so on). We keep **amount and currency as listed on every listing**, and convert **per row** with the frozen rate. A client can therefore see each listing in its listed currency as well as in base or divine, and compare which is cheapest.
+
+A query's own price filter (for example `price.option: divine`) is **kept as is**: it is part of the user's search and of its hash. A search limited to one currency only returns that currency.
+
+**Unverified, a live-request check:** how the site's `sort: {price: asc}` orders listings in mixed currencies. It probably uses GGG's own conversion, which can differ from PoE2 Scout's market rate, so the site's "10 cheapest" may not be the 10 cheapest at our rate. If they differ, consider fetching more than 10 and re-sorting at our rate; each extra page of 10 ids costs one more fetch against the budget (ADR 0003).
+
 Seller names are stored and **kept indefinitely** (owner, 2026-12-22), and are **never exposed publicly**: not in the API, not in the Parquet dumps, not in any public bucket, not in a query label. Republishing sellers in bulk is a GDPR and ToS concern, and a seller name is personal data. Because they live in the database, its Litestream replica goes in a **private** bucket, separate from the public export bucket (ADR 0002). A deletion on request (a seller asking to be removed) is possible, since sellers have their own table, but there is no process for it yet.
 
 ### 7. All data is public, no user accounts

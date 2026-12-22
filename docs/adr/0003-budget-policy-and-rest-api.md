@@ -148,6 +148,7 @@ The REST API ships with a spec, and the spec is the contract between this servic
 Shapes:
 
 - **Search:** `id`, `realm`, `league`, `label` (generated from the query, never typed by a caller; ADR 0001), `state` (`pending` before its first snapshot, `active`, `dormant`, `expired`, `ended`), `tier` (`15m` to `24h`), `refresh_interval_s`, `next_refresh_at`, `latest` (`taken_at`, `outcome`, `median`, `cheapest`, `total`, in the requested unit). `query` is included on request (`?include=query`); it is public anyway, and has no account filter (ADR 0001).
+- **Listing** (in `/searches/{id}/listings`): `rank`, `listed_amount`, `listed_currency` (as the seller listed it), `amount` in the requested unit (converted with the rate frozen at capture), `listed_at`, `item_id`, `listing_id`; never the seller.
 - **History point:** `t`, `median`, `low`, `high`, `total`, `outcome`. The history and `latest` responses carry a `currency` field (`exalted` on PoE2, `chaos` on PoE1, or `divine` when `unit=divine`) naming the unit of every price in them. A `no_listings` bucket carries `total: 0` and no prices; an `expired` search ends with one marker point (poe-queue ADR 0016's rules).
 - **Errors:** RFC 9457 problem JSON, with a stable `type` for each case so poe-queue can switch on it.
 
