@@ -134,7 +134,12 @@ fn time_label(t: i64, step: i64) -> String {
 #[must_use]
 pub fn widen(min: f64, max: f64) -> (f64, f64) {
     let mid = f64::midpoint(min, max);
-    let half = (mid.abs() * 0.05).max(0.05);
+    // Relative, with an absolute floor only where the midpoint is about zero.
+    let half = if mid.abs() > 1e-9 {
+        mid.abs() * 0.05
+    } else {
+        0.05
+    };
     if (max - min) / 2.0 >= half {
         return (min, max);
     }
@@ -169,8 +174,10 @@ mod tests {
         let (lo, hi) = widen(299.0, 301.0);
         assert!((lo - 285.0).abs() < 1e-9 && (hi - 315.0).abs() < 1e-9);
         assert_eq!(widen(10.0, 200.0), (10.0, 200.0));
-        let (lo, _) = widen(0.01, 0.02);
-        assert!(lo.abs() < f64::EPSILON);
+        let (lo, hi) = widen(0.0, 0.0);
+        assert!(lo.abs() < f64::EPSILON && (hi - 0.05).abs() < 1e-9);
+        let (lo, hi) = widen(0.02, 0.02);
+        assert!((lo - 0.019).abs() < 1e-9 && (hi - 0.021).abs() < 1e-9);
         assert!(widen(-1.0, -1.0).0 < -1.0);
     }
 

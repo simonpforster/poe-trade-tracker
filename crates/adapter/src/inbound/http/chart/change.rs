@@ -90,7 +90,10 @@ pub fn describe(points: &[Point], unit: &str, range: TimeRange) -> String {
                 7 * DAY
             };
             let base = format!("median {} {unit}", price(median));
-            match change_pct(&inside, window) {
+            // A 3-5 day range has no 7d lookup; fall back to the daily change.
+            let change = change_pct(&inside, window)
+                .or_else(|| (window != DAY).then(|| change_pct(&inside, DAY)).flatten());
+            match change {
                 Some(c) if c.pct.abs() < 0.05 => format!("{base}, unchanged in {}", c.label()),
                 Some(c) => {
                     let dir = if c.pct > 0.0 { "up" } else { "down" };
@@ -235,6 +238,16 @@ mod tests {
         };
         let pts = [pr(DAY + 5, 100.0), pr(8 * DAY, 150.0)];
         assert_eq!(describe(&pts, "div", range), "median 150 div, up 50% in 7d");
+    }
+
+    #[test]
+    fn mid_length_ranges_fall_back_to_the_daily_change() {
+        let range = TimeRange {
+            from: 0,
+            to: 5 * DAY,
+        };
+        let pts = [pr(4 * DAY, 100.0), pr(5 * DAY, 110.0)];
+        assert_eq!(describe(&pts, "ex", range), "median 110 ex, up 10% in 24h");
     }
 
     #[test]

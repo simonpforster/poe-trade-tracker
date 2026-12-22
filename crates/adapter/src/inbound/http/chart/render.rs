@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use super::num::{clip, esc, f, fu, r1, tick_label};
+use super::num::{clip, esc, f, fnv, fu, r1, tick_label};
 use super::segments::{Pt, Segments};
 use super::{Point, Series, Spec, describe, nice_ticks, segment, thin, time_ticks, widen};
 
@@ -33,6 +33,12 @@ struct Scale {
     span: i64,
 }
 
+impl Frame<'_> {
+    fn char_w(&self) -> f64 {
+        if self.spec.is_compact() { 7.2 } else { 6.0 }
+    }
+}
+
 impl Scale {
     fn x(&self, t: i64) -> f64 {
         r1(self.left + f(t.saturating_sub(self.from)) / f(self.span) * self.plot_w)
@@ -54,7 +60,9 @@ struct Layout {
 fn layout(spec: &Spec, label_chars: usize) -> Layout {
     let (width, height) = (f64::from(spec.width), f64::from(spec.height));
     let char_w = if spec.is_compact() { 6.6 } else { 5.5 };
-    let left = (8.0 + char_w * fu(label_chars)).max(34.0);
+    // Compact text is larger, and year labels reach further past the last tick.
+    let right = if spec.is_compact() { 32.0 } else { RIGHT };
+    let left = (8.0 + char_w * fu(label_chars)).max(40.0);
     let supply_h = if spec.supply {
         (height * 0.16).max(24.0)
     } else {
@@ -64,7 +72,7 @@ fn layout(spec: &Spec, label_chars: usize) -> Layout {
     let plot_h = (height - TOP - AXIS - supply_h - gap).max(40.0);
     Layout {
         left,
-        plot_w: (width - left - RIGHT).max(40.0),
+        plot_w: (width - left - right).max(40.0),
         plot_h,
         supply_top: TOP + plot_h + gap,
         supply_h,
@@ -141,10 +149,10 @@ pub fn line(series: &Series, spec: &Spec) -> String {
     let segs = segment(&pts, spec.range.to);
     let alt = describe(&series.points, &clip(spec.unit, LABEL_MAX), spec.range);
     let fr = frame(spec, y_extent(&segs.runs, true));
-    let mut s = begin(&fr, &alt);
+    let mut s = begin(&fr, Some(&alt), &format!("t{:x}", fnv(&alt)));
     none_listed(&mut s, &fr, &segs);
     if segs.runs.is_empty() {
-        message(&mut s, &fr, empty_message(&series.points));
+        message(&mut s, &fr, empty_message(&pts));
     }
     let bands: String = segs
         .runs
@@ -204,26 +212,20 @@ pub fn sparkline(series: &Series, spec: &Spec) -> String {
 pub fn compare(all: &[Series], spec: &Spec) -> String {
     let all = &all[..all.len().min(MAX_COMPARED)];
     let labels: Vec<String> = all.iter().map(|s| clip(&s.label, LABEL_MAX)).collect();
-    let thinned: Vec<Segments> = all
+    let kept: Vec<Vec<Point>> = all
         .iter()
-        .map(|s| segment(&thin(&s.points, spec.range, spec.max_points), spec.range.to))
+        .map(|s| thin(&s.points, spec.range, spec.max_points))
         .collect();
+    let thinned: Vec<Segments> = kept.iter().map(|p| segment(p, spec.range.to)).collect();
     let alt = compare_alt(all, &labels, spec);
     let all_runs: Vec<Vec<Pt>> = thinned.iter().flat_map(|g| g.runs.clone()).collect();
     let fr = frame(spec, y_extent(&all_runs, false));
 
-    let mut s = begin(&fr, &alt);
+    // The visible caption names the chart, so the svg points at it.
+    let caption_id = format!("c{:x}", fnv(&alt));
+    let mut s = begin(&fr, None, &caption_id);
     if all_runs.is_empty() {
-        let none_at_all = all.iter().all(|series| series.points.is_empty());
-        message(
-            &mut s,
-            &fr,
-            if none_at_all {
-                "no data in this period"
-            } else {
-                "no priced listings"
-            },
-        );
+        message(&mut s, &fr, empty_message(kept.iter().flatten()));
     }
     for (i, segs) in thinned.iter().enumerate() {
         w!(s, r#"<g class="c-s{}">"#, i + 1);
@@ -243,7 +245,7 @@ pub fn compare(all: &[Series], spec: &Spec) -> String {
     }
     w!(
         out,
-        r#"</ul><figcaption class="c-cap">{}</figcaption></figure>"#,
+        r#"</ul><figcaption id="{caption_id}" class="c-cap">{}</figcaption></figure>"#,
         esc(&alt)
     );
     out
@@ -264,8 +266,9 @@ fn compare_alt(all: &[Series], labels: &[String], spec: &Spec) -> String {
     )
 }
 
-/// Opens the svg and draws the axes. The caller closes it.
-fn begin(fr: &Frame, alt: &str) -> String {
+/// Opens the svg and draws the axes. The caller closes it. The accessible name is
+/// the `<title>` when given, else the element with id `label_id`.
+fn begin(fr: &Frame, title: Option<&str>, label_id: &str) -> String {
     let spec = fr.spec;
     let class = if spec.is_compact() {
         "c-ch c-sm"
@@ -273,21 +276,24 @@ fn begin(fr: &Frame, alt: &str) -> String {
         "c-ch"
     };
     let mut s = format!(
-        r#"<svg class="{class}" viewBox="0 0 {} {}" role="img" aria-label="{alt}"><title>{alt}</title>"#,
-        spec.width,
-        spec.height,
-        alt = esc(alt),
+        r#"<svg class="{class}" viewBox="0 0 {} {}" role="img" aria-labelledby="{label_id}">"#,
+        spec.width, spec.height,
     );
+    if let Some(title) = title {
+        w!(s, r#"<title id="{label_id}">{}</title>"#, esc(title));
+    }
     axes(&mut s, fr);
     s
 }
 
 fn wrap(svg: &str) -> String {
-    format!(r#"<div class="c-wrap">{svg}</div>"#)
+    format!(
+        r#"<div class="c-wrap" role="region" tabindex="0" aria-label="Price chart">{svg}</div>"#
+    )
 }
 
-fn empty_message(points: &[Point]) -> &'static str {
-    if points.is_empty() {
+fn empty_message<'a>(points: impl IntoIterator<Item = &'a Point>) -> &'static str {
+    if points.into_iter().next().is_none() {
         "no data in this period"
     } else {
         "no priced listings"
@@ -375,7 +381,8 @@ fn none_listed(s: &mut String, fr: &Frame, segs: &Segments) {
             fr.lay.plot_h,
             r1(x1 - x0).max(1.0)
         );
-        if x1 - x0 >= 56.0 {
+        // "none listed" is 11 characters; skip the caption where it would not fit.
+        if x1 - x0 >= 11.0 * fr.char_w() + 8.0 {
             w!(
                 s,
                 r#"<text x="{}" y="{}" text-anchor="middle">none listed</text>"#,
@@ -509,8 +516,8 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
 
-    use super::super::Outcome;
     use super::super::fixtures::{self, range};
+    use super::super::{Outcome, TimeRange};
     use super::*;
 
     fn full(days: i64, supply: bool) -> Spec<'static> {
@@ -590,7 +597,8 @@ mod tests {
             assert!(svg.contains(class), "missing {class}");
         }
         assert!(svg.contains("none listed"));
-        assert!(svg.contains("aria-label=\"median "));
+        assert!(svg.contains("<title id=\"t") && svg.contains("aria-labelledby=\"t"));
+        assert!(!svg.contains("aria-label=\"median"));
         // The no_rates gap splits the line into two runs, drawn as one path.
         assert_eq!(svg.matches("class=\"c-ln\"").count(), 1);
         let d = svg
@@ -687,16 +695,18 @@ mod tests {
     fn cycling(n: i64, pattern: &[Outcome]) -> Series {
         let r = range(7);
         let step = (r.to - r.from) / n;
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
         Series {
             label: "worst case".into(),
             points: (0..n)
                 .map(|i| {
                     let o = pattern[usize::try_from(i).unwrap() % pattern.len()];
-                    pt(
-                        r.from + i * step,
-                        o,
-                        100.0 + f64::from(i32::try_from(i % 7).unwrap()) * 31.7,
-                    )
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    // Pseudo-random prices: real data does not zig-zag, and gzip loves repeats.
+                    let price = 50.0 + f64::from(u32::try_from(state >> 40).unwrap()) / 1000.0;
+                    pt(r.from + i * step, o, price)
                 })
                 .collect(),
         }
@@ -705,11 +715,17 @@ mod tests {
     #[test]
     fn worst_case_sizes_are_bounded() {
         use Outcome::{NoListings, NoRates, Priced};
-        let patterns: [&[Outcome]; 4] = [
+        let blocks: Vec<Outcome> = std::iter::repeat_n(Priced, 20)
+            .chain(std::iter::repeat_n(NoListings, 64))
+            .collect();
+        let patterns: [&[Outcome]; 6] = [
             &[Priced, NoListings],
             &[Priced, NoRates],
             &[Priced, Priced, NoListings],
             &[Priced, NoListings, Priced, NoRates],
+            &[Priced, NoListings, NoListings],
+            // Mostly empty buckets alternating with priced ones once thinned.
+            &blocks,
         ];
         for pattern in patterns {
             // Under max_points (passed through whole) and over it (thinned).
@@ -722,7 +738,7 @@ mod tests {
                     big.len()
                 );
                 assert!(
-                    gzipped(&big) < 2_500,
+                    gzipped(&big) < 3_500,
                     "{pattern:?} {n}: line gzips to {}",
                     gzipped(&big)
                 );
@@ -766,7 +782,7 @@ mod tests {
         }
     }
 
-    fn texts(svg: &str) -> Vec<(f64, f64, f64, f64, String)> {
+    fn texts(svg: &str, char_w: f64) -> Vec<(f64, f64, f64, f64, String)> {
         // (left, right, top, bottom, content), with 6 units per character at the 11px font.
         let mut out = Vec::new();
         for chunk in svg.split("<text ").skip(1) {
@@ -790,7 +806,7 @@ mod tests {
                     .unwrap()
             };
             let (x, y) = (num("x"), num("y"));
-            let width = 6.0 * f64::from(u32::try_from(content.chars().count()).unwrap());
+            let width = char_w * f64::from(u32::try_from(content.chars().count()).unwrap());
             let (l, r) = if attrs.contains("text-anchor=\"end\"") {
                 (x - width, x)
             } else if attrs.contains("text-anchor=\"middle\"") {
@@ -803,26 +819,97 @@ mod tests {
         out
     }
 
+    fn view_width(svg: &str) -> f64 {
+        svg.split("viewBox=\"0 0 ")
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
     #[test]
-    fn labels_never_overlap() {
+    fn labels_never_overlap_or_leave_the_chart() {
+        let compact = Spec::compact("ex", range(7));
+        let long = |spec: Spec<'static>| Spec {
+            range: TimeRange {
+                from: fixtures::NOW - 800 * 86_400,
+                ..spec.range
+            },
+            ..spec
+        };
         let charts = [
-            line(&fixtures::week(), &full(7, true)),
-            line(&fixtures::day(), &full(1, true)),
-            line(&fixtures::expired(), &full(3, false)),
-            compare(&fixtures::compared(), &full(7, false)),
-            line(&fixtures::week(), &Spec::compact("ex", range(7))),
+            (line(&fixtures::week(), &full(7, true)), 6.0),
+            (line(&fixtures::day(), &full(1, true)), 6.0),
+            (line(&fixtures::expired(), &full(3, false)), 6.0),
+            (compare(&fixtures::compared(), &full(7, false)), 6.0),
+            (line(&fixtures::week(), &compact), 7.2),
+            // Year labels on a long range, at both sizes.
+            (line(&fixtures::week(), &long(full(7, false))), 6.0),
+            (line(&fixtures::week(), &long(compact)), 7.2),
         ];
-        for svg in charts {
-            let boxes = texts(&svg);
-            assert!(boxes.len() > 5);
+        for (svg, char_w) in charts {
+            let boxes = texts(&svg, char_w);
+            let width = view_width(&svg);
+            assert!(boxes.len() > 3);
             for (i, a) in boxes.iter().enumerate() {
+                assert!(
+                    a.0 >= 0.0 && a.1 <= width,
+                    "{:?} leaves the chart ({}..{} of {width})",
+                    a.4,
+                    a.0,
+                    a.1
+                );
                 for b in &boxes[i + 1..] {
                     let overlap = a.0 < b.1 && b.0 < a.1 && a.2 < b.3 && b.2 < a.3;
-                    // The "none listed" caption sits on its own shading, not on other text.
                     assert!(!overlap, "{:?} overlaps {:?}", a.4, b.4);
                 }
             }
         }
+    }
+
+    #[test]
+    fn empty_message_follows_the_points_in_range() {
+        // Data only outside the range reads as no data, not "no priced listings".
+        let outside = Series {
+            label: "old".into(),
+            points: vec![pt(fixtures::NOW - 30 * 86_400, Outcome::Priced, 5.0)],
+        };
+        assert!(line(&outside, &full(7, false)).contains("no data in this period"));
+        let cmp = compare(&[outside.clone(), outside], &full(7, false));
+        assert!(cmp.contains("no data in this period") && !cmp.contains("no priced listings"));
+        let gaps = Series {
+            label: "gaps".into(),
+            points: vec![pt(fixtures::NOW - 3600, Outcome::NoListings, 0.0)],
+        };
+        assert!(compare(&[gaps], &full(7, false)).contains("no priced listings"));
+    }
+
+    #[test]
+    fn none_listed_caption_needs_room() {
+        let r = range(7);
+        let mk = |gap: i64| Series {
+            label: "g".into(),
+            points: (0..100)
+                .map(|i| {
+                    let t = r.from + i * 6000;
+                    let gone = t > r.from + 300_000 && t < r.from + 300_000 + gap;
+                    pt(
+                        t,
+                        if gone {
+                            Outcome::NoListings
+                        } else {
+                            Outcome::Priced
+                        },
+                        100.0 + f64::from(i32::try_from(i % 5).unwrap()),
+                    )
+                })
+                .collect(),
+        };
+        assert!(!line(&mk(30_000), &full(7, false)).contains(">none listed<"));
+        assert!(line(&mk(120_000), &full(7, false)).contains(">none listed<"));
     }
 
     fn path_ys(svg: &str, class: &str) -> Vec<f64> {
@@ -946,7 +1033,7 @@ mod tests {
         assert!(
             svg.contains("c-none") && svg.contains("c-grid") && svg.contains("no priced listings")
         );
-        assert!(svg.contains("aria-label=\"none listed now"));
+        assert!(svg.contains(">none listed now"));
     }
 
     #[test]
@@ -960,9 +1047,17 @@ mod tests {
     #[test]
     fn charts_are_title_and_caption_described() {
         let svg = line(&fixtures::week(), &full(7, true));
-        assert!(svg.contains("<title>median "));
+        assert!(svg.contains("</title>"));
         let cmp = compare(&fixtures::compared(), &full(7, false));
-        assert!(cmp.contains("<figcaption") && cmp.contains("<title>Comparison"));
+        assert!(cmp.contains("<figcaption id=\"c") && !cmp.contains("<title"));
+        let id = cmp
+            .split("aria-labelledby=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        assert!(cmp.contains(&format!("<figcaption id=\"{id}\"")));
     }
 
     #[test]
