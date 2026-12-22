@@ -2,7 +2,7 @@ name: CI
 
 # Gates run cheapest first; each job needs the previous one, so a failure
 # stops the more expensive jobs from starting.
-#   commits (no toolchain) → fmt and deny → clippy → test → docker
+#   commits (no toolchain) → fmt, deny and deploy config → clippy → test → docker
 # The toolchain comes from rust-toolchain.toml. Caches are saved on main only:
 # pull requests read them, and saving a copy per PR overflows the 10 GB limit.
 
@@ -76,9 +76,19 @@ jobs:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  deploy:
+    name: Deploy config
+    needs: commits
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate with dummy settings
+        run: scripts/check-deploy.sh
+
   clippy:
     name: Clippy
-    needs: [fmt, deny]
+    needs: [fmt, deny, deploy]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

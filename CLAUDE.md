@@ -40,6 +40,7 @@ Dependencies always point inward: adapter → application → domain. Add the pa
 - `crates/adapter/src/inbound/http/chart/` — pure SVG chart rendering from plain `Point`/`Series` input: `line` (median, band, gaps, none-listed shading, expiry marker, axes, supply strip), `sparkline`, `compare` (2–5 series + legend), `describe` (text alternative), `thin` (bucket medians), `time_ticks`/`nice_ticks`. Colours are CSS classes `c-*` styled in `templates/base.html` (tokens `--c1`..`--c5` for series). `demo.rs` serves `GET /charts/demo` on fixtures. Golden SVGs live in `chart/golden/`; regenerate with `UPDATE_GOLDEN=1 cargo test -p poe-trade-tracker-adapter --lib` and review the diff
 - `crates/adapter/tests/` — Integration tests: real server + SQLite per test, over HTTP
 - `templates/base.html` — Base template with inline CSS and theme script; pages in `templates/pages/`
+- `deploy/` — production: `docker-compose.prod.yml` (app from ghcr, a Litestream sidecar with a one-shot `restore`, pinned by digest), `litestream.yml` (all from env), `.env.prod.example` and `.env.r2.example`. `poe-trade-tracker healthcheck` is the container healthcheck (the image has no curl). `scripts/check-deploy.sh` validates all of it with dummy values
 - `migrations/` — SQLite migrations (run automatically on startup); `002_storage.sql` is ADR 0002's schema. The database is created with `auto_vacuum = INCREMENTAL` (`connect_database`)
 
 ## Building & Running
@@ -69,6 +70,7 @@ Gates run cheapest first. Enable the git hooks once per clone with
 | 1 | `pre-commit` hook, CI | `cargo fmt --check`, then `cargo clippy -D warnings` with `clippy::pedantic` workspace-wide and no `allow` exceptions (hook skips when no Rust files are staged) |
 | 1 | CI | `cargo deny check` against `deny.toml` (advisories, licences, bans, sources) |
 | 2 | `pre-push` hook, CI | `cargo test --workspace` (includes the `openapi.json` drift check; the regen is not in pre-commit because it needs a full binary build) |
+| 1 | CI | `scripts/check-deploy.sh` (needs docker): prod compose renders, Litestream parses its config, `.env.prod.example` covers `.env.example` |
 | 3 | CI | Docker image builds (not pushed) |
 
 CI (`.github/workflows/ci.yml`) chains the jobs so that a failure stops the more expensive jobs behind it. There are no browser tests yet.
@@ -77,6 +79,11 @@ CI (`.github/workflows/ci.yml`) chains the jobs so that a failure stops the more
 
 [release-please](https://github.com/googleapis/release-please) (`.github/workflows/release.yml`, run after CI succeeds on `main`) keeps a release PR open, with the next version and `CHANGELOG.md` worked out from the Conventional Commits. Merging it tags `vX.Y.Z`, creates the GitHub release and pushes `ghcr.io/simonpforster/poe-trade-tracker:X.Y.Z` and `:latest`. One version covers the workspace: `[workspace.package] version` in `Cargo.toml`, which release-please bumps along with `Cargo.lock` (`release-please-config.json`). Never edit the version by hand. The release PR gets no CI run, because `GITHUB_TOKEN` PRs don't trigger workflows.
 
+## Deploying
+
+See `docs/deploy.md`: R2 and Litestream, the prod compose, Cloudflare cache rules, backup and restore, upgrades. Nothing there has run against a real R2 bucket yet.
+
 ## Docs
 
+- `docs/deploy.md` — deployment and operations guide
 - `docs/adr/` — Architecture Decision Records (0001-0003 land separately in PR #1)
