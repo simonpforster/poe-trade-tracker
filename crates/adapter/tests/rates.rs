@@ -26,6 +26,9 @@ struct Stub {
     histories: AtomicUsize,
     failing: AtomicBool,
     rate_limited: AtomicBool,
+    /// Notified (with the time) once a 429 has been sent.
+    limited: tokio::sync::Notify,
+    limited_at: Mutex<Option<Instant>>,
     null_price_logs: AtomicBool,
     history_null: AtomicBool,
     /// Item ids whose history answers 400.
@@ -48,6 +51,8 @@ impl Stub {
             histories: AtomicUsize::new(0),
             failing: AtomicBool::new(false),
             rate_limited: AtomicBool::new(false),
+            limited: tokio::sync::Notify::new(),
+            limited_at: Mutex::new(None),
             null_price_logs: AtomicBool::new(false),
             history_null: AtomicBool::new(false),
             history_400: Mutex::new(Vec::new()),
@@ -79,6 +84,8 @@ async fn by_category(
     if stub.rate_limited.load(Ordering::SeqCst) {
         let mut headers = HeaderMap::new();
         headers.insert("retry-after", HeaderValue::from_static("1"));
+        *stub.limited_at.lock().unwrap() = Some(Instant::now());
+        stub.limited.notify_one();
         return Err((StatusCode::TOO_MANY_REQUESTS, headers));
     }
     if stub.failing.load(Ordering::SeqCst) {
@@ -559,14 +566,14 @@ async fn a_429_pause_applies_to_requests_already_waiting() {
         let scout = Arc::clone(&scout);
         async move { scout.current(Realm::Poe2, "Standard").await }
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let started = Instant::now();
+    stub.limited.notified().await;
+    let limited_at = stub.limited_at.lock().unwrap().unwrap();
     stub.rate_limited.store(false, Ordering::SeqCst);
     let second = scout.current(Realm::Poe2, "Standard").await;
     assert!(first.await.unwrap().is_err());
     assert!(second.is_ok());
     assert!(
-        started.elapsed() >= Duration::from_millis(800),
+        limited_at.elapsed() >= Duration::from_secs(1),
         "waited out Retry-After"
     );
 }
