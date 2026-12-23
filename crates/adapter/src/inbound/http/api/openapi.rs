@@ -259,29 +259,33 @@ fn share(operation: &mut Operation) {
             );
         }
     }
+    let id = operation.operation_id.clone().unwrap_or_default();
     for parameter in operation.parameters.iter_mut().flatten() {
         if let RefOr::T(parameter) = parameter {
-            constrain(parameter);
+            constrain(&id, parameter);
         }
     }
 }
 
-/// Adds the checks the handlers make to the parameter's schema.
-fn constrain(parameter: &mut Parameter) {
-    let name = parameter.name.as_str();
+/// Adds the checks the handlers make to the parameter's schema, by operation and name.
+fn constrain(operation: &str, parameter: &mut Parameter) {
     let id = json!({"type": "string", "pattern": "^[0-9a-f]{32}$"});
-    let schema = match name {
-        "id" => id,
+    let schema = match (operation, parameter.name.as_str()) {
+        ("get_search" | "get_history" | "get_listings", "id") => id,
         // A comma separated list on the wire.
-        "ids" => json!({"type": "array", "items": id, "minItems": 1, "maxItems": MAX_BATCH}),
-        "limit" => json!({"type": "integer", "format": "int32", "minimum": 1, "maximum": MAX_PAGE}),
-        "spark" => {
+        ("get_latest", "ids") => {
+            json!({"type": "array", "items": id, "minItems": 1, "maxItems": MAX_BATCH})
+        }
+        ("get_latest", "spark") => {
             json!({"type": "integer", "format": "int32", "minimum": 0, "maximum": history::MAX_SPARK})
+        }
+        ("browse_league", "limit") => {
+            json!({"type": "integer", "format": "int32", "minimum": 1, "maximum": MAX_PAGE})
         }
         _ => return,
     };
     parameter.schema = serde_json::from_value::<RefOr<utoipa::openapi::Schema>>(schema).ok();
-    if name == "ids" {
+    if parameter.name == "ids" {
         parameter.style = Some(utoipa::openapi::path::ParameterStyle::Form);
         parameter.explode = Some(false);
     }

@@ -34,8 +34,9 @@ pub const MAX_VIEWS: usize = 500;
     security(("serviceToken" = [])),
     responses(
         (status = 202, description = "Taken, to be written with the next flush.", body = ViewsAccepted),
-        (status = 400, description = "Not the shape above, an id or client that is not 32 lowercase hex characters, a view without a client, or more than 500 items.", body = Problem, content_type = "application/problem+json"),
-        (status = 401, description = "No token, or one that is not known.", body = Problem, content_type = "application/problem+json",
+        (status = 400, description = "Not the shape above, an id or client that is not 32 lowercase hex characters, a view without a client, or more than 500 items. A malformed `Authorization` header (a Bearer token with characters a token can't have, or more than one header) is `malformed-authorization`.", body = Problem, content_type = "application/problem+json",
+            headers(("WWW-Authenticate" = String, description = "`Bearer error=\"invalid_request\"`, only for a malformed `Authorization` header (RFC 6750 section 3.1)."))),
+        (status = 401, description = "No token, another scheme, or a Bearer token that is not known.", body = Problem, content_type = "application/problem+json",
             headers(("WWW-Authenticate" = String, description = "`Bearer`, or `Bearer error=\"invalid_token\"` for a token that is not known (RFC 6750 section 3)."))),
         (status = 413, description = "The body is over 128 KiB.", body = Problem, content_type = "application/problem+json"),
         (status = 415, description = "The Content-Type is not `application/json` (parameters such as a charset are fine).", body = Problem, content_type = "application/problem+json",

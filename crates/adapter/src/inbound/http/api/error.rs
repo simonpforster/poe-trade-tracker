@@ -21,6 +21,7 @@ pub enum Kind {
     MissingRealmOrLeague,
     InvalidBody,
     Unauthorized,
+    MalformedAuthorization,
     InvalidSearchId,
     InvalidParameter,
     SearchNotFound,
@@ -35,7 +36,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::NotATradeLink,
         Self::UndecodableId,
         Self::InvalidQuery,
@@ -45,6 +46,7 @@ impl Kind {
         Self::MissingRealmOrLeague,
         Self::InvalidBody,
         Self::Unauthorized,
+        Self::MalformedAuthorization,
         Self::InvalidSearchId,
         Self::InvalidParameter,
         Self::SearchNotFound,
@@ -70,6 +72,7 @@ impl Kind {
             Self::MissingRealmOrLeague => "missing-realm-or-league",
             Self::InvalidBody => "invalid-body",
             Self::Unauthorized => "unauthorized",
+            Self::MalformedAuthorization => "malformed-authorization",
             Self::InvalidSearchId => "invalid-search-id",
             Self::InvalidParameter => "invalid-parameter",
             Self::SearchNotFound => "search-not-found",
@@ -113,6 +116,7 @@ impl Kind {
             Self::MissingRealmOrLeague => "A pasted query needs a realm and a league",
             Self::InvalidBody => "The request body is not valid",
             Self::Unauthorized => "A valid service token is needed",
+            Self::MalformedAuthorization => "The Authorization header is malformed",
             Self::InvalidSearchId => "Not a search id",
             Self::InvalidParameter => "A parameter is not valid",
             Self::SearchNotFound => "No such search",
@@ -172,6 +176,15 @@ impl ApiError {
             detail: detail.into(),
             retry_after_s: None,
             challenge: None,
+        }
+    }
+
+    /// A Bearer credential that is not well formed (RFC 6750 section 3.1: a 400, not a 401).
+    #[must_use]
+    pub fn malformed_authorization(detail: &str) -> Self {
+        Self {
+            challenge: Some(r#"Bearer error="invalid_request""#),
+            ..Self::new(Kind::MalformedAuthorization, detail)
         }
     }
 
@@ -277,7 +290,7 @@ impl IntoResponse for ApiError {
             HeaderValue::from_static("application/problem+json"),
         );
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        if kind == Kind::Unauthorized {
+        if kind == Kind::Unauthorized || kind == Kind::MalformedAuthorization {
             headers.insert(
                 header::WWW_AUTHENTICATE,
                 HeaderValue::from_static(challenge),

@@ -1450,14 +1450,23 @@ async fn a_token_is_needed_for_views_and_a_bad_one_is_never_anonymous() {
     ];
     for auth in cases {
         let reply = api.views(auth, &body).await;
-        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{auth:?}");
-        assert_eq!(problem_type(&reply), "/api/v1/docs#problem-unauthorized");
-        // Only a well-formed token that is not known is `invalid_token` (RFC 6750 section 3.1).
-        let challenge = if auth == Some(wrong.as_str()) {
-            r#"Bearer error="invalid_token""#
-        } else {
-            "Bearer"
+        // A Bearer credential that isn't well formed is a 400 `invalid_request`; only a
+        // well-formed unknown token is `invalid_token` (RFC 6750 section 3.1).
+        let (status, kind, challenge) = match auth {
+            Some("Bearer") => (
+                StatusCode::BAD_REQUEST,
+                "malformed-authorization",
+                r#"Bearer error="invalid_request""#,
+            ),
+            Some(token) if token == wrong => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                r#"Bearer error="invalid_token""#,
+            ),
+            _ => (StatusCode::UNAUTHORIZED, "unauthorized", "Bearer"),
         };
+        assert_eq!(reply.status, status, "{auth:?}");
+        assert_eq!(problem_type(&reply), format!("/api/v1/docs#problem-{kind}"));
         assert_eq!(reply.header("www-authenticate"), challenge, "{auth:?}");
     }
     // Registering with a bad token is a 401 too, not an anonymous registration.
@@ -1887,8 +1896,21 @@ fn item(name: &str) -> Value {
 async fn a_batch_needs_a_known_token() {
     let api = start_with(vec![], token_config).await;
     let body = json!({"searches": [item("A")]});
-    for auth in [None, Some("Bearer nope"), Some("Basic abc")] {
+    for auth in [
+        None,
+        Some("Bearer nope"),
+        Some("Basic abc"),
+        Some("Bearer two words"),
+    ] {
         let reply = api.batch(auth, &body).await;
+        if auth == Some("Bearer two words") {
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                reply.header("www-authenticate"),
+                r#"Bearer error="invalid_request""#
+            );
+            continue;
+        }
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{auth:?}");
         assert!(problem_type(&reply).ends_with("#problem-unauthorized"));
         let challenge = if auth == Some("Bearer nope") {
@@ -2566,4 +2588,28 @@ async fn the_spec_shares_its_common_responses_and_states_the_limits_the_handlers
         .get(&format!("/api/v1/latest?ids={}", many.join(",")))
         .await;
     assert_eq!(over.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn two_authorization_headers_are_a_400_invalid_request() {
+    let api = start_with(vec![], token_config).await;
+    let reply = api
+        .send(
+            api.http
+                .post(format!("{}/api/v1/views", api.base))
+                .header("content-type", "application/json")
+                .header("authorization", bearer())
+                .header("authorization", bearer())
+                .body(json!({"views": []}).to_string()),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        problem_type(&reply),
+        "/api/v1/docs#problem-malformed-authorization"
+    );
+    assert_eq!(
+        reply.header("www-authenticate"),
+        r#"Bearer error="invalid_request""#
+    );
 }
