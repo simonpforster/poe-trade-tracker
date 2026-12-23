@@ -173,7 +173,7 @@ async fn run(
         .filter(|s| !records.contains_key(&s.public_id()))
         .map(|s| (*s).clone())
         .collect();
-    let mut created: Vec<[u8; PUBLIC_ID_BYTES]> = Vec::new();
+    let mut created = std::collections::HashSet::new();
     if !missing.is_empty() {
         let done = state
             .searches
@@ -182,7 +182,7 @@ async fn run(
         for registration in done {
             // Someone else may have registered it since the lookup: then it is existing.
             if registration.created {
-                created.push(registration.search.public_id);
+                created.insert(registration.search.public_id);
             }
             records.insert(registration.search.public_id, registration.search);
         }
