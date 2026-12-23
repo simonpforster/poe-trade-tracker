@@ -12,7 +12,7 @@ use poe_trade_tracker_domain::realm::Realm;
 use super::Endpoint;
 use super::items::{MAX_CATEGORIES, MAX_ENTRIES, MAX_STRING, MAX_TOTAL_ENTRIES, parse_items};
 use super::limits::{MAX_WAIT, RateLimiter, retry_after};
-use super::listings::{FetchResult, LeaguesResult, SearchResult};
+use super::listings::{FetchResult, LeaguesResult, SearchResult, fill};
 
 /// A trade site response body, read as every shape the client expects of it.
 ///
@@ -23,6 +23,8 @@ pub fn trade_response(data: &[u8]) {
     let Ok(value) = serde_json::from_slice::<Value>(data) else {
         return;
     };
+    let text = String::from_utf8_lossy(data);
+    assert!(fill(&text, &[Some(&text), None, Some("v")]).len() <= 4 * MAX_TEXT);
     let _ = serde_json::from_value::<SearchResult>(value.clone());
     if let Ok(fetched) = serde_json::from_value::<FetchResult>(value.clone()) {
         let present = fetched.result.iter().flatten().count();
@@ -203,6 +205,81 @@ mod tests {
                  X-Rate-Limit-Ip: {a}:{b}:{c}\nX-Rate-Limit-Ip-State: {d}:{b}:{e}"
             );
             rate_limit_headers(text.as_bytes());
+        }
+    }
+
+    mod round_trip {
+        use serde_json::{Value, json};
+
+        use super::*;
+        use crate::inbound::http::api::dto;
+        use crate::outbound::persistence::{decode_item, encode_item};
+        use crate::outbound::trade::listings::parse_item;
+
+        const CANARY: &str = "CANARY-77c1";
+
+        fn keys(value: &Value) -> std::collections::BTreeSet<&str> {
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect()
+        }
+
+        fn property() -> impl Strategy<Value = Value> {
+            (
+                "[A-Za-z {}0-9]{0,20}",
+                prop::collection::vec(("[a-z0-9 ]{0,12}", any::<u8>()), 0..12),
+                any::<u8>(),
+                any::<bool>(),
+            )
+                .prop_map(|(name, values, mode, big)| {
+                    let mut values: Vec<Value> =
+                        values.iter().map(|(v, n)| json!([v, n])).collect();
+                    if big {
+                        // The canary sits past every cap, in a slot far over the limit.
+                        values.push(json!([format!("{}{CANARY}", "y".repeat(300_000)), 0]));
+                    }
+                    json!({"name": name, "values": values, "displayMode": mode, "type": 5,
+                           "progress": 0.5, "suffix": CANARY, "extra": [CANARY], CANARY: 1})
+                })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+
+            #[test]
+            fn stored_and_served_items_have_exactly_the_allowlisted_keys(
+                props in prop::collection::vec(property(), 0..24),
+                frame in prop_oneof![Just(json!(4)), Just(json!(3)), Just(json!("x")), Just(json!(null))],
+            ) {
+                let raw = json!({
+                    "typeLine": "Vaal Grim Feast", "name": "", "baseType": "Grim Feast",
+                    "frameType": frame, "icon": "https://web.poecdn.com/a.png",
+                    "properties": props, "explicitMods": [CANARY], "note": CANARY,
+                    "id": CANARY, "extended": {"hashes": CANARY}, "league": CANARY,
+                });
+                let item = parse_item(&raw).unwrap();
+                assert_item_within_allowlist(&item);
+                let stored = encode_item(&item).unwrap();
+                let stored_json: Value = serde_json::from_str(&stored).unwrap();
+                assert!(keys(&stored_json).is_subset(&["n", "t", "b", "r", "i", "p"].into()));
+                for pair in stored_json.get("p").and_then(Value::as_array).into_iter().flatten() {
+                    assert_eq!(pair.as_array().unwrap().len(), 2, "[name, values] only");
+                }
+                let back = decode_item(Some(&stored)).unwrap();
+                assert_eq!(back, item);
+                let served = serde_json::to_value(dto::Item::from(&back)).unwrap();
+                assert_eq!(
+                    keys(&served),
+                    ["base_type", "icon", "name", "properties", "rarity", "type_line"].into()
+                );
+                for property in served["properties"].as_array().unwrap() {
+                    assert_eq!(keys(property), ["name", "values"].into());
+                }
+                assert!(!stored.contains(CANARY) && !served.to_string().contains(CANARY));
+            }
         }
     }
 

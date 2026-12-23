@@ -410,7 +410,11 @@
           }
         },
         "required": [
+          "name",
           "type_line",
+          "base_type",
+          "rarity",
+          "icon",
           "properties"
         ],
         "type": "object"
@@ -478,7 +482,11 @@
           }
         },
         "required": [
-          "type_line"
+          "name",
+          "type_line",
+          "base_type",
+          "rarity",
+          "icon"
         ],
         "type": "object"
       },
@@ -598,8 +606,11 @@
         "required": [
           "taken_at",
           "outcome",
+          "median",
+          "cheapest",
           "total",
-          "currency"
+          "currency",
+          "cheapest_item"
         ],
         "type": "object"
       },
@@ -716,8 +727,11 @@
         "required": [
           "taken_at",
           "outcome",
+          "median",
+          "cheapest",
           "total",
-          "currency"
+          "currency",
+          "cheapest_item"
         ],
         "type": "object"
       },
@@ -833,7 +847,10 @@
           "rank",
           "listed_amount",
           "listed_currency",
-          "listing_id"
+          "amount",
+          "listed_at",
+          "listing_id",
+          "item"
         ],
         "type": "object"
       },
@@ -1130,7 +1147,10 @@
           "league",
           "label",
           "state",
-          "refresh_interval_s"
+          "tier",
+          "refresh_interval_s",
+          "next_refresh_at",
+          "latest"
         ],
         "type": "object"
       },
@@ -1217,7 +1237,10 @@
           "league",
           "label",
           "state",
-          "refresh_interval_s"
+          "tier",
+          "refresh_interval_s",
+          "next_refresh_at",
+          "latest"
         ],
         "type": "object"
       },

@@ -714,6 +714,33 @@ fn gem() -> Item {
     .unwrap()
 }
 
+#[test]
+fn every_field_of_the_item_and_latest_schemas_is_required() {
+    let spec: Value = serde_json::from_str(&spec_json()).unwrap();
+    for name in [
+        "Item",
+        "ItemSummary",
+        "Latest",
+        "LatestSummary",
+        "ListingEntry",
+        "SearchSummary",
+    ] {
+        let schema = &spec["components"]["schemas"][name];
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} has no required list"))
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for property in schema["properties"].as_object().unwrap().keys() {
+            assert!(
+                required.contains(&property.as_str()),
+                "{name}.{property} is not required"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_cheapest_item_is_on_the_detail_and_each_listing_has_its_item() {
     let mut cheap = listing("b", 50.0, "chaos", SELLER);

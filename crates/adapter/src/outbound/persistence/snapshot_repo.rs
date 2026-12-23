@@ -64,7 +64,7 @@ pub(super) fn latest_sql(count: usize) -> String {
     )
 }
 
-/// An item as stored: short keys, absent when empty, nothing beyond the allowlist.
+/// An item as stored: short keys, empty fields left out.
 #[derive(Serialize, Deserialize)]
 struct StoredItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,7 +80,7 @@ struct StoredItem {
     p: Vec<(String, Vec<String>)>,
 }
 
-fn encode_item(item: &Item) -> Option<String> {
+pub(crate) fn encode_item(item: &Item) -> Option<String> {
     let stored = StoredItem {
         n: item.name.clone(),
         t: item.type_line.clone(),
@@ -100,7 +100,7 @@ fn encode_item(item: &Item) -> Option<String> {
 
 /// The item a row holds, through the same rules as when it was stored. A row that can't be
 /// read has no item; it never fails the read.
-fn decode_item(json: Option<&str>) -> Option<Item> {
+pub(crate) fn decode_item(json: Option<&str>) -> Option<Item> {
     let stored: StoredItem = serde_json::from_str(json?).ok()?;
     Item::new(
         stored.n.as_deref(),
@@ -172,8 +172,8 @@ async fn seller_row(tx: &mut SqliteConnection, account: &str) -> Result<i64, Rep
         .db()
 }
 
-/// The listing's row, created if new. A known listing is only written when it
-/// fills a seller or time that was missing.
+/// The listing's row, created if new. A known listing is only written when it fills a seller or
+/// time that was missing, or brings a different item (which heals a first bad parse).
 async fn listing_row(
     tx: &mut SqliteConnection,
     listing: &ListingToStore,
@@ -185,10 +185,10 @@ async fn listing_row(
          ON CONFLICT (listing_id) DO UPDATE SET
              seller_id = COALESCE(listings.seller_id, excluded.seller_id),
              listed_at = COALESCE(listings.listed_at, excluded.listed_at),
-             item = COALESCE(listings.item, excluded.item)
+             item = COALESCE(excluded.item, listings.item)
          WHERE (listings.seller_id IS NULL AND excluded.seller_id IS NOT NULL)
             OR (listings.listed_at IS NULL AND excluded.listed_at IS NOT NULL)
-            OR (listings.item IS NULL AND excluded.item IS NOT NULL)",
+            OR (excluded.item IS NOT NULL AND listings.item IS NOT excluded.item)",
     )
     .bind(key)
     .bind(seller_id)

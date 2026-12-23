@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use poe_trade_tracker_application::port::trade_search::TradeListing;
-use poe_trade_tracker_domain::item::Item;
+use poe_trade_tracker_domain::item::{Item, MAX_TEXT, cut};
 
 #[derive(Deserialize)]
 pub(super) struct SearchResult {
@@ -106,8 +106,7 @@ impl Fetched {
     }
 }
 
-/// Properties and values read from one item, before the domain's caps apply: enough to fill
-/// the caps after dropped entries, never more.
+/// How much of an item's property list is read before the domain's caps apply.
 const SCAN_PROPERTIES: usize = 64;
 const SCAN_VALUES: usize = 16;
 
@@ -149,9 +148,9 @@ fn rarity(frame_type: Option<&serde_json::Value>) -> Option<&'static str> {
     })
 }
 
-/// A property's name and values as display strings. A value is `["20", 0]` (text, then a
-/// format code) or plain text, and `{0}` in the name or a value stands for the first one.
-fn parse_property(property: &serde_json::Value) -> Option<(String, Vec<String>)> {
+/// A property as display strings: a value is `["20", 0]` or plain text, and `{n}` in the name
+/// or a value stands for the n-th one.
+pub(super) fn parse_property(property: &serde_json::Value) -> Option<(String, Vec<String>)> {
     // Positions are kept, so `{n}` still means the n-th value when one isn't text.
     let slots: Vec<Option<&str>> = property
         .get("values")
@@ -159,7 +158,11 @@ fn parse_property(property: &serde_json::Value) -> Option<(String, Vec<String>)>
         .into_iter()
         .flatten()
         .take(SCAN_VALUES)
-        .map(|v| v.as_str().or_else(|| v.get(0)?.as_str()))
+        .map(|v| {
+            v.as_str()
+                .or_else(|| v.get(0)?.as_str())
+                .map(|t| cut(t, MAX_TEXT))
+        })
         .collect();
     let name = property.get("name")?.as_str()?;
     Some((
@@ -172,23 +175,26 @@ fn parse_property(property: &serde_json::Value) -> Option<(String, Vec<String>)>
     ))
 }
 
-/// `text` with each `{n}` replaced by the n-th value. A placeholder with no such value stays.
-fn fill(text: &str, values: &[Option<&str>]) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open) = rest.find('{') {
+/// `text` with each `{n}` (up to three digits) replaced by the n-th value; other braces stay.
+/// One pass over at most `MAX_TEXT` bytes, and it stops once the output has passed that.
+pub(super) fn fill(text: &str, values: &[Option<&str>]) -> String {
+    let mut rest = cut(text, MAX_TEXT);
+    let mut out = String::new();
+    while out.len() <= MAX_TEXT {
+        let Some(open) = rest.find('{') else { break };
         out.push_str(&rest[..open]);
-        let tail = &rest[open..];
-        let value = tail
-            .find('}')
-            .and_then(|close| tail[1..close].parse::<usize>().ok().map(|n| (n, close)))
-            .and_then(|(n, close)| Some(((*values.get(n)?)?, close)));
-        if let Some((value, close)) = value {
-            out.push_str(value);
-            rest = &tail[close + 1..];
+        let tail = &rest[open + 1..];
+        let digits = tail.bytes().take(3).take_while(u8::is_ascii_digit).count();
+        let value = (digits > 0 && tail.as_bytes().get(digits) == Some(&b'}'))
+            .then(|| tail[..digits].parse::<usize>().ok())
+            .flatten()
+            .and_then(|n| *values.get(n)?);
+        if let Some(value) = value {
+            out.push_str(cut(value, MAX_TEXT));
+            rest = &tail[digits + 1..];
         } else {
             out.push('{');
-            rest = &tail[1..];
+            rest = tail;
         }
     }
     out.push_str(rest);
@@ -426,6 +432,22 @@ mod tests {
         .unwrap();
         assert_eq!(item.properties[0].name, "{0} to 9");
         assert_eq!(item.properties[1].values, ["20 (Max)"]);
+    }
+
+    #[test]
+    fn filling_is_bounded_whatever_the_text() {
+        let started = std::time::Instant::now();
+        let braces = "{".repeat(1_000_000);
+        assert!(fill(&braces, &[]).len() <= MAX_TEXT + 1);
+        let big = "x".repeat(500_000);
+        let slots = [Some(big.as_str())];
+        let repeated = "{0}".repeat(100_000);
+        let filled = fill(&repeated, &slots);
+        assert!(filled.len() <= 4 * MAX_TEXT, "{}", filled.len());
+        let property = json!({"name": repeated, "values": [big.clone(), repeated.clone()]});
+        let (name, values) = parse_property(&property).unwrap();
+        assert!(name.len() <= 4 * MAX_TEXT && values.iter().all(|v| v.len() <= 4 * MAX_TEXT));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

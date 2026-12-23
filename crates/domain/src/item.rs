@@ -29,20 +29,35 @@ pub struct Item {
     pub properties: Vec<Property>,
 }
 
-/// `text` trimmed and cut to `max` bytes, with line breaks and tabs as spaces; `None` when
-/// nothing is left or it holds another control character.
-fn clean(text: &str, max: usize) -> Option<String> {
-    let text = text.trim();
-    if text.is_empty() || text.chars().any(|c| c.is_control() && !c.is_whitespace()) {
-        return None;
-    }
-    let text = text.replace(['\n', '\r', '\t'], " ");
-    let text = text.as_str();
+/// `text` cut to `max` bytes on a character boundary.
+#[must_use]
+pub fn cut(text: &str, max: usize) -> &str {
     let end = (0..=max.min(text.len()))
         .rev()
         .find(|&i| text.is_char_boundary(i))
         .unwrap_or(0);
-    let cut = text[..end].trim_end();
+    &text[..end]
+}
+
+/// `text` trimmed and cut to `max` bytes, with line breaks and tabs as spaces; `None` when
+/// nothing is left or another control character remains.
+fn clean(text: &str, max: usize) -> Option<String> {
+    let text = cut(text, max.saturating_mul(4));
+    let spaced: String = text
+        .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let spaced = spaced.trim();
+    if spaced.is_empty() || spaced.chars().any(char::is_control) {
+        return None;
+    }
+    let cut = cut(spaced, max).trim_end();
     (!cut.is_empty()).then(|| cut.to_string())
 }
 
@@ -145,6 +160,28 @@ mod tests {
         assert_eq!(made.rarity.as_deref(), Some("gem"));
         assert_eq!(made.type_line.len(), MAX_TEXT);
         assert!(Item::new(None, "  ", None, None, None, []).is_none());
+    }
+
+    #[test]
+    fn line_breaks_are_spaces_and_other_control_characters_drop_the_field() {
+        let value = |text: &str| {
+            let made = Item::new(
+                None,
+                "X",
+                None,
+                None,
+                None,
+                [("P".into(), vec![text.into()])],
+            );
+            made.unwrap().properties[0].values.first().cloned()
+        };
+        assert_eq!(value("a\nb\r\tc").as_deref(), Some("a b  c"));
+        for spaced in ["a\u{2028}b", "a\u{2029}b"] {
+            assert_eq!(value(spaced).as_deref(), Some("a b"));
+        }
+        for bad in ["a\u{b}b", "a\u{c}b", "a\u{85}b", "a\u{0}b", "a\u{7f}b"] {
+            assert_eq!(value(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

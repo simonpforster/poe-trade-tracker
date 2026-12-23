@@ -173,7 +173,9 @@ pub struct Latest {
     pub taken_at: i64,
     pub outcome: OutcomeName,
     /// Median of the 5 cheapest instant buyout listings. Null when there is none to give.
+    #[schema(required = true)]
     pub median: Option<f64>,
+    #[schema(required = true)]
     pub cheapest: Option<f64>,
     /// Listings the trade site found.
     pub total: u32,
@@ -181,6 +183,7 @@ pub struct Latest {
     pub currency: String,
     /// The cheapest listing's item, with its properties. Null when there is no listing, or the
     /// snapshot was taken before items were kept.
+    #[schema(required = true)]
     pub cheapest_item: Option<Item>,
 }
 
@@ -203,14 +206,18 @@ impl Latest {
 /// trade site. Properties are on the search detail and the listings only.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct Item {
+    #[schema(required = true)]
     pub name: Option<String>,
     pub type_line: String,
+    #[schema(required = true)]
     pub base_type: Option<String>,
     /// The site's frame type as a lowercase word: `normal`, `magic`, `rare`, `unique`, `gem`,
     /// `currency`, `divination`, `quest`, `prophecy` or `relic` today. The set is open: tolerate
     /// values you don't know.
+    #[schema(required = true)]
     pub rarity: Option<String>,
     /// An https URL on `web.poecdn.com` of at most 512 bytes (other text is cut at 128); null for any other.
+    #[schema(required = true)]
     pub icon: Option<String>,
     /// At most 16, in the site's order; `[]` when there are none.
     pub properties: Vec<ItemProperty>,
@@ -219,12 +226,16 @@ pub struct Item {
 /// [`Item`] without `properties`, where they are not served: the batch `latest` and browse.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ItemSummary {
+    #[schema(required = true)]
     pub name: Option<String>,
     pub type_line: String,
+    #[schema(required = true)]
     pub base_type: Option<String>,
     /// As in [`Item`]: an open set.
+    #[schema(required = true)]
     pub rarity: Option<String>,
     /// As in [`Item`]: an https URL on `web.poecdn.com` of at most 512 bytes, else null.
+    #[schema(required = true)]
     pub icon: Option<String>,
 }
 
@@ -275,7 +286,9 @@ pub struct LatestSummary {
     pub taken_at: i64,
     pub outcome: OutcomeName,
     /// Median of the 5 cheapest instant buyout listings. Null when there is none to give.
+    #[schema(required = true)]
     pub median: Option<f64>,
+    #[schema(required = true)]
     pub cheapest: Option<f64>,
     /// Listings the trade site found.
     pub total: u32,
@@ -283,6 +296,7 @@ pub struct LatestSummary {
     pub currency: String,
     /// The cheapest listing's item, without properties (read them from the search or its
     /// listings). Null when there is no listing, or the snapshot predates items.
+    #[schema(required = true)]
     pub cheapest_item: Option<ItemSummary>,
 }
 
@@ -311,11 +325,14 @@ pub struct Search {
     pub label: String,
     pub state: StateName,
     /// Null unless the search is refreshed (pending or active) at one of the tiers.
+    #[schema(required = true)]
     pub tier: Option<Tier>,
     pub refresh_interval_s: u32,
     /// Unix seconds; null unless pending or active.
+    #[schema(required = true)]
     pub next_refresh_at: Option<i64>,
     /// Null until the first snapshot.
+    #[schema(required = true)]
     pub latest: Option<Latest>,
     /// The canonical query, with `include=query`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,11 +379,14 @@ pub struct SearchSummary {
     pub label: String,
     pub state: StateName,
     /// Null unless the search is refreshed (pending or active) at one of the tiers.
+    #[schema(required = true)]
     pub tier: Option<Tier>,
     pub refresh_interval_s: u32,
     /// Unix seconds; null unless pending or active.
+    #[schema(required = true)]
     pub next_refresh_at: Option<i64>,
     /// Null until the first snapshot.
+    #[schema(required = true)]
     pub latest: Option<LatestSummary>,
 }
 
@@ -478,11 +498,14 @@ pub struct ListingEntry {
     /// As the seller listed it, e.g. `divine`.
     pub listed_currency: String,
     /// The price in the requested unit, converted with the rate frozen at capture.
+    #[schema(required = true)]
     pub amount: Option<f64>,
     /// When the site indexed the listing, unix seconds.
+    #[schema(required = true)]
     pub listed_at: Option<i64>,
     pub listing_id: String,
     /// The listed item, with properties. Null for a listing stored before items were kept.
+    #[schema(required = true)]
     pub item: Option<Item>,
 }
 

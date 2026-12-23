@@ -4,7 +4,7 @@ mod batch;
 mod cache;
 mod client;
 mod docs;
-mod dto;
+pub(crate) mod dto;
 mod error;
 mod extract;
 #[cfg(any(test, feature = "fuzzing"))]
