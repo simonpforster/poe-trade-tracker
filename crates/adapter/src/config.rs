@@ -26,6 +26,8 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("LEAGUE_SYNC_ENABLED", "true"),
     ("LEAGUE_SYNC_SECS", "3600"),
     ("LEAGUE_END_AFTER_DAYS", "3"),
+    ("ITEM_TYPES_SYNC_ENABLED", "true"),
+    ("ITEM_TYPES_SYNC_SECS", "86400"),
     ("CLIENT_IP_HEADER", ""),
     ("TRUSTED_PROXIES", ""),
     ("REGISTER_PER_IP_HOUR", "20"),
@@ -75,6 +77,7 @@ pub struct JobsConfig {
     pub demand_flush: Option<Duration>,
     pub no_rates_fill: Option<FillJob>,
     pub league_sync: Option<LeagueSyncJob>,
+    pub item_types_sync: Option<ItemTypesSyncJob>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -95,6 +98,12 @@ pub struct LeagueSyncJob {
     pub end_after: Duration,
 }
 
+/// Fetches each realm's item names from the trade site, once at start and then this often.
+#[derive(Debug, Clone, Copy)]
+pub struct ItemTypesSyncJob {
+    pub every: Duration,
+}
+
 impl JobsConfig {
     /// The settings' values with every job off.
     #[must_use]
@@ -104,6 +113,7 @@ impl JobsConfig {
             demand_flush: None,
             no_rates_fill: None,
             league_sync: None,
+            item_types_sync: None,
         }
     }
 }
@@ -352,7 +362,7 @@ impl AppConfig {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "bind={} database={} trade_url={} trade_contact={} trade_min_interval={:?} trade_rate_margin={}% trade_queue_size={} jobs=[scheduler={} demand_flush={} no_rates_fill={} league_sync={}]",
+            "bind={} database={} trade_url={} trade_contact={} trade_min_interval={:?} trade_rate_margin={}% trade_queue_size={} jobs=[scheduler={} demand_flush={} no_rates_fill={} league_sync={} item_types_sync={}]",
             self.bind,
             self.database_path.display(),
             self.trade.url,
@@ -367,7 +377,8 @@ impl AppConfig {
             self.jobs.scheduler,
             self.jobs.demand_flush.is_some(),
             self.jobs.no_rates_fill.is_some(),
-            self.jobs.league_sync.is_some()
+            self.jobs.league_sync.is_some(),
+            self.jobs.item_types_sync.is_some()
         )
     }
 }
@@ -443,6 +454,7 @@ fn jobs_config(value: &impl Fn(&str) -> String, problems: &mut Vec<String>) -> O
     let demand_flush = flag("DEMAND_FLUSH_ENABLED");
     let no_rates_fill = flag("NO_RATES_FILL_ENABLED");
     let league_sync = flag("LEAGUE_SYNC_ENABLED");
+    let item_types_sync = flag("ITEM_TYPES_SYNC_ENABLED");
     // A whole number in `1..=max`.
     let mut count = |name: &str, max: u64| {
         let raw = value(name);
@@ -464,6 +476,7 @@ fn jobs_config(value: &impl Fn(&str) -> String, problems: &mut Vec<String>) -> O
     let batch = count("NO_RATES_FILL_BATCH", 100);
     let retry_secs = count("NO_RATES_FILL_RETRY_SECS", 7 * 86_400);
     let sync_secs = count("LEAGUE_SYNC_SECS", 86_400);
+    let items_secs = count("ITEM_TYPES_SYNC_SECS", 86_400);
     let end_days = count("LEAGUE_END_AFTER_DAYS", MAX_JOB_SECS / 86_400);
     Some(JobsConfig {
         scheduler: scheduler?,
@@ -477,6 +490,9 @@ fn jobs_config(value: &impl Fn(&str) -> String, problems: &mut Vec<String>) -> O
         league_sync: league_sync?.then_some(LeagueSyncJob {
             every: Duration::from_secs(sync_secs?),
             end_after: Duration::from_hours(end_days?.checked_mul(24)?),
+        }),
+        item_types_sync: item_types_sync?.then_some(ItemTypesSyncJob {
+            every: Duration::from_secs(items_secs?),
         }),
     })
 }
@@ -752,13 +768,20 @@ mod tests {
         let fill = from_settings.no_rates_fill.unwrap();
         assert_eq!((fill.deadline, fill.batch), (Duration::from_hours(168), 5));
         assert_eq!(
+            from_settings.item_types_sync.unwrap().every,
+            Duration::from_hours(24)
+        );
+        assert_eq!(
             from_settings.league_sync.unwrap().end_after,
             Duration::from_hours(72)
         );
         let off = AppConfig::default().jobs;
         assert!(!off.scheduler);
         assert!(
-            off.demand_flush.is_none() && off.no_rates_fill.is_none() && off.league_sync.is_none()
+            off.demand_flush.is_none()
+                && off.no_rates_fill.is_none()
+                && off.league_sync.is_none()
+                && off.item_types_sync.is_none()
         );
     }
 
@@ -776,6 +799,7 @@ mod tests {
             ("DEMAND_FLUSH_SECS", "0"),
             ("NO_RATES_FILL_BATCH", "101"),
             ("LEAGUE_END_AFTER_DAYS", "many"),
+            ("ITEM_TYPES_SYNC_SECS", "86401"),
         ] {
             let err = AppConfig::from_lookup(lookup(&[(name, bad)])).unwrap_err();
             assert!(err.to_string().contains(name), "{name}={bad}: {err}");

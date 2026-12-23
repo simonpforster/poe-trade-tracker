@@ -11,8 +11,10 @@ use tokio::time::{MissedTickBehavior, interval, sleep};
 
 use poe_trade_tracker_application::usecase::demand::DemandFlush;
 use poe_trade_tracker_application::usecase::fill::NoRatesFill;
+use poe_trade_tracker_application::usecase::items::ItemSync;
 use poe_trade_tracker_application::usecase::league_sync::LeagueSync;
 use poe_trade_tracker_application::usecase::scheduler::Scheduler;
+use poe_trade_tracker_domain::Realm;
 
 /// How long a loop that panicked waits before it starts again.
 const RESTART_DELAY: Duration = Duration::from_secs(5);
@@ -126,4 +128,49 @@ pub async fn run_league_sync(sync: Arc<LeagueSync>, period: Duration, stop: watc
         }
     })
     .await;
+}
+
+/// The first wait after a failed fetch, doubled for each one after, up to [`ITEMS_RETRY_MAX`].
+const ITEMS_RETRY_FIRST: Duration = Duration::from_mins(1);
+const ITEMS_RETRY_MAX: Duration = Duration::from_hours(1);
+
+/// A realm's item names: fetched now, then every `period`; a failed fetch is tried again
+/// sooner with backoff, and the last good copy stays in the catalog meanwhile.
+pub async fn run_item_types_sync(
+    sync: Arc<ItemSync>,
+    realm: Realm,
+    delay: Duration,
+    period: Duration,
+    mut stop: watch::Receiver<()>,
+) {
+    tokio::select! {
+        () = sleep(delay) => {}
+        _ = stop.changed() => return,
+    }
+    let mut failures = 0_u32;
+    loop {
+        let result = tokio::select! {
+            result = sync.run(realm) => result,
+            _ = stop.changed() => return,
+        };
+        let wait = match result {
+            Ok(entries) => {
+                failures = 0;
+                tracing::info!(realm = realm.as_str(), entries, "item names fetched");
+                period
+            }
+            Err(error) => {
+                failures = failures.saturating_add(1);
+                let backoff = ITEMS_RETRY_FIRST
+                    .saturating_mul(1_u32 << (failures - 1).min(16))
+                    .min(ITEMS_RETRY_MAX);
+                tracing::warn!(realm = realm.as_str(), %error, failures, retry_in_s = backoff.as_secs(), "item names fetch failed; keeping the last copy");
+                backoff.min(period)
+            }
+        };
+        tokio::select! {
+            () = sleep(wait) => {}
+            _ = stop.changed() => return,
+        }
+    }
 }

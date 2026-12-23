@@ -26,6 +26,7 @@ pub enum Kind {
     SearchNotFound,
     LeagueNotFound,
     RateLimited,
+    ItemTypesNotReady,
     BodyTooLarge,
     RouteNotFound,
     MethodNotAllowed,
@@ -33,7 +34,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::NotATradeLink,
         Self::UndecodableId,
         Self::InvalidQuery,
@@ -48,6 +49,7 @@ impl Kind {
         Self::SearchNotFound,
         Self::LeagueNotFound,
         Self::RateLimited,
+        Self::ItemTypesNotReady,
         Self::BodyTooLarge,
         Self::RouteNotFound,
         Self::MethodNotAllowed,
@@ -71,6 +73,7 @@ impl Kind {
             Self::SearchNotFound => "search-not-found",
             Self::LeagueNotFound => "league-not-found",
             Self::RateLimited => "rate-limited",
+            Self::ItemTypesNotReady => "item-types-not-ready",
             Self::BodyTooLarge => "body-too-large",
             Self::RouteNotFound => "route-not-found",
             Self::MethodNotAllowed => "method-not-allowed",
@@ -88,6 +91,7 @@ impl Kind {
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::ItemTypesNotReady => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::BAD_REQUEST,
         }
@@ -110,6 +114,7 @@ impl Kind {
             Self::SearchNotFound => "No such search",
             Self::LeagueNotFound => "No such league",
             Self::RateLimited => "Too many registrations",
+            Self::ItemTypesNotReady => "The item types are not loaded yet",
             Self::BodyTooLarge => "The request body is too large",
             Self::RouteNotFound => "No such endpoint",
             Self::MethodNotAllowed => "Method not allowed here",
@@ -141,7 +146,7 @@ pub struct Problem {
     pub status: u16,
     /// What was wrong this time.
     pub detail: String,
-    /// Seconds until a refused registration may be tried again (429 only).
+    /// Seconds until the request may be tried again (429 and 503).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<u64>,
 }
@@ -187,6 +192,25 @@ impl ApiError {
             detail: self.detail,
             retry_after_s: self.retry_after_s,
         }
+    }
+
+    /// The item types haven't been fetched since the service started.
+    #[must_use]
+    pub fn item_types_not_ready(retry_after_s: u64) -> Self {
+        Self {
+            kind: Kind::ItemTypesNotReady,
+            detail: format!("the item types are fetched at start; try again in {retry_after_s}s"),
+            retry_after_s: Some(retry_after_s),
+        }
+    }
+
+    /// The sync job that fills the item types is off, so no fetch will come.
+    #[must_use]
+    pub fn item_types_off() -> Self {
+        Self::new(
+            Kind::ItemTypesNotReady,
+            "the item-types sync is switched off in this deployment",
+        )
     }
 
     #[cfg(test)]

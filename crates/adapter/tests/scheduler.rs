@@ -8,7 +8,7 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use poe_trade_tracker_adapter::background::{every, run_scheduler, supervise};
+use poe_trade_tracker_adapter::background::{every, run_item_types_sync, run_scheduler, supervise};
 use poe_trade_tracker_adapter::connect_database;
 use poe_trade_tracker_adapter::outbound::persistence::{
     SqliteLeagueRepository, SqliteSearchRepository, SqliteSnapshotRepository,
@@ -21,9 +21,14 @@ use poe_trade_tracker_application::port::search_repo::{
 use poe_trade_tracker_application::port::snapshot_repo::{
     FilledSnapshot, ListingToStore, SearchUpdate, SnapshotId, SnapshotRepository, SnapshotToStore,
 };
-use poe_trade_tracker_application::testing::{FixedBudget, MemSearches, RecordingPricing};
+use poe_trade_tracker_application::port::trade_search::TradeError;
+use poe_trade_tracker_application::testing::{
+    FixedBudget, MemSearches, RecordingPricing, StubTradeItems,
+};
+use poe_trade_tracker_application::usecase::items::{ItemCatalog, ItemSync};
 use poe_trade_tracker_application::usecase::scheduler::Scheduler;
 use poe_trade_tracker_domain::Realm;
+use poe_trade_tracker_domain::items::{ItemCategory, ItemEntry, ItemList};
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::search::Search;
 use poe_trade_tracker_domain::snapshot::Outcome;
@@ -570,4 +575,80 @@ async fn wakes_are_capped_at_30_an_hour_and_the_rest_wait_for_a_later_flush() {
         .await
         .unwrap();
     assert_eq!(d.searches.active_scores().await.unwrap().len(), 35);
+}
+
+fn names(first: &str) -> ItemList {
+    ItemList {
+        categories: vec![ItemCategory {
+            id: "gem".into(),
+            label: "Gems".into(),
+            entries: vec![ItemEntry {
+                base_type: first.into(),
+                name: None,
+            }],
+        }],
+    }
+}
+
+fn first_type(catalog: &ItemCatalog) -> String {
+    catalog.get(Realm::Poe2).unwrap().list.categories[0].entries[0]
+        .base_type
+        .clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn item_names_are_fetched_at_start_then_daily_and_a_failure_keeps_the_copy() {
+    let stub = Arc::new(StubTradeItems::answering([
+        Ok(names("Arc")),
+        // The day's refresh fails, then the retries: a minute, then two.
+        Err(TradeError::Unavailable("down".into())),
+        Err(TradeError::Unavailable("down".into())),
+        Ok(names("Spark")),
+    ]));
+    let catalog = Arc::new(ItemCatalog::default());
+    let sync = Arc::new(ItemSync::new(
+        stub.clone(),
+        catalog.clone(),
+        Arc::new(TokioClock::new()),
+    ));
+    let (stop, rx) = watch::channel(());
+    let day = Duration::from_hours(24);
+    let task = tokio::spawn(run_item_types_sync(
+        sync,
+        Realm::Poe2,
+        Duration::ZERO,
+        day,
+        rx,
+    ));
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(stub.calls.lock().unwrap().len(), 1, "once at start");
+    assert_eq!(first_type(&catalog), "Arc");
+
+    tokio::time::sleep(Duration::from_mins(1439)).await;
+    assert_eq!(
+        stub.calls.lock().unwrap().len(),
+        1,
+        "nothing before the day is up"
+    );
+
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert_eq!(
+        stub.calls.lock().unwrap().len(),
+        2,
+        "the daily fetch failed"
+    );
+    assert_eq!(first_type(&catalog), "Arc", "the last good copy stays");
+
+    // Retry after 1 minute fails too; the next waits 2 minutes.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(stub.calls.lock().unwrap().len(), 3);
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    assert_eq!(stub.calls.lock().unwrap().len(), 3, "the backoff doubled");
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert_eq!(stub.calls.lock().unwrap().len(), 4);
+    assert_eq!(first_type(&catalog), "Spark");
+
+    drop(stop);
+    task.await.unwrap();
 }

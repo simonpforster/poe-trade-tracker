@@ -11,7 +11,7 @@
 
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,17 +22,19 @@ use tokio::time::Instant;
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority, TradeSearch,
 };
+use poe_trade_tracker_domain::items::ItemList;
 use poe_trade_tracker_domain::realm::Realm;
 use poe_trade_tracker_domain::search::Search;
 
 mod codec;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
+mod items;
 mod limits;
 mod listings;
 mod queue;
 
-use codec::{encode_component, fetch_path, leagues_path, search_body, search_path};
+use codec::{encode_component, fetch_path, items_path, leagues_path, search_body, search_path};
 use limits::{DEFAULT_RETRY, RateLimiter};
 use listings::{FetchResult, LeaguesResult, SearchResult};
 pub use queue::QueuedTradeSearch;
@@ -46,6 +48,8 @@ const MAX_BODY_BYTES: usize = 1 << 20;
 /// where a query up to 64 KiB (ADR 0001) makes a long one; the site's own
 /// limit on URLs applies beyond this.
 const MAX_QUERY_ID_LEN: usize = 32 * 1024;
+/// The item names are the one large body: a realm's list is a few hundred KiB to a few MiB.
+const MAX_ITEMS_BYTES: usize = 8 << 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// The fetch endpoint takes at most 10 ids.
 const FETCH_LISTINGS: usize = 10;
@@ -65,6 +69,8 @@ enum Endpoint {
     Fetch(Realm),
     /// Static data such as the league list.
     Data(Realm),
+    /// The item names: a policy of its own until the site's header says which one it shares.
+    Items(Realm),
 }
 
 pub struct PoeTradeClient {
@@ -271,6 +277,23 @@ impl Upstream for PoeTradeClient {
         Ok(body.names())
     }
 
+    async fn items(&self, realm: Realm) -> Result<Arc<ItemList>, TradeError> {
+        let url = format!("{}{}", self.base_url, items_path(realm));
+        let response = self
+            .send(Endpoint::Items(realm), self.http.get(&url))
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            // `send` retried 5xx already; what is left is the site failing or refusing.
+            return Err(TradeError::Unavailable(format!(
+                "{} returned {status}",
+                response.url()
+            )));
+        }
+        let body = body_bytes(response, MAX_ITEMS_BYTES).await?;
+        items::parse_items(&body).map(Arc::new)
+    }
+
     fn sustained_searches_per_hour(&self) -> Option<f64> {
         let limiter = self.limiter();
         Realm::ALL
@@ -305,7 +328,9 @@ impl TradeSearch for PoeTradeClient {
         let response = self.send(Endpoint::Search(realm), request).await?;
         if response.status() == StatusCode::BAD_REQUEST {
             // The site no longer accepts the query, e.g. an unknown stat.
-            let body = body_bytes(response).await.unwrap_or_default();
+            let body = body_bytes(response, MAX_BODY_BYTES)
+                .await
+                .unwrap_or_default();
             let body = String::from_utf8_lossy(&body[..body.len().min(512)]).into_owned();
             tracing::info!(search = search.public_id_hex(), %body, "trade site rejected a search");
             return Err(TradeError::SearchExpired);
@@ -344,19 +369,19 @@ async fn json_body<T: serde::de::DeserializeOwned>(
             TradeError::InvalidResponse(what)
         });
     }
-    let body = body_bytes(response).await?;
+    let body = body_bytes(response, MAX_BODY_BYTES).await?;
     serde_json::from_slice(&body).map_err(|e| TradeError::InvalidResponse(e.to_string()))
 }
 
-/// The body, refused when it is longer than `MAX_BODY_BYTES`.
-async fn body_bytes(mut response: reqwest::Response) -> Result<Vec<u8>, TradeError> {
+/// The body, refused when it is longer than `limit`.
+async fn body_bytes(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, TradeError> {
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|e| TradeError::Unavailable(e.to_string()))?
     {
-        if body.len() + chunk.len() > MAX_BODY_BYTES {
+        if body.len() + chunk.len() > limit {
             return Err(TradeError::InvalidResponse(
                 "the response is too large".into(),
             ));

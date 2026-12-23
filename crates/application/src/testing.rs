@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 
+use poe_trade_tracker_domain::items::ItemList;
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::search::{PUBLIC_ID_BYTES, Search};
 use poe_trade_tracker_domain::snapshot::Outcome;
@@ -20,6 +21,7 @@ use crate::port::RepoError;
 use crate::port::budget::TradeBudget;
 use crate::port::clock::Clock;
 use crate::port::demand::{ClientKey, DemandRecorder};
+use crate::port::items::TradeItems;
 use crate::port::league_repo::{LeagueRecord, LeagueRepository};
 use crate::port::league_source::{CurrentLeagues, TradeLeagues};
 use crate::port::rate_source::{RateError, RateSource};
@@ -90,6 +92,35 @@ impl TradeSearch for StubTradeSearch {
         lock(&self.answers)
             .pop_front()
             .unwrap_or_else(|| Err(TradeError::Unavailable("no answer queued".into())))
+    }
+}
+
+/// Answers each call with the next queued result (an error once none is left), and counts
+/// the calls.
+#[derive(Default)]
+pub struct StubTradeItems {
+    answers: Mutex<VecDeque<Result<ItemList, TradeError>>>,
+    pub calls: Mutex<Vec<Realm>>,
+}
+
+impl StubTradeItems {
+    #[must_use]
+    pub fn answering(answers: impl IntoIterator<Item = Result<ItemList, TradeError>>) -> Self {
+        Self {
+            answers: Mutex::new(answers.into_iter().collect()),
+            calls: Mutex::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl TradeItems for StubTradeItems {
+    async fn items(&self, realm: Realm) -> Result<Arc<ItemList>, TradeError> {
+        lock(&self.calls).push(realm);
+        lock(&self.answers)
+            .pop_front()
+            .unwrap_or_else(|| Err(TradeError::Unavailable("no answer queued".into())))
+            .map(Arc::new)
     }
 }
 
