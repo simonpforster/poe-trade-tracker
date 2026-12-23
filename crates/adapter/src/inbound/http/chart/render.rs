@@ -357,7 +357,7 @@ fn axes(s: &mut String, fr: &Frame) {
     let name_x = if let Some(icon) = spec.icon {
         w!(
             s,
-            r#"<image href="{}" referrerpolicy="no-referrer" x="2" y="-1" width="12" height="12" aria-hidden="true"/>"#,
+            r#"<image href="{}" referrerpolicy="no-referrer" x="2" y="0" width="12" height="12" aria-hidden="true"/>"#,
             esc(icon)
         );
         17
@@ -602,6 +602,7 @@ mod tests {
     fn charts_with_an_axis_icon_match_golden() {
         let icon = Some("https://web.poecdn.com/image/Art/2DItems/Currency/CurrencyModValues.png");
         let wide = Spec {
+            unit: "divine",
             icon,
             ..full(7, true)
         };

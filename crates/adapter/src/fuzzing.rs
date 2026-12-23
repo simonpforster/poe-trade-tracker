@@ -260,6 +260,20 @@ pub fn track_form(data: &[u8]) {
     http_request(&request);
 }
 
+/// Every byte but an ASCII letter or digit as `%XX`, so the server reads back what was sent.
+#[cfg(test)]
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -301,10 +315,21 @@ mod tests {
                 http_request(request.as_bytes());
             }
             let sent = format!("zz{unit}qq");
-            let probe = format!("GET /s/{id}?unit={sent}\n\n");
-            if let Some((status, text)) = exchange(probe.as_bytes()) {
-                let echoed = status == StatusCode::BAD_REQUEST && text.contains(&sent);
-                prop_assert!(!echoed);
+            let encoded = percent_encode(&sent);
+            let html = sent
+                .replace('&', "&#38;")
+                .replace('<', "&#60;")
+                .replace('>', "&#62;")
+                .replace('"', "&#34;")
+                .replace('\'', "&#39;");
+            for probe in [
+                format!("GET /s/{id}?unit={encoded}\n\n"),
+                format!("GET /compare?ids={id},{id}&unit={encoded}\n\n"),
+            ] {
+                if let Some((status, text)) = exchange(probe.as_bytes()) {
+                    let echoed = text.contains(&sent) || text.contains(&html);
+                    prop_assert!(status != StatusCode::BAD_REQUEST || !echoed);
+                }
             }
         }
 

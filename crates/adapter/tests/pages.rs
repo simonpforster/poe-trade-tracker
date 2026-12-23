@@ -771,6 +771,7 @@ async fn every_page_carries_a_csp_that_allows_the_theme_script_by_hash() {
     ] {
         let (_, headers, _) = site.get(&path).await;
         assert!(headers.contains_key("content-security-policy"), "{path}");
+        assert_eq!(headers["referrer-policy"], "no-referrer", "{path}");
     }
 }
 

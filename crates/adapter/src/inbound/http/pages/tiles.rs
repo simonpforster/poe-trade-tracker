@@ -13,7 +13,8 @@ use poe_trade_tracker_domain::snapshot::{Outcome, Resolution};
 use poe_trade_tracker_domain::state::SearchState;
 
 use super::common::{
-    Cache, DAY, MAX_TILES, PageError, PagesState, UnitChoice, chart_points, hex, page, realm_name,
+    Cache, DAY, MAX_TILES, PageError, PagesState, Unit, UnitChoice, chart_points, hex, page,
+    realm_name,
 };
 use super::currency::Money;
 use crate::inbound::http::api::parse_id;
@@ -143,7 +144,15 @@ pub async fn build(
                     spark: sparkline(&series, &spec),
                     price: latest
                         .filter(|l| l.outcome == Outcome::Priced && l.median.is_some())
-                        .map(|l| Money::in_unit(unit, record.realm, l.median, l.base_per_divine)),
+                        .map(|l| {
+                            // The newest snapshot may lack the rate the series was converted by.
+                            let unit = if l.base_per_divine.is_some() {
+                                unit
+                            } else {
+                                Unit::Base
+                            };
+                            Money::in_unit(unit, record.realm, l.median, l.base_per_divine)
+                        }),
                     note: note(record.state, latest),
                     change,
                     direction,
