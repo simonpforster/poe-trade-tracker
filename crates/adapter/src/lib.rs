@@ -43,6 +43,10 @@ use poe_trade_tracker_application::usecase::scheduler::Scheduler;
 use poe_trade_tracker_application::usecase::status::{ReadStatus, SchedulerReport, StatusService};
 use poe_trade_tracker_domain::Realm;
 
+/// Host IO stalls can hold every connection for several seconds, and a shorter wait failed whole
+/// scheduler slots with `PoolTimedOut`. sqlx still logs acquires slower than 2 s, so a stall stays visible.
+const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Open the `SQLite` database (creating it if missing) and run migrations.
 ///
 /// # Errors
@@ -61,8 +65,7 @@ pub async fn connect_database(path: impl AsRef<Path>) -> Result<SqlitePool, sqlx
 
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
-        // Fails a health check in seconds, not sqlx's default 30.
-        .acquire_timeout(Duration::from_secs(5))
+        .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
         .connect_with(options)
         .await?;
 

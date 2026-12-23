@@ -42,3 +42,13 @@ async fn serves_health_check_and_home_page() {
     assert!(body.contains("<title>poe-trade-tracker</title>"));
     assert!(body.contains("Watch a trade search"));
 }
+
+#[tokio::test]
+async fn the_pool_waits_30_seconds_for_a_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = connect_database(dir.path().join("test.db")).await.unwrap();
+    assert_eq!(
+        pool.options().get_acquire_timeout(),
+        std::time::Duration::from_secs(30)
+    );
+}
