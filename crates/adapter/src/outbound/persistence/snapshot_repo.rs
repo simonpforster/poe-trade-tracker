@@ -12,7 +12,7 @@ use poe_trade_tracker_application::port::snapshot_repo::{
 };
 use poe_trade_tracker_domain::snapshot::{HistoryPoint, Outcome, Resolution, SnapshotPoint, thin};
 
-use super::{DbResult, corrupt, realm_and_league, to_u32};
+use super::{DbResult, corrupt, database_error, realm_and_league, to_u32};
 
 pub struct SqliteSnapshotRepository {
     pool: SqlitePool,
@@ -87,8 +87,8 @@ fn encode_listing_id(id: &str) -> Result<Vec<u8>, RepoError> {
     Ok(bytes.to_vec())
 }
 
-/// Whether a batch has nothing to read; an error when it is over [`MAX_BATCH`].
-fn batch_is_empty(searches: &[SearchId]) -> Result<bool, RepoError> {
+/// Rejects a batch over [`MAX_BATCH`]; `true` when it is empty and there is nothing to read.
+fn check_batch(searches: &[SearchId]) -> Result<bool, RepoError> {
     if searches.len() > MAX_BATCH {
         return Err(RepoError::Invalid(format!(
             "at most {MAX_BATCH} searches at a time"
@@ -315,7 +315,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
                     snapshot.search.0, snapshot.taken_at
                 ))
             } else {
-                RepoError::Database(e.to_string())
+                database_error(&e)
             }
         })?;
 
@@ -387,7 +387,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         to: i64,
         resolution: Resolution,
     ) -> Result<HashMap<SearchId, Vec<HistoryPoint>>, RepoError> {
-        if batch_is_empty(searches)? {
+        if check_batch(searches)? {
             return Ok(HashMap::new());
         }
         // Only `?` marks are interpolated; the ids are bound.
@@ -414,7 +414,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         &self,
         searches: &[SearchId],
     ) -> Result<HashMap<SearchId, LatestSnapshot>, RepoError> {
-        if batch_is_empty(searches)? {
+        if check_batch(searches)? {
             return Ok(HashMap::new());
         }
         // Only `?` marks are interpolated; the ids are bound.

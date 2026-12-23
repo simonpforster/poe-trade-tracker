@@ -22,8 +22,12 @@ pub(crate) trait DbResult<T> {
 
 impl<T> DbResult<T> for Result<T, sqlx::Error> {
     fn db(self) -> Result<T, RepoError> {
-        self.map_err(|e| RepoError::Database(e.to_string()))
+        self.map_err(|e| database_error(&e))
     }
+}
+
+pub(crate) fn database_error(e: &sqlx::Error) -> RepoError {
+    RepoError::Database(e.to_string())
 }
 
 pub(crate) fn corrupt(what: &str, value: impl std::fmt::Display) -> RepoError {
