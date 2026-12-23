@@ -379,7 +379,7 @@
             ]
           },
           "icon": {
-            "description": "An https URL on `web.poecdn.com`; null for any other.",
+            "description": "An https URL on `web.poecdn.com` of at most 512 bytes (other text is cut at 128); null for any other.",
             "type": [
               "string",
               "null"
@@ -454,6 +454,7 @@
             ]
           },
           "icon": {
+            "description": "As in [`Item`]: an https URL on `web.poecdn.com` of at most 512 bytes, else null.",
             "type": [
               "string",
               "null"

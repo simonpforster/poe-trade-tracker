@@ -152,23 +152,28 @@ fn rarity(frame_type: Option<&serde_json::Value>) -> Option<&'static str> {
 /// A property's name and values as display strings. A value is `["20", 0]` (text, then a
 /// format code) or plain text, and `{0}` in the name or a value stands for the first one.
 fn parse_property(property: &serde_json::Value) -> Option<(String, Vec<String>)> {
-    let raw: Vec<&str> = property
+    // Positions are kept, so `{n}` still means the n-th value when one isn't text.
+    let slots: Vec<Option<&str>> = property
         .get("values")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
         .take(SCAN_VALUES)
-        .filter_map(|v| v.as_str().or_else(|| v.get(0)?.as_str()))
+        .map(|v| v.as_str().or_else(|| v.get(0)?.as_str()))
         .collect();
     let name = property.get("name")?.as_str()?;
     Some((
-        fill(name, &raw),
-        raw.iter().map(|value| fill(value, &raw)).collect(),
+        fill(name, &slots),
+        slots
+            .iter()
+            .flatten()
+            .map(|value| fill(value, &slots))
+            .collect(),
     ))
 }
 
 /// `text` with each `{n}` replaced by the n-th value. A placeholder with no such value stays.
-fn fill(text: &str, values: &[&str]) -> String {
+fn fill(text: &str, values: &[Option<&str>]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find('{') {
@@ -177,7 +182,7 @@ fn fill(text: &str, values: &[&str]) -> String {
         let value = tail
             .find('}')
             .and_then(|close| tail[1..close].parse::<usize>().ok().map(|n| (n, close)))
-            .and_then(|(n, close)| Some((values.get(n)?, close)));
+            .and_then(|(n, close)| Some(((*values.get(n)?)?, close)));
         if let Some((value, close)) = value {
             out.push_str(value);
             rest = &tail[close + 1..];
@@ -410,6 +415,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn placeholders_keep_their_positions_and_line_breaks_become_spaces() {
+        let item = fetched_item(&json!({"typeLine": "X", "properties": [
+            {"name": "{0} to {1}", "values": [[null, 0], ["9", 0]]},
+            {"name": "Level", "values": ["20\n(Max)"]}
+        ]}))
+        .unwrap();
+        assert_eq!(item.properties[0].name, "{0} to 9");
+        assert_eq!(item.properties[1].values, ["20 (Max)"]);
     }
 
     #[test]

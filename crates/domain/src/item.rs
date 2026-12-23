@@ -29,13 +29,15 @@ pub struct Item {
     pub properties: Vec<Property>,
 }
 
-/// `text` trimmed and cut to `max` bytes; `None` when nothing is left or it holds a control
-/// character.
+/// `text` trimmed and cut to `max` bytes, with line breaks and tabs as spaces; `None` when
+/// nothing is left or it holds another control character.
 fn clean(text: &str, max: usize) -> Option<String> {
     let text = text.trim();
-    if text.is_empty() || text.chars().any(char::is_control) {
+    if text.is_empty() || text.chars().any(|c| c.is_control() && !c.is_whitespace()) {
         return None;
     }
+    let text = text.replace(['\n', '\r', '\t'], " ");
+    let text = text.as_str();
     let end = (0..=max.min(text.len()))
         .rev()
         .find(|&i| text.is_char_boundary(i))

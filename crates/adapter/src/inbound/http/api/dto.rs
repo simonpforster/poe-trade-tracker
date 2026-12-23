@@ -210,7 +210,7 @@ pub struct Item {
     /// `currency`, `divination`, `quest`, `prophecy` or `relic` today. The set is open: tolerate
     /// values you don't know.
     pub rarity: Option<String>,
-    /// An https URL on `web.poecdn.com`; null for any other.
+    /// An https URL on `web.poecdn.com` of at most 512 bytes (other text is cut at 128); null for any other.
     pub icon: Option<String>,
     /// At most 16, in the site's order; `[]` when there are none.
     pub properties: Vec<ItemProperty>,
@@ -224,6 +224,7 @@ pub struct ItemSummary {
     pub base_type: Option<String>,
     /// As in [`Item`]: an open set.
     pub rarity: Option<String>,
+    /// As in [`Item`]: an https URL on `web.poecdn.com` of at most 512 bytes, else null.
     pub icon: Option<String>,
 }
 

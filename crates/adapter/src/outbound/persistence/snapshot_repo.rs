@@ -93,7 +93,9 @@ fn encode_item(item: &Item) -> Option<String> {
             .map(|p| (p.name.clone(), p.values.clone()))
             .collect(),
     };
-    serde_json::to_string(&stored).ok()
+    serde_json::to_string(&stored)
+        .inspect_err(|error| tracing::warn!(%error, "an item can't be stored"))
+        .ok()
 }
 
 /// The item a row holds, through the same rules as when it was stored. A row that can't be
