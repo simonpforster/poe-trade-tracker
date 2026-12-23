@@ -4,6 +4,7 @@ mod assets;
 mod browse;
 mod common;
 mod compare;
+mod currency;
 mod home;
 mod links;
 mod search;
@@ -33,7 +34,7 @@ static CSP: LazyLock<HeaderValue> = LazyLock::new(|| {
     let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(THEME_SCRIPT));
     let policy = format!(
         "default-src 'self'; script-src 'self' 'sha256-{hash}'; style-src 'self' 'unsafe-inline'; \
-         img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+         img-src 'self' data: https://web.poecdn.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     );
     HeaderValue::from_str(&policy).expect("the policy is ASCII")
 });
@@ -42,6 +43,12 @@ async fn csp(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CONTENT_SECURITY_POLICY, CSP.clone());
+    // The CDN that serves the currency icons learns nothing of the page: some browsers
+    // ignore `referrerpolicy` on an SVG `<image>`.
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     response
 }
 

@@ -353,9 +353,20 @@ fn axes(s: &mut String, fr: &Frame) {
             esc(&tick_label(v, axis.step))
         );
     }
+    // The name stays beside the icon, for when the image doesn't load.
+    let name_x = if let Some(icon) = spec.icon {
+        w!(
+            s,
+            r#"<image href="{}" referrerpolicy="no-referrer" x="2" y="0" width="12" height="12" aria-hidden="true"/>"#,
+            esc(icon)
+        );
+        17
+    } else {
+        2
+    };
     w!(
         s,
-        r#"<text x="2" y="9">{}</text>"#,
+        r#"<text x="{name_x}" y="9">{}</text>"#,
         esc(&clip(spec.unit, AXIS_UNIT_MAX))
     );
     let base = f64::from(spec.height) - 4.0;
@@ -523,6 +534,7 @@ mod tests {
     fn full(days: i64, supply: bool) -> Spec<'static> {
         Spec {
             unit: "ex",
+            icon: None,
             range: range(days),
             width: 720,
             height: 280,
@@ -534,6 +546,7 @@ mod tests {
     fn spark_spec() -> Spec<'static> {
         Spec {
             unit: "ex",
+            icon: None,
             range: range(7),
             width: 96,
             height: 28,
@@ -583,6 +596,32 @@ mod tests {
     #[test]
     fn compare_chart_matches_golden() {
         golden("compare", &compare(&fixtures::compared(), &full(7, false)));
+    }
+
+    #[test]
+    fn charts_with_an_axis_icon_match_golden() {
+        let icon = Some("https://web.poecdn.com/image/Art/2DItems/Currency/CurrencyModValues.png");
+        let wide = Spec {
+            unit: "divine",
+            icon,
+            ..full(7, true)
+        };
+        golden("week-icon", &line(&fixtures::week(), &wide));
+        golden(
+            "compare-icon",
+            &compare(
+                &fixtures::compared(),
+                &Spec {
+                    supply: false,
+                    ..wide
+                },
+            ),
+        );
+        let compact = Spec {
+            icon,
+            ..Spec::compact("divine", range(7))
+        };
+        golden("week-compact-icon", &line(&fixtures::week(), &compact));
     }
 
     #[test]
@@ -968,6 +1007,20 @@ mod tests {
             ys.iter().copied().fold(f64::MAX, f64::min),
         );
         assert!((mid - 14.0).abs() < 2.0, "centre {mid}");
+    }
+
+    #[test]
+    fn an_icon_replaces_the_unit_text_on_the_axis() {
+        let spec = Spec {
+            icon: Some("https://cdn.example/a\"b.png"),
+            ..full(7, false)
+        };
+        let svg = line(&fixtures::day(), &spec);
+        assert!(
+            svg.contains(r#"<image href="https://cdn.example/a&quot;b.png""#),
+            "{svg}"
+        );
+        assert!(svg.contains(">ex</text>"), "the name stays beside the icon");
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::{HeaderName, HeaderValue, Method, Request, header};
+use axum::http::{HeaderName, HeaderValue, Method, Request, StatusCode, header};
 use serde_json::json;
 use sha2::Digest as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -186,18 +186,23 @@ async fn seed(pool: &sqlx::SqlitePool) {
 ///
 /// When an invariant breaks: that is the finding.
 pub fn http_request(data: &[u8]) {
+    exchange(data);
+}
+
+/// [`http_request`], returning the status and body when a request was made.
+fn exchange(data: &[u8]) -> Option<(StatusCode, String)> {
     let (head, body) = split_head(data);
     let head = String::from_utf8_lossy(head);
     let (line, header_text) = head.split_once('\n').unwrap_or((&head, ""));
     let mut words = line.split_whitespace();
     let (Some(method), Some(target)) = (words.next(), words.next()) else {
-        return;
+        return None;
     };
     let Ok(method) = Method::from_bytes(method.as_bytes()) else {
-        return;
+        return None;
     };
     if !target.starts_with('/') {
-        return;
+        return None;
     }
     let mut request = Request::builder().method(method.clone()).uri(target);
     let headers = header_lines(header_text);
@@ -216,7 +221,7 @@ pub fn http_request(data: &[u8]) {
         );
     }
     let Ok(mut request) = request.body(Body::from(body.to_vec())) else {
-        return;
+        return None;
     };
     request
         .extensions_mut()
@@ -224,18 +229,17 @@ pub fn http_request(data: &[u8]) {
 
     let harness = harness();
     let router = harness.app.router.clone();
-    harness.runtime.block_on(async {
+    Some(harness.runtime.block_on(async {
         let response = router.oneshot(request).await.expect("infallible");
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 32 << 20)
             .await
             .expect("a finished body");
         assert!(!status.is_server_error(), "{status} for {target}");
-        assert!(
-            !String::from_utf8_lossy(&bytes).contains(SELLER),
-            "a seller in the answer to {target}"
-        );
-    });
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(!text.contains(SELLER), "a seller in the answer to {target}");
+        (status, text)
+    }))
 }
 
 fn split_head(data: &[u8]) -> (&[u8], &[u8]) {
@@ -263,6 +267,20 @@ pub fn track_form(data: &[u8]) {
     http_request(&request);
 }
 
+/// Every byte but an ASCII letter or digit as `%XX`, so the server reads back what was sent.
+#[cfg(test)]
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -280,17 +298,45 @@ mod tests {
             spark in prop_oneof![any::<u32>(), 0_u32..60],
             ids in "[0-9a-f,% ]{0,80}",
             cursor in "[0-9a-fx+.-]{0,40}",
+            unit in "(base|divine|auto|\\PC{0,6})",
+            twice in any::<bool>(),
         ) {
             let id = "02a72e8f1b122eb4446a7c283853dfd2";
             for request in [
                 format!("GET /api/v1/searches/{id}/history?from={from}&to={to}&resolution={resolution}\n\n"),
                 format!("GET /api/v1/latest?ids={ids}&spark={spark}\n\n"),
                 format!("GET /api/v1/leagues/poe2/Fuzz%20League/searches?cursor={cursor}&limit={spark}\n\n"),
-                format!("GET /s/{id}?range={resolution}\n\n"),
-                format!("GET /compare?ids={ids}\n\n"),
+                format!("GET /s/{id}?range={resolution}&unit={unit}\n\n"),
+                format!("GET /compare?ids={ids}&unit={unit}\n\n"),
                 format!("GET /fragments/tiles?ids={ids}\n\n"),
             ] {
                 http_request(request.as_bytes());
+            }
+            // Empty and repeated values; a refusal never repeats what was sent.
+            let second = if twice { format!("&unit={unit}") } else { String::new() };
+            for request in [
+                format!("GET /s/{id}?unit={second}\n\n"),
+                format!("GET /s/{id}?unit={unit}{second}\n\n"),
+                format!("GET /compare?ids={id},{id}&unit={unit}{second}\n\n"),
+            ] {
+                http_request(request.as_bytes());
+            }
+            let sent = format!("zz{unit}qq");
+            let encoded = percent_encode(&sent);
+            let html = sent
+                .replace('&', "&#38;")
+                .replace('<', "&#60;")
+                .replace('>', "&#62;")
+                .replace('"', "&#34;")
+                .replace('\'', "&#39;");
+            for probe in [
+                format!("GET /s/{id}?unit={encoded}\n\n"),
+                format!("GET /compare?ids={id},{id}&unit={encoded}\n\n"),
+            ] {
+                if let Some((status, text)) = exchange(probe.as_bytes()) {
+                    let echoed = text.contains(&sent) || text.contains(&html);
+                    prop_assert!(status != StatusCode::BAD_REQUEST || !echoed);
+                }
             }
         }
 

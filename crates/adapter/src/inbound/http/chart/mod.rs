@@ -61,8 +61,11 @@ impl TimeRange {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Spec<'a> {
-    /// Short currency label such as `ex`, `chaos` or `div`.
+    /// The currency's name, such as `exalted` or `divine`: spoken in the text alternative
+    /// and drawn on the axis when there is no icon.
     pub unit: &'a str,
+    /// Drawn on the axis in place of the name.
+    pub icon: Option<&'a str>,
     pub range: TimeRange,
     /// Width and height in SVG units. The page scales the SVG with CSS.
     pub width: u32,
@@ -79,6 +82,7 @@ impl<'a> Spec<'a> {
     pub fn compact(unit: &'a str, range: TimeRange) -> Self {
         Spec {
             unit,
+            icon: None,
             range,
             width: 360,
             height: 220,

@@ -1,1 +1,9 @@
 {% macro choices(label, items) %}<div class="choices" role="group" aria-label="{{ label }}">{% for c in items %}<a href="{{ c.href }}"{% if c.current %} aria-current="true"{% endif %}>{{ c.text }}</a>{% endfor %}</div>{% endmacro %}
+{#- An amount with its currency: the icon (named in `alt`), else the name. -#}
+{%- macro money(p) -%}
+{{ p.amount }}{% if !p.name.is_empty() %} {% if let Some(i) = p.icon %}<img class="cur" src="{{ i }}" alt="{{ p.name }}" width="16" height="16" loading="lazy" referrerpolicy="no-referrer">{% else %}<span class="dim">{{ p.name }}</span>{% endif %}{% endif %}
+{%- endmacro -%}
+{#- Like money, for a column whose header names the currency: the icon is decorative. -#}
+{%- macro money_quiet(p) -%}
+{{ p.amount }}{% if !p.name.is_empty() %} {% if let Some(i) = p.icon %}<img class="cur" src="{{ i }}" alt="" width="16" height="16" loading="lazy" referrerpolicy="no-referrer">{% else %}<span class="dim">{{ p.name }}</span>{% endif %}{% endif %}
+{%- endmacro -%}
