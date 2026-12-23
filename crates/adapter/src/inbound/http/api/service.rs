@@ -38,13 +38,24 @@ impl ServiceTokens {
             return Ok(None);
         };
         if values.next().is_some() {
-            return Err(refused("send one Authorization header"));
+            return Err(ApiError::malformed_authorization(
+                "send one Authorization header",
+            ));
         }
-        let secret = value
-            .to_str()
-            .ok()
-            .and_then(bearer)
-            .ok_or_else(|| refused("send Authorization: Bearer <token>"))?;
+        let Some(text) = value.to_str().ok() else {
+            return Err(refused("send Authorization: Bearer <token>"));
+        };
+        // Another scheme is only unauthenticated; a Bearer one that isn't well formed is a
+        // malformed request (RFC 6750 section 3.1).
+        let scheme = text.split(' ').next().unwrap_or_default();
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return Err(refused("send Authorization: Bearer <token>"));
+        }
+        let secret = bearer(text).ok_or_else(|| {
+            ApiError::malformed_authorization(
+                "the Bearer token is empty or has characters a token can't have; send Authorization: Bearer <token>",
+            )
+        })?;
         let given: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
         // Every hash is compared, so the time doesn't say which one was close.
         let mut found = None;
@@ -53,9 +64,7 @@ impl ServiceTokens {
                 found = Some(Arc::clone(&token.name));
             }
         }
-        found
-            .map(Some)
-            .ok_or_else(|| refused("this token is not known"))
+        found.map(Some).ok_or_else(ApiError::invalid_token)
     }
 }
 
@@ -142,32 +151,43 @@ mod tests {
     }
 
     #[test]
-    fn anything_else_is_refused_not_anonymous() {
-        for value in [
-            "Bearer wrong",
-            "Bearer s3cret-Token ",
-            "Bearer  s3cret-Token",
-            "Bearer",
-            "Bearer ",
-            "s3cret-Token",
-            "Basic czNjcmV0LVRva2Vu",
-            "Bearer s3cret Token",
-        ] {
+    fn another_scheme_or_an_unknown_token_is_a_401_and_never_anonymous() {
+        for value in ["s3cret-Token", "Basic czNjcmV0LVRva2Vu"] {
             let error = tokens().check(&with(value)).err().unwrap();
             assert_eq!(error.kind(), Kind::Unauthorized, "{value:?}");
         }
-        let mut twice = with("Bearer s3cret-Token");
-        twice.append(
-            header::AUTHORIZATION,
-            "Bearer s3cret-Token".parse().unwrap(),
-        );
-        assert!(tokens().check(&twice).is_err());
+        let error = tokens().check(&with("Bearer wrong")).err().unwrap();
+        assert_eq!(error.kind(), Kind::Unauthorized);
         let mut raw = HeaderMap::new();
         raw.insert(
             header::AUTHORIZATION,
             b"Bearer \xff".as_slice().try_into().unwrap(),
         );
         assert!(tokens().check(&raw).is_err());
+    }
+
+    #[test]
+    fn a_malformed_bearer_credential_is_a_400() {
+        for value in [
+            "Bearer s3cret-Token ",
+            "Bearer  s3cret-Token",
+            "Bearer",
+            "Bearer ",
+            "Bearer s3cret Token",
+            "bearer a,b",
+        ] {
+            let error = tokens().check(&with(value)).err().unwrap();
+            assert_eq!(error.kind(), Kind::MalformedAuthorization, "{value:?}");
+        }
+        let mut twice = with("Bearer s3cret-Token");
+        twice.append(
+            header::AUTHORIZATION,
+            "Bearer s3cret-Token".parse().unwrap(),
+        );
+        assert_eq!(
+            tokens().check(&twice).err().unwrap().kind(),
+            Kind::MalformedAuthorization
+        );
     }
 
     #[test]

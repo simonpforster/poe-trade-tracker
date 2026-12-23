@@ -28,7 +28,7 @@ const FILL_WINDOW: i64 = 7 * DAY;
 const MAX_POINTS: i64 = 1_500;
 /// Buckets when `from` is left out.
 const DEFAULT_POINTS: i64 = 200;
-const MAX_SPARK: u32 = 48;
+pub(super) const MAX_SPARK: u32 = 48;
 /// The most hourly buckets one `latest` request reads in all.
 const MAX_SPARK_POINTS: usize = 1_200;
 
@@ -64,9 +64,9 @@ impl Params for HistoryParams {
     responses(
         (status = 200, description = "Buckets, oldest first. Buckets with nothing priced are gaps, marked by `outcome`.", body = History, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges."))),
         (status = 400, description = "Not a search id, or a bad range or parameter.", body = Problem, content_type = "application/problem+json"),
-        (status = 404, description = "Not tracked.", body = Problem, content_type = "application/problem+json"),
-        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
-        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 404),
+        (status = 304),
+        (status = 429),
         (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -198,8 +198,8 @@ impl Params for LatestParams {
     responses(
         (status = 200, description = "One item per tracked id, in the order asked.", body = LatestMany, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges."))),
         (status = 400, description = "No ids, too many, or one that isn't a search id.", body = Problem, content_type = "application/problem+json"),
-        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
-        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 304),
+        (status = 429),
         (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]

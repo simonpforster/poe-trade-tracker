@@ -39,8 +39,10 @@ impl Cache {
     }
 }
 
+/// Weak: a response may be served gzip-compressed or not, and a strong tag would name two
+/// different byte sequences (RFC 9110 section 8.8.1).
 pub fn etag(body: &[u8]) -> String {
-    format!("\"{:016x}\"", fnv(body))
+    format!("W/\"{:016x}\"", fnv(body))
 }
 
 /// Weak comparison: `W/` on either side is ignored.
@@ -72,6 +74,23 @@ pub fn json<T: Serialize>(
         ApiError::new(Kind::Internal, "the response could not be written")
     })?;
     Ok(respond(request, status, body, cache))
+}
+
+/// A 200 for a rendered document of any type, with the cache policy, an `ETag` and 304.
+#[must_use]
+pub fn document(
+    request: &HeaderMap,
+    body: String,
+    content_type: &'static str,
+    cache: Cache,
+) -> Response {
+    let mut response = respond(request, StatusCode::OK, body.into_bytes(), cache);
+    if response.status() == StatusCode::OK {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    }
+    response
 }
 
 /// A 200 for a body that was serialised, and its `ETag` computed, earlier: a 304 costs no

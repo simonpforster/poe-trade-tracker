@@ -1,6 +1,6 @@
 //! RFC 9457 problem JSON with a stable `type` per case, so clients can switch on it.
 
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -21,6 +21,7 @@ pub enum Kind {
     MissingRealmOrLeague,
     InvalidBody,
     Unauthorized,
+    MalformedAuthorization,
     InvalidSearchId,
     InvalidParameter,
     SearchNotFound,
@@ -28,13 +29,14 @@ pub enum Kind {
     RateLimited,
     ItemTypesNotReady,
     BodyTooLarge,
+    UnsupportedMediaType,
     RouteNotFound,
     MethodNotAllowed,
     Internal,
 }
 
 impl Kind {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 21] = [
         Self::NotATradeLink,
         Self::UndecodableId,
         Self::InvalidQuery,
@@ -44,6 +46,7 @@ impl Kind {
         Self::MissingRealmOrLeague,
         Self::InvalidBody,
         Self::Unauthorized,
+        Self::MalformedAuthorization,
         Self::InvalidSearchId,
         Self::InvalidParameter,
         Self::SearchNotFound,
@@ -51,6 +54,7 @@ impl Kind {
         Self::RateLimited,
         Self::ItemTypesNotReady,
         Self::BodyTooLarge,
+        Self::UnsupportedMediaType,
         Self::RouteNotFound,
         Self::MethodNotAllowed,
         Self::Internal,
@@ -68,6 +72,7 @@ impl Kind {
             Self::MissingRealmOrLeague => "missing-realm-or-league",
             Self::InvalidBody => "invalid-body",
             Self::Unauthorized => "unauthorized",
+            Self::MalformedAuthorization => "malformed-authorization",
             Self::InvalidSearchId => "invalid-search-id",
             Self::InvalidParameter => "invalid-parameter",
             Self::SearchNotFound => "search-not-found",
@@ -75,6 +80,7 @@ impl Kind {
             Self::RateLimited => "rate-limited",
             Self::ItemTypesNotReady => "item-types-not-ready",
             Self::BodyTooLarge => "body-too-large",
+            Self::UnsupportedMediaType => "unsupported-media-type",
             Self::RouteNotFound => "route-not-found",
             Self::MethodNotAllowed => "method-not-allowed",
             Self::Internal => "internal",
@@ -89,6 +95,7 @@ impl Kind {
             }
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::ItemTypesNotReady => StatusCode::SERVICE_UNAVAILABLE,
@@ -109,6 +116,7 @@ impl Kind {
             Self::MissingRealmOrLeague => "A pasted query needs a realm and a league",
             Self::InvalidBody => "The request body is not valid",
             Self::Unauthorized => "A valid service token is needed",
+            Self::MalformedAuthorization => "The Authorization header is malformed",
             Self::InvalidSearchId => "Not a search id",
             Self::InvalidParameter => "A parameter is not valid",
             Self::SearchNotFound => "No such search",
@@ -116,6 +124,7 @@ impl Kind {
             Self::RateLimited => "Too many registrations",
             Self::ItemTypesNotReady => "The item types are not loaded yet",
             Self::BodyTooLarge => "The request body is too large",
+            Self::UnsupportedMediaType => "The request body is not application/json",
             Self::RouteNotFound => "No such endpoint",
             Self::MethodNotAllowed => "Method not allowed here",
             Self::Internal => "Something went wrong",
@@ -156,6 +165,8 @@ pub struct ApiError {
     kind: Kind,
     detail: String,
     retry_after_s: Option<u64>,
+    /// The `WWW-Authenticate` challenge of a 401; plain `Bearer` when none is given.
+    challenge: Option<&'static str>,
 }
 
 impl ApiError {
@@ -164,6 +175,25 @@ impl ApiError {
             kind,
             detail: detail.into(),
             retry_after_s: None,
+            challenge: None,
+        }
+    }
+
+    /// A Bearer credential that is not well formed (RFC 6750 section 3.1: a 400, not a 401).
+    #[must_use]
+    pub fn malformed_authorization(detail: &str) -> Self {
+        Self {
+            challenge: Some(r#"Bearer error="invalid_request""#),
+            ..Self::new(Kind::MalformedAuthorization, detail)
+        }
+    }
+
+    /// A well-formed bearer token that no service has (RFC 6750 section 3.1).
+    #[must_use]
+    pub fn invalid_token() -> Self {
+        Self {
+            challenge: Some(r#"Bearer error="invalid_token""#),
+            ..Self::new(Kind::Unauthorized, "this token is not known")
         }
     }
 
@@ -179,6 +209,7 @@ impl ApiError {
                 "too many new searches from this client; try again in {retry_after_s}s"
             ),
             retry_after_s: Some(retry_after_s),
+            challenge: None,
         }
     }
 
@@ -201,6 +232,7 @@ impl ApiError {
             kind: Kind::ItemTypesNotReady,
             detail: format!("the item types are fetched at start; try again in {retry_after_s}s"),
             retry_after_s: Some(retry_after_s),
+            challenge: None,
         }
     }
 
@@ -248,6 +280,7 @@ impl IntoResponse for ApiError {
         let status = self.kind.status();
         let retry_after_s = self.retry_after_s;
         let kind = self.kind;
+        let challenge = self.challenge.unwrap_or("Bearer");
         let problem = self.into_problem();
         let body = serde_json::to_vec(&problem).unwrap_or_default();
         let mut response = (status, body).into_response();
@@ -257,8 +290,17 @@ impl IntoResponse for ApiError {
             HeaderValue::from_static("application/problem+json"),
         );
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        if kind == Kind::Unauthorized {
-            headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        if kind == Kind::Unauthorized || kind == Kind::MalformedAuthorization {
+            headers.insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(challenge),
+            );
+        }
+        if kind == Kind::UnsupportedMediaType {
+            headers.insert(
+                HeaderName::from_static("accept-post"),
+                HeaderValue::from_static("application/json"),
+            );
         }
         if let Some(secs) = retry_after_s
             && let Ok(value) = HeaderValue::from_str(&secs.to_string())

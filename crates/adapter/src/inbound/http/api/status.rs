@@ -24,8 +24,8 @@ use super::limits::InteractiveUse;
     tag = "status",
     responses(
         (status = 200, description = "The current status.", body = Status, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "Fifteen seconds, never served stale."))),
-        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
-        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 304),
+        (status = 429),
         (status = 500, description = "The response could not be written.", body = Problem, content_type = "application/problem+json"),
     )
 )]

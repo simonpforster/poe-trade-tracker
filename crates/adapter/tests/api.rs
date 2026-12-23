@@ -272,7 +272,12 @@ async fn registering_creates_then_finds_and_prices_through_the_interactive_lane(
         .await;
     assert_eq!(again.status, StatusCode::OK);
     assert_eq!(id_of(&again), id);
-    assert_eq!(again.header("location"), format!("/api/v1/searches/{id}"));
+    assert_eq!(
+        again.header("content-location"),
+        format!("/api/v1/searches/{id}")
+    );
+    assert_eq!(again.header("location"), "", "a 200 has no Location");
+    assert_eq!(created.header("content-location"), "");
     assert_eq!(api.trade.priorities.lock().unwrap().len(), 1);
 }
 
@@ -584,7 +589,7 @@ async fn answers_revalidate_with_their_etag() {
 
     let first = api.get(&path).await;
     let etag = first.header("etag").to_string();
-    assert!(etag.starts_with('"'));
+    assert!(etag.starts_with("W/\""));
     let revalidated = api
         .send(
             api.http
@@ -795,7 +800,7 @@ async fn only_closed_ranges_that_can_no_longer_change_are_immutable() {
     let old = api.get(&range(T0 - 8 * DAY)).await;
     assert_eq!(old.json()["points"][0]["outcome"], "no_rates");
     assert_eq!(old.header("cache-control"), immutable);
-    assert!(old.header("etag").starts_with('"'));
+    assert!(old.header("etag").starts_with("W/\""));
     // Closed, but a no_rates snapshot in it could still be filled.
     assert_eq!(
         api.get(&range(T0 - DAY)).await.header("cache-control"),
@@ -977,6 +982,8 @@ async fn browsing_pages_with_a_cursor_and_does_not_count_views() {
         assert_eq!(reply.status.as_u16(), status, "{bad}");
         assert_eq!(problem_type(&reply), format!("/api/v1/docs#problem-{kind}"));
     }
+    let nowhere = api.get("/api/v1/leagues/poe2/Nowhere/searches").await;
+    assert_eq!(nowhere.json()["detail"], "no such league");
 }
 
 #[tokio::test]
@@ -1042,6 +1049,10 @@ async fn status_reports_an_idle_service_and_the_interactive_use_without_counting
     );
     assert_eq!(idle["queue"], json!({ "interactive": 0, "background": 0 }));
     assert_eq!(idle["paused"], false);
+    assert!(
+        idle.as_object().unwrap().contains_key("paused_until"),
+        "always present"
+    );
     assert!(idle["paused_until"].is_null());
 
     let link = "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22type%22%3A%22Divine%20Orb%22%7D";
@@ -1315,7 +1326,17 @@ async fn problems_come_as_problem_json_for_every_failure() {
         .send(api.http.post(format!("{}/api/v1/leagues", api.base)))
         .await;
     assert_eq!(post.status, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(post.header("allow"), "GET");
+    assert_eq!(post.header("allow"), "GET, HEAD");
+    assert_eq!(
+        problem_type(&post),
+        "/api/v1/docs#problem-method-not-allowed"
+    );
+    assert!(
+        post.json()["detail"]
+            .as_str()
+            .unwrap()
+            .contains("GET, HEAD")
+    );
 
     // A path that isn't valid UTF-8 once decoded.
     let bytes = api.get("/api/v1/searches/%ff").await;
@@ -1429,9 +1450,24 @@ async fn a_token_is_needed_for_views_and_a_bad_one_is_never_anonymous() {
     ];
     for auth in cases {
         let reply = api.views(auth, &body).await;
-        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{auth:?}");
-        assert_eq!(problem_type(&reply), "/api/v1/docs#problem-unauthorized");
-        assert_eq!(reply.header("www-authenticate"), "Bearer");
+        // A Bearer credential that isn't well formed is a 400 `invalid_request`; only a
+        // well-formed unknown token is `invalid_token` (RFC 6750 section 3.1).
+        let (status, kind, challenge) = match auth {
+            Some("Bearer") => (
+                StatusCode::BAD_REQUEST,
+                "malformed-authorization",
+                r#"Bearer error="invalid_request""#,
+            ),
+            Some(token) if token == wrong => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                r#"Bearer error="invalid_token""#,
+            ),
+            _ => (StatusCode::UNAUTHORIZED, "unauthorized", "Bearer"),
+        };
+        assert_eq!(reply.status, status, "{auth:?}");
+        assert_eq!(problem_type(&reply), format!("/api/v1/docs#problem-{kind}"));
+        assert_eq!(reply.header("www-authenticate"), challenge, "{auth:?}");
     }
     // Registering with a bad token is a 401 too, not an anonymous registration.
     let register = api
@@ -1447,6 +1483,10 @@ async fn a_token_is_needed_for_views_and_a_bad_one_is_never_anonymous() {
         )
         .await;
     assert_eq!(register.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        register.header("www-authenticate"),
+        r#"Bearer error="invalid_token""#
+    );
     // And `client` without a token is refused rather than ignored.
     let anonymous = api
         .post(
@@ -1533,6 +1573,7 @@ async fn a_bad_views_batch_is_refused_whole() {
             api.http
                 .post(format!("{}/api/v1/views", api.base))
                 .header("authorization", bearer())
+                .header("content-type", "application/json")
                 .body("x".repeat(200 * 1024)),
         )
         .await;
@@ -1540,6 +1581,10 @@ async fn a_bad_views_batch_is_refused_whole() {
     let get = api.get("/api/v1/views").await;
     assert_eq!(get.status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(get.header("allow"), "POST");
+    assert_eq!(
+        problem_type(&get),
+        "/api/v1/docs#problem-method-not-allowed"
+    );
 }
 
 /// Real counting and flushing: what a keepalive and a delegated view do to the stored search.
@@ -1851,11 +1896,29 @@ fn item(name: &str) -> Value {
 async fn a_batch_needs_a_known_token() {
     let api = start_with(vec![], token_config).await;
     let body = json!({"searches": [item("A")]});
-    for auth in [None, Some("Bearer nope"), Some("Basic abc")] {
+    for auth in [
+        None,
+        Some("Bearer nope"),
+        Some("Basic abc"),
+        Some("Bearer two words"),
+    ] {
         let reply = api.batch(auth, &body).await;
+        if auth == Some("Bearer two words") {
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                reply.header("www-authenticate"),
+                r#"Bearer error="invalid_request""#
+            );
+            continue;
+        }
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{auth:?}");
         assert!(problem_type(&reply).ends_with("#problem-unauthorized"));
-        assert_eq!(reply.header("www-authenticate"), "Bearer");
+        let challenge = if auth == Some("Bearer nope") {
+            r#"Bearer error="invalid_token""#
+        } else {
+            "Bearer"
+        };
+        assert_eq!(reply.header("www-authenticate"), challenge, "{auth:?}");
     }
     let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM searches")
         .fetch_one(&api.pool)
@@ -2043,6 +2106,7 @@ async fn a_batch_has_at_most_200_items_and_must_be_well_formed() {
             api.http
                 .post(format!("{}/api/v1/searches/batch", api.base))
                 .header("authorization", bearer())
+                .header("content-type", "application/json")
                 .body("{not json"),
         )
         .await;
@@ -2054,6 +2118,7 @@ async fn a_batch_has_at_most_200_items_and_must_be_well_formed() {
             api.http
                 .post(format!("{}/api/v1/searches/batch", api.base))
                 .header("authorization", bearer())
+                .header("content-type", "application/json")
                 .body(big),
         )
         .await;
@@ -2292,5 +2357,259 @@ async fn item_types_say_so_when_the_sync_is_switched_off() {
             .as_str()
             .unwrap()
             .contains("switched off")
+    );
+}
+
+#[tokio::test]
+async fn a_post_body_must_be_json_or_it_is_a_415_that_spends_nothing() {
+    let api = start_with(vec![], token_config).await;
+    let body = json!({"realm": "poe2", "league": "Standard", "query": {"type": "X"}}).to_string();
+    for path in ["searches", "searches/batch", "views"] {
+        for content_type in [
+            Some("text/plain"),
+            Some("application/x-www-form-urlencoded"),
+            Some("multipart/form-data; boundary=x"),
+            Some("application/jsonx"),
+            Some("application/problem+json"),
+            None,
+        ] {
+            let mut request = api
+                .http
+                .post(format!("{}/api/v1/{path}", api.base))
+                .header("authorization", bearer())
+                .body(body.clone());
+            if let Some(content_type) = content_type {
+                request = request.header("content-type", content_type);
+            }
+            let reply = api.send(request).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{path} {content_type:?}"
+            );
+            assert_eq!(
+                problem_type(&reply),
+                "/api/v1/docs#problem-unsupported-media-type"
+            );
+            assert_eq!(reply.header("accept-post"), "application/json");
+        }
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM searches")
+        .fetch_one(&api.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0, "nothing was registered");
+
+    // Parameters and case are fine.
+    for content_type in ["application/json; charset=utf-8", "Application/JSON"] {
+        let reply = api
+            .send(
+                api.http
+                    .post(format!("{}/api/v1/searches", api.base))
+                    .header("content-type", content_type)
+                    .body(body.clone()),
+            )
+            .await;
+        assert!(reply.status.is_success(), "{content_type}: {}", reply.body);
+    }
+    // A GET to a POST route is still a 405, not a 415.
+    let get = api.get("/api/v1/views").await;
+    assert_eq!(get.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn the_spec_and_the_docs_page_revalidate_with_their_etag() {
+    let api = start(vec![]).await;
+    for (path, content_type) in [
+        ("/api/v1/openapi.json", "application/json"),
+        ("/api/v1/docs", "text/html; charset=utf-8"),
+    ] {
+        let first = api.get(path).await;
+        assert_eq!(first.status, StatusCode::OK, "{path}");
+        assert_eq!(first.header("content-type"), content_type);
+        let etag = first.header("etag").to_string();
+        assert!(!etag.is_empty(), "{path} has an ETag");
+        let cache_control = first.header("cache-control").to_string();
+        assert!(cache_control.starts_with("public, max-age=300"));
+
+        let revalidate = |tag: &str| {
+            api.send(
+                api.http
+                    .get(format!("{}{path}", api.base))
+                    .header("if-none-match", tag.to_string()),
+            )
+        };
+        let same = revalidate(&etag).await;
+        assert_eq!(same.status, StatusCode::NOT_MODIFIED, "{path}");
+        assert_eq!(same.body, "");
+        assert_eq!(same.header("etag"), etag);
+        assert_eq!(same.header("cache-control"), cache_control);
+        assert_eq!(
+            revalidate("\"other\"").await.status,
+            StatusCode::OK,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_route_names_its_methods_when_another_is_used() {
+    let api = start(vec![]).await;
+    let spec: Value = serde_json::from_str(&spec_json()).unwrap();
+    for (path, item) in spec["paths"].as_object().unwrap() {
+        let url = path
+            .replace("{id}", &"0".repeat(32))
+            .replace("{realm}", "poe2")
+            .replace("{league}", "Standard");
+        let reads = item.get("get").is_some();
+        let (method, allow) = if reads {
+            (Method::DELETE, "GET, HEAD")
+        } else {
+            (Method::GET, "POST")
+        };
+        let reply = api
+            .send(api.http.request(method, format!("{}{url}", api.base)))
+            .await;
+        assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        assert_eq!(reply.header("allow"), allow, "{path}");
+        assert_eq!(
+            problem_type(&reply),
+            "/api/v1/docs#problem-method-not-allowed",
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_spec_shares_its_common_responses_and_states_the_limits_the_handlers_enforce() {
+    let api = start(vec![]).await;
+    let spec: Value = serde_json::from_str(&spec_json()).unwrap();
+    for name in [
+        "NotModified",
+        "NotFound",
+        "MethodNotAllowed",
+        "TooManyRequests",
+    ] {
+        assert!(spec["components"]["responses"][name].is_object(), "{name}");
+    }
+    for name in ["ETag", "Cache-Control", "Vary", "Retry-After", "Allow"] {
+        assert!(spec["components"]["headers"][name].is_object(), "{name}");
+    }
+    // A 429 may come from a CDN, so no body is promised.
+    assert!(spec["components"]["responses"]["TooManyRequests"]["content"].is_null());
+    assert_eq!(
+        spec["components"]["responses"]["TooManyRequests"]["headers"]["Retry-After"]["$ref"],
+        "#/components/headers/Retry-After"
+    );
+    assert!(spec["components"]["responses"]["MethodNotAllowed"]["headers"]["Allow"].is_object());
+
+    let mut read_ops = 0;
+    for (path, item) in spec["paths"].as_object().unwrap() {
+        for (method, op) in item.as_object().unwrap() {
+            let responses = &op["responses"];
+            for (status, shared) in [
+                ("304", "NotModified"),
+                ("404", "NotFound"),
+                ("429", "TooManyRequests"),
+            ] {
+                if !responses[status].is_null() {
+                    assert_eq!(
+                        responses[status]["$ref"],
+                        format!("#/components/responses/{shared}"),
+                        "{method} {path} {status}"
+                    );
+                }
+            }
+            if let Some(ok) = responses["200"]["headers"].as_object()
+                && ok.contains_key("ETag")
+            {
+                read_ops += 1;
+                assert!(responses["304"].is_object(), "{path} can answer 304");
+                for name in ["ETag", "Cache-Control", "Vary"] {
+                    assert_eq!(
+                        ok[name]["$ref"],
+                        format!("#/components/headers/{name}"),
+                        "{path}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(read_ops >= 8, "every cached read shares its headers");
+    // Every reference resolves.
+    let text = spec_json();
+    for reference in text.split("\"$ref\": \"#/").skip(1) {
+        let pointer = reference.split('"').next().unwrap();
+        assert!(spec.pointer(&format!("/{pointer}")).is_some(), "{pointer}");
+    }
+    let docs = api.get("/api/v1/docs").await;
+    assert!(docs.body.contains("Too many requests; wait"), "refs show");
+
+    let parameter = |path: &str, name: &str| -> Value {
+        spec["paths"][path]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("{path} {name}"))["schema"]
+            .clone()
+    };
+    for path in [
+        "/api/v1/searches/{id}",
+        "/api/v1/searches/{id}/history",
+        "/api/v1/searches/{id}/listings",
+    ] {
+        assert_eq!(parameter(path, "id")["pattern"], "^[0-9a-f]{32}$", "{path}");
+    }
+    let ids = parameter("/api/v1/latest", "ids");
+    assert_eq!(ids["maxItems"], 100);
+    assert_eq!(ids["items"]["pattern"], "^[0-9a-f]{32}$");
+    let spark = parameter("/api/v1/latest", "spark");
+    assert_eq!(spark["maximum"], 48);
+    let limit = parameter("/api/v1/leagues/{realm}/{league}/searches", "limit");
+    assert_eq!(
+        (limit["minimum"].clone(), limit["maximum"].clone()),
+        (json!(1), json!(100))
+    );
+
+    // The handlers hold exactly those limits.
+    let id = "0".repeat(32);
+    let spark_48 = api.get(&format!("/api/v1/latest?ids={id}&spark=48")).await;
+    assert_eq!(spark_48.status, StatusCode::OK);
+    let spark_49 = api.get(&format!("/api/v1/latest?ids={id}&spark=49")).await;
+    assert_eq!(spark_49.status, StatusCode::BAD_REQUEST);
+    let hundred: Vec<String> = (0..100).map(|n| format!("{n:032x}")).collect();
+    let ok = api
+        .get(&format!("/api/v1/latest?ids={}", hundred.join(",")))
+        .await;
+    assert_eq!(ok.status, StatusCode::OK);
+    let many: Vec<String> = (0..101).map(|n| format!("{n:032x}")).collect();
+    let over = api
+        .get(&format!("/api/v1/latest?ids={}", many.join(",")))
+        .await;
+    assert_eq!(over.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn two_authorization_headers_are_a_400_invalid_request() {
+    let api = start_with(vec![], token_config).await;
+    let reply = api
+        .send(
+            api.http
+                .post(format!("{}/api/v1/views", api.base))
+                .header("content-type", "application/json")
+                .header("authorization", bearer())
+                .header("authorization", bearer())
+                .body(json!({"views": []}).to_string()),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        problem_type(&reply),
+        "/api/v1/docs#problem-malformed-authorization"
+    );
+    assert_eq!(
+        reply.header("www-authenticate"),
+        r#"Bearer error="invalid_request""#
     );
 }

@@ -82,13 +82,15 @@ impl Params for UnitParam {
         (status = 201, description = "A new search.", body = dto::Search,
             headers(("Location" = String, description = "The search's URL"))),
         (status = 200, description = "Already tracked.", body = dto::Search,
-            headers(("Location" = String, description = "The search's URL"))),
-        (status = 400, description = "Not a trade search, an id that can't be read, an account filter, an oversize or invalid query, or an invalid body.", body = Problem, content_type = "application/problem+json"),
+            headers(("Content-Location" = String, description = "The search's URL"))),
+        (status = 400, description = "Not a trade search, an id that can't be read, an account filter, an oversize or invalid query, or an invalid body. A malformed `Authorization` header (a Bearer token with characters a token can't have, or more than one header) is `malformed-authorization`.", body = Problem, content_type = "application/problem+json",
+            headers(("WWW-Authenticate" = String, description = "`Bearer error=\"invalid_request\"`, only for a malformed `Authorization` header (RFC 6750 section 3.1)."))),
         (status = 413, description = "The body is over 256 KiB.", body = Problem, content_type = "application/problem+json"),
-        (status = 401, description = "The Authorization header does not carry a known service token, or `client` was sent without one.", body = Problem, content_type = "application/problem+json",
-            headers(("WWW-Authenticate" = String, description = "`Bearer`"))),
-        (status = 429, description = "This client registered too many new searches. Never for a service token.", body = Problem, content_type = "application/problem+json",
-            headers(("Retry-After" = u64, description = "Seconds until a place frees"))),
+        (status = 415, description = "The Content-Type is not `application/json` (parameters such as a charset are fine).", body = Problem, content_type = "application/problem+json",
+            headers(("Accept-Post" = String, description = "`application/json`"))),
+        (status = 401, description = "The Authorization header does not carry a known service token (another scheme, or a Bearer token no service has), or `client` was sent without one.", body = Problem, content_type = "application/problem+json",
+            headers(("WWW-Authenticate" = String, description = "`Bearer`, or `Bearer error=\"invalid_token\"` for a token that is not known (RFC 6750 section 3)."))),
+        (status = 429),
         (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -242,8 +244,15 @@ async fn answer(
     let body = dto::Search::new(record, latest.get(&record.id), Unit::Base, false);
     let mut response = cache::json(headers, status, &body, Cache::Never)?;
     let url = format!("/api/v1/searches/{}", dto::hex(&record.public_id));
+    // A 201 points at the new resource; a 200 only says where the answer's representation lives
+    // (RFC 9110 section 8.7), as Location on a 200 means nothing.
+    let name = if status == StatusCode::CREATED {
+        header::LOCATION
+    } else {
+        header::CONTENT_LOCATION
+    };
     if let Ok(location) = HeaderValue::from_str(&url) {
-        response.headers_mut().insert(header::LOCATION, location);
+        response.headers_mut().insert(name, location);
     }
     Ok(response)
 }
@@ -307,9 +316,9 @@ pub(super) fn search_of(request: RegisterRequest) -> Result<Search, ApiError> {
     responses(
         (status = 200, description = "The search.", body = dto::Search, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges."))),
         (status = 400, description = "Not a search id, or a bad parameter.", body = Problem, content_type = "application/problem+json"),
-        (status = 404, description = "Not tracked.", body = Problem, content_type = "application/problem+json"),
-        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
-        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 404),
+        (status = 304),
+        (status = 429),
         (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -344,9 +353,9 @@ pub async fn get(
     responses(
         (status = 200, description = "The listings, cheapest first.", body = ListingList, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges."))),
         (status = 400, description = "Not a search id, or a bad parameter.", body = Problem, content_type = "application/problem+json"),
-        (status = 404, description = "Not tracked.", body = Problem, content_type = "application/problem+json"),
-        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
-        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 404),
+        (status = 304),
+        (status = 429),
         (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]
