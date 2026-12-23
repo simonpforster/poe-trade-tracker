@@ -85,6 +85,8 @@ impl Params for UnitParam {
             headers(("Location" = String, description = "The search's URL"))),
         (status = 400, description = "Not a trade search, an id that can't be read, an account filter, an oversize or invalid query, or an invalid body.", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "The body is over 256 KiB.", body = Problem, content_type = "application/problem+json"),
+        (status = 415, description = "The Content-Type is not `application/json` (parameters such as a charset are fine).", body = Problem, content_type = "application/problem+json",
+            headers(("Accept-Post" = String, description = "`application/json`"))),
         (status = 401, description = "The Authorization header does not carry a known service token, or `client` was sent without one.", body = Problem, content_type = "application/problem+json",
             headers(("WWW-Authenticate" = String, description = "`Bearer`"))),
         (status = 429, description = "This client registered too many new searches. Never for a service token.", body = Problem, content_type = "application/problem+json",

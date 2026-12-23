@@ -11,7 +11,7 @@ use super::{batch, dto, error, history, item_types, leagues, searches, status, v
 /// The API contract version, bumped by hand when the contract changes: minor for an
 /// additive change, major for a breaking one (which also needs a new path prefix).
 /// Not the crate version: release PRs would otherwise fail the drift check.
-pub const API_VERSION: &str = "1.5.0";
+pub const API_VERSION: &str = "1.6.0";
 
 #[derive(OpenApi)]
 #[openapi(

@@ -38,6 +38,8 @@ pub const MAX_VIEWS: usize = 500;
         (status = 401, description = "No token, or one that is not known.", body = Problem, content_type = "application/problem+json",
             headers(("WWW-Authenticate" = String, description = "`Bearer`"))),
         (status = 413, description = "The body is over 128 KiB.", body = Problem, content_type = "application/problem+json"),
+        (status = 415, description = "The Content-Type is not `application/json` (parameters such as a charset are fine).", body = Problem, content_type = "application/problem+json",
+            headers(("Accept-Post" = String, description = "`application/json`"))),
         (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]

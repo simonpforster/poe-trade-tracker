@@ -24,7 +24,9 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderValue, header};
+use axum::extract::Request;
+use axum::http::{HeaderValue, Method, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, any, get, post};
 
@@ -126,18 +128,21 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/searches",
             post(searches::register)
                 .layer(DefaultBodyLimit::max(REGISTER_BODY_LIMIT))
+                .layer(middleware::from_fn(json_only))
                 .fallback(only("POST")),
         )
         .route(
             "/api/v1/searches/batch",
             post(batch::register)
                 .layer(DefaultBodyLimit::max(BATCH_BODY_LIMIT))
+                .layer(middleware::from_fn(json_only))
                 .fallback(only("POST")),
         )
         .route(
             "/api/v1/views",
             post(views::report)
                 .layer(DefaultBodyLimit::max(VIEWS_BODY_LIMIT))
+                .layer(middleware::from_fn(json_only))
                 .fallback(only("POST")),
         )
         .route("/api/v1/searches/{id}", read(searches::get))
@@ -155,6 +160,25 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/docs", read(docs::page))
         .route("/api/v1/{*path}", any(unknown_route))
         .with_state(state)
+}
+
+/// A POST body must be `application/json` (parameters such as a charset are fine), which also
+/// keeps a cross-site HTML form post from spending a client's budget: a form can't send it.
+async fn json_only(request: Request, next: Next) -> Response {
+    let json = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
+    if request.method() == Method::POST && !json {
+        return ApiError::new(
+            Kind::UnsupportedMediaType,
+            "send the body as Content-Type: application/json",
+        )
+        .into_response();
+    }
+    next.run(request).await
 }
 
 /// A read-only endpoint: other methods get problem JSON, not axum's empty 405.

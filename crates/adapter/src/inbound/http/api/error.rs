@@ -1,6 +1,6 @@
 //! RFC 9457 problem JSON with a stable `type` per case, so clients can switch on it.
 
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -28,13 +28,14 @@ pub enum Kind {
     RateLimited,
     ItemTypesNotReady,
     BodyTooLarge,
+    UnsupportedMediaType,
     RouteNotFound,
     MethodNotAllowed,
     Internal,
 }
 
 impl Kind {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::NotATradeLink,
         Self::UndecodableId,
         Self::InvalidQuery,
@@ -51,6 +52,7 @@ impl Kind {
         Self::RateLimited,
         Self::ItemTypesNotReady,
         Self::BodyTooLarge,
+        Self::UnsupportedMediaType,
         Self::RouteNotFound,
         Self::MethodNotAllowed,
         Self::Internal,
@@ -75,6 +77,7 @@ impl Kind {
             Self::RateLimited => "rate-limited",
             Self::ItemTypesNotReady => "item-types-not-ready",
             Self::BodyTooLarge => "body-too-large",
+            Self::UnsupportedMediaType => "unsupported-media-type",
             Self::RouteNotFound => "route-not-found",
             Self::MethodNotAllowed => "method-not-allowed",
             Self::Internal => "internal",
@@ -89,6 +92,7 @@ impl Kind {
             }
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::ItemTypesNotReady => StatusCode::SERVICE_UNAVAILABLE,
@@ -116,6 +120,7 @@ impl Kind {
             Self::RateLimited => "Too many registrations",
             Self::ItemTypesNotReady => "The item types are not loaded yet",
             Self::BodyTooLarge => "The request body is too large",
+            Self::UnsupportedMediaType => "The request body is not application/json",
             Self::RouteNotFound => "No such endpoint",
             Self::MethodNotAllowed => "Method not allowed here",
             Self::Internal => "Something went wrong",
@@ -259,6 +264,12 @@ impl IntoResponse for ApiError {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         if kind == Kind::Unauthorized {
             headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        if kind == Kind::UnsupportedMediaType {
+            headers.insert(
+                HeaderName::from_static("accept-post"),
+                HeaderValue::from_static("application/json"),
+            );
         }
         if let Some(secs) = retry_after_s
             && let Ok(value) = HeaderValue::from_str(&secs.to_string())

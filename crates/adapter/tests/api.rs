@@ -1533,6 +1533,7 @@ async fn a_bad_views_batch_is_refused_whole() {
             api.http
                 .post(format!("{}/api/v1/views", api.base))
                 .header("authorization", bearer())
+                .header("content-type", "application/json")
                 .body("x".repeat(200 * 1024)),
         )
         .await;
@@ -2043,6 +2044,7 @@ async fn a_batch_has_at_most_200_items_and_must_be_well_formed() {
             api.http
                 .post(format!("{}/api/v1/searches/batch", api.base))
                 .header("authorization", bearer())
+                .header("content-type", "application/json")
                 .body("{not json"),
         )
         .await;
@@ -2054,6 +2056,7 @@ async fn a_batch_has_at_most_200_items_and_must_be_well_formed() {
             api.http
                 .post(format!("{}/api/v1/searches/batch", api.base))
                 .header("authorization", bearer())
+                .header("content-type", "application/json")
                 .body(big),
         )
         .await;
@@ -2293,4 +2296,61 @@ async fn item_types_say_so_when_the_sync_is_switched_off() {
             .unwrap()
             .contains("switched off")
     );
+}
+
+#[tokio::test]
+async fn a_post_body_must_be_json_or_it_is_a_415_that_spends_nothing() {
+    let api = start_with(vec![], token_config).await;
+    let body = json!({"realm": "poe2", "league": "Standard", "query": {"type": "X"}}).to_string();
+    for path in ["searches", "searches/batch", "views"] {
+        for content_type in [
+            Some("text/plain"),
+            Some("application/x-www-form-urlencoded"),
+            Some("multipart/form-data; boundary=x"),
+            Some("application/jsonx"),
+            Some("application/problem+json"),
+            None,
+        ] {
+            let mut request = api
+                .http
+                .post(format!("{}/api/v1/{path}", api.base))
+                .header("authorization", bearer())
+                .body(body.clone());
+            if let Some(content_type) = content_type {
+                request = request.header("content-type", content_type);
+            }
+            let reply = api.send(request).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{path} {content_type:?}"
+            );
+            assert_eq!(
+                problem_type(&reply),
+                "/api/v1/docs#problem-unsupported-media-type"
+            );
+            assert_eq!(reply.header("accept-post"), "application/json");
+        }
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM searches")
+        .fetch_one(&api.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0, "nothing was registered");
+
+    // Parameters and case are fine.
+    for content_type in ["application/json; charset=utf-8", "Application/JSON"] {
+        let reply = api
+            .send(
+                api.http
+                    .post(format!("{}/api/v1/searches", api.base))
+                    .header("content-type", content_type)
+                    .body(body.clone()),
+            )
+            .await;
+        assert!(reply.status.is_success(), "{content_type}: {}", reply.body);
+    }
+    // A GET to a POST route is still a 405, not a 415.
+    let get = api.get("/api/v1/views").await;
+    assert_eq!(get.status, StatusCode::METHOD_NOT_ALLOWED);
 }
