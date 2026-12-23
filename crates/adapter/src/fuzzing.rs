@@ -184,6 +184,7 @@ async fn seed(pool: &sqlx::SqlitePool) {
                         amount: median + f64::from(i),
                         currency: "exalted".into(),
                         rate: Some(1.0),
+                        item: None,
                     })
                     .collect()
             } else {

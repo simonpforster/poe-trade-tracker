@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use poe_trade_tracker_application::port::RepoError;
@@ -10,6 +11,7 @@ use poe_trade_tracker_application::port::snapshot_repo::{
     FilledSnapshot, LatestSnapshot, ListingToStore, MAX_BATCH, SearchUpdate, SnapshotId,
     SnapshotRepository, SnapshotToStore, StoredListing, UnpricedSnapshot,
 };
+use poe_trade_tracker_domain::item::Item;
 use poe_trade_tracker_domain::snapshot::{HistoryPoint, Outcome, Resolution, SnapshotPoint, thin};
 
 use super::{DbResult, corrupt, database_error, realm_and_league, to_u32};
@@ -52,11 +54,59 @@ pub(super) fn latest_sql(count: usize) -> String {
     let marks = placeholders(count);
     format!(
         "SELECT sn.search_id, sn.id, sn.taken_at, sn.outcome, sn.total, sn.median, sn.cheapest,
-                sn.base_per_divine, sn.unconverted
+                sn.base_per_divine, sn.unconverted,
+                (SELECT li.item FROM snapshot_listings sl JOIN listings li ON li.id = sl.listing_ref
+                 WHERE sl.snapshot_id = sn.id AND sl.rank = 1) AS cheapest_item
          FROM searches se
          JOIN snapshots sn ON sn.id = (SELECT id FROM snapshots WHERE search_id = se.id
                                        ORDER BY taken_at DESC LIMIT 1)
          WHERE se.id IN ({marks})"
+    )
+}
+
+/// An item as stored: short keys, absent when empty, nothing beyond the allowlist.
+#[derive(Serialize, Deserialize)]
+struct StoredItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    n: Option<String>,
+    t: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    b: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    i: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    p: Vec<(String, Vec<String>)>,
+}
+
+fn encode_item(item: &Item) -> Option<String> {
+    let stored = StoredItem {
+        n: item.name.clone(),
+        t: item.type_line.clone(),
+        b: item.base_type.clone(),
+        r: item.rarity.clone(),
+        i: item.icon.clone(),
+        p: item
+            .properties
+            .iter()
+            .map(|p| (p.name.clone(), p.values.clone()))
+            .collect(),
+    };
+    serde_json::to_string(&stored).ok()
+}
+
+/// The item a row holds, through the same rules as when it was stored. A row that can't be
+/// read has no item; it never fails the read.
+fn decode_item(json: Option<&str>) -> Option<Item> {
+    let stored: StoredItem = serde_json::from_str(json?).ok()?;
+    Item::new(
+        stored.n.as_deref(),
+        &stored.t,
+        stored.b.as_deref(),
+        stored.r.as_deref(),
+        stored.i.as_deref(),
+        stored.p,
     )
 }
 
@@ -129,16 +179,19 @@ async fn listing_row(
     seller_id: Option<i64>,
 ) -> Result<i64, RepoError> {
     sqlx::query(
-        "INSERT INTO listings (listing_id, seller_id, listed_at) VALUES (?1, ?2, ?3)
+        "INSERT INTO listings (listing_id, seller_id, listed_at, item) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (listing_id) DO UPDATE SET
              seller_id = COALESCE(listings.seller_id, excluded.seller_id),
-             listed_at = COALESCE(listings.listed_at, excluded.listed_at)
+             listed_at = COALESCE(listings.listed_at, excluded.listed_at),
+             item = COALESCE(listings.item, excluded.item)
          WHERE (listings.seller_id IS NULL AND excluded.seller_id IS NOT NULL)
-            OR (listings.listed_at IS NULL AND excluded.listed_at IS NOT NULL)",
+            OR (listings.listed_at IS NULL AND excluded.listed_at IS NOT NULL)
+            OR (listings.item IS NULL AND excluded.item IS NOT NULL)",
     )
     .bind(key)
     .bind(seller_id)
     .bind(listing.listed_at)
+    .bind(listing.item.as_ref().and_then(encode_item))
     .execute(&mut *tx)
     .await
     .db()?;
@@ -212,6 +265,13 @@ struct LatestRow {
 }
 
 #[derive(sqlx::FromRow)]
+struct LatestWithItemRow {
+    #[sqlx(flatten)]
+    latest: LatestRow,
+    cheapest_item: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
 struct ListingRow {
     rank: i64,
     listing_id: Vec<u8>,
@@ -219,6 +279,7 @@ struct ListingRow {
     amount: f64,
     currency: String,
     rate: Option<f64>,
+    item: Option<String>,
 }
 
 impl ListingRow {
@@ -231,6 +292,7 @@ impl ListingRow {
             amount: self.amount,
             currency: self.currency,
             rate: self.rate,
+            item: decode_item(self.item.as_deref()),
         })
     }
 }
@@ -251,7 +313,7 @@ struct UnpricedRow {
 impl SqliteSnapshotRepository {
     async fn unpriced_one(&self, row: UnpricedRow) -> Result<UnpricedSnapshot, RepoError> {
         let listings = sqlx::query_as::<_, ListingRow>(
-            "SELECT sl.rank, li.listing_id, li.listed_at, sl.amount, sl.currency, sl.rate
+            "SELECT sl.rank, li.listing_id, li.listed_at, sl.amount, sl.currency, sl.rate, li.item
                  FROM snapshot_listings sl JOIN listings li ON li.id = sl.listing_ref
                  WHERE sl.snapshot_id = ? ORDER BY sl.rank",
         )
@@ -419,7 +481,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         }
         // Only `?` marks are interpolated; the ids are bound.
         let mut query =
-            sqlx::query_as::<_, LatestRow>(sqlx::AssertSqlSafe(latest_sql(searches.len())));
+            sqlx::query_as::<_, LatestWithItemRow>(sqlx::AssertSqlSafe(latest_sql(searches.len())));
         for id in searches {
             query = query.bind(id.0);
         }
@@ -428,7 +490,8 @@ impl SnapshotRepository for SqliteSnapshotRepository {
             .await
             .db()?
             .into_iter()
-            .map(|row| {
+            .map(|with_item| {
+                let row = with_item.latest;
                 let point = row.point.point()?;
                 let latest = LatestSnapshot {
                     id: SnapshotId(row.point.id),
@@ -439,6 +502,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
                     cheapest: point.cheapest,
                     base_per_divine: point.base_per_divine,
                     unconverted: to_u32("unconverted", row.point.unconverted)?,
+                    cheapest_item: decode_item(with_item.cheapest_item.as_deref()),
                 };
                 Ok((SearchId(row.search_id), latest))
             })
@@ -448,7 +512,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
     async fn latest_listings(&self, search: SearchId) -> Result<Vec<StoredListing>, RepoError> {
         // The one read of listings, and it never joins `sellers`.
         sqlx::query_as::<_, ListingRow>(
-            "SELECT sl.rank, li.listing_id, li.listed_at, sl.amount, sl.currency, sl.rate
+            "SELECT sl.rank, li.listing_id, li.listed_at, sl.amount, sl.currency, sl.rate, li.item
              FROM snapshot_listings sl JOIN listings li ON li.id = sl.listing_ref
              WHERE sl.snapshot_id = (SELECT id FROM snapshots WHERE search_id = ?
                                      ORDER BY taken_at DESC LIMIT 1)

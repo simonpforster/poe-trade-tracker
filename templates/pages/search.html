@@ -19,6 +19,7 @@
 <div class="card">
   <h2>Latest</h2>
   <p><span class="price">{{ m::money(l.median) }}</span> <span class="dim">median of the 5 cheapest</span> · cheapest <span class="price">{{ m::money(l.cheapest) }}</span> · {{ l.total }} listed · <span class="dim">{{ l.updated }}</span></p>
+  {% if let Some((item_name, item_icon)) = l.item %}<p>{% if let Some(i) = item_icon %}<img class="cur" src="{{ i }}" alt="" width="32" height="32" referrerpolicy="no-referrer"> {% endif %}<span class="dim">Cheapest:</span> {{ item_name }}</p>{% endif %}
   {% if !l.note.is_empty() %}<p class="dim">{{ l.note }}</p>{% endif %}
 {% if !rows.is_empty() %}
   <table>

@@ -533,6 +533,7 @@ fn unpriced(listings: &[(f64, &str, Option<f64>)]) -> UnpricedSnapshot {
                 amount: *amount,
                 currency: (*currency).into(),
                 rate: *rate,
+                item: None,
             })
             .collect(),
     }

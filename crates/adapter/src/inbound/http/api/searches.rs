@@ -390,6 +390,7 @@ pub async fn listings(
                 listed_currency: l.currency,
                 listed_at: l.listed_at,
                 listing_id: l.listing_id,
+                item: l.item.as_ref().map(dto::Item::from),
             })
             .collect(),
     };

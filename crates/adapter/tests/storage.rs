@@ -176,7 +176,7 @@ async fn pricing_stores_a_snapshot_and_moves_the_search_on() {
     // Converted: c=10, a=4, b=600, so a, c, b.
     let id = due[0].id;
     let latest = f.snapshots.latest_many(&[id]).await.unwrap();
-    let latest = latest[&id];
+    let latest = latest[&id].clone();
     assert_eq!(
         (latest.taken_at, latest.outcome, latest.total),
         (T0 + 5, Outcome::Priced, 25)
@@ -413,6 +413,7 @@ fn listing_to_store(id: &str) -> ListingToStore {
         amount: 1.0,
         currency: "exalted".into(),
         rate: Some(1.0),
+        item: None,
     }
 }
 

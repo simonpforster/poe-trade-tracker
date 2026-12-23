@@ -299,6 +299,7 @@ async fn seed_unpriced(d: &Db, id: SearchId) -> (SnapshotId, SnapshotId) {
         amount,
         currency: currency.into(),
         rate,
+        item: None,
     };
     let stored = |at: i64, outcome: Outcome, listings: Vec<ListingToStore>| SnapshotToStore {
         search: id,
@@ -397,7 +398,7 @@ async fn unpriced_snapshots_are_filled_once_and_reranked() {
             .len(),
         0
     );
-    let latest = d.snapshots.latest_many(&[id]).await.unwrap()[&id];
+    let latest = d.snapshots.latest_many(&[id]).await.unwrap()[&id].clone();
     assert_eq!(latest.outcome, Outcome::NoListings);
     let history = d
         .snapshots

@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use poe_trade_tracker_domain::item::Item;
 use poe_trade_tracker_domain::search::Search;
 
 /// One listing as the trade site returned it: the price in the currency the
@@ -15,6 +16,8 @@ pub struct TradeListing {
     pub indexed_at: Option<i64>,
     /// The seller's account name. Personal data: never public (ADR 0001).
     pub seller: Option<String>,
+    /// The item, as far as the allowlist keeps it (`None` when the site's item was unreadable).
+    pub item: Option<Item>,
 }
 
 // Written by hand so that `{:?}` never prints a seller's account name.
@@ -25,6 +28,7 @@ impl std::fmt::Debug for TradeListing {
             .field("amount", &self.amount)
             .field("currency", &self.currency)
             .field("indexed_at", &self.indexed_at)
+            .field("item", &self.item)
             .field("seller", &self.seller.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -95,6 +99,7 @@ mod tests {
             currency: "divine".into(),
             indexed_at: Some(1),
             seller: Some("SomeAccount#1234".into()),
+            item: None,
         };
         let found = SearchListings {
             total: 1,

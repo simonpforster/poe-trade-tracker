@@ -19,7 +19,7 @@ use poe_trade_tracker_application::port::snapshot_repo::MAX_BATCH;
 /// The API contract version, bumped by hand when the contract changes: minor for an
 /// additive change, major for a breaking one (which also needs a new path prefix).
 /// Not the crate version: release PRs would otherwise fail the drift check.
-pub const API_VERSION: &str = "1.6.0";
+pub const API_VERSION: &str = "1.7.0";
 
 #[derive(OpenApi)]
 #[openapi(
@@ -47,6 +47,11 @@ Every JSON read of data carries an ETag and answers If-None-Match with 304. Clos
     components(schemas(
         dto::Search,
         dto::Latest,
+        dto::LatestSummary,
+        dto::SearchSummary,
+        dto::Item,
+        dto::ItemSummary,
+        dto::ItemProperty,
         dto::History,
         dto::HistoryPoint,
         dto::LatestMany,

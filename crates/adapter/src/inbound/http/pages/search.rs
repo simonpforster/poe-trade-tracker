@@ -41,6 +41,8 @@ struct Latest {
     total: u32,
     updated: String,
     note: &'static str,
+    /// The cheapest listing's item: its name (or type) and icon.
+    item: Option<(String, Option<String>)>,
 }
 
 #[derive(Template)]
@@ -86,6 +88,12 @@ fn latest_view(
         total: latest.total,
         updated: ago(now, latest.taken_at),
         note,
+        item: latest.cheapest_item.as_ref().map(|item| {
+            (
+                item.name.clone().unwrap_or_else(|| item.type_line.clone()),
+                item.icon.clone(),
+            )
+        }),
     }
 }
 

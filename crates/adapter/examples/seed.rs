@@ -112,6 +112,7 @@ async fn main() {
                         }
                         .into(),
                         rate: Some(1.0),
+                        item: None,
                     })
                     .collect()
             } else {

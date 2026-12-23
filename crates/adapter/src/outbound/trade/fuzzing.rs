@@ -6,6 +6,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 use tokio::time::Instant;
 
+use poe_trade_tracker_domain::item::{Item, MAX_ICON, MAX_PROPERTIES, MAX_TEXT, MAX_VALUES};
 use poe_trade_tracker_domain::realm::Realm;
 
 use super::Endpoint;
@@ -31,12 +32,38 @@ pub fn trade_response(data: &[u8]) {
             assert!(listing.amount.is_finite() && listing.amount > 0.0);
             assert_ne!(listing.currency, "");
             assert_ne!(listing.seller.as_deref(), Some(""));
+            if let Some(item) = listing.item {
+                assert_item_within_allowlist(&item);
+            }
         }
     }
     if let Ok(leagues) = serde_json::from_value::<LeaguesResult>(value) {
         let names = leagues.names();
         let unique: std::collections::HashSet<_> = names.iter().collect();
         assert_eq!(unique.len(), names.len());
+    }
+}
+
+/// What an [`Item`] may hold whatever the site sent: sound short text, a CDN icon, bounded lists.
+pub(super) fn assert_item_within_allowlist(item: &Item) {
+    let sound = |s: &str| !s.is_empty() && s.len() <= MAX_TEXT && !s.chars().any(char::is_control);
+    assert!(sound(&item.type_line));
+    assert!(
+        item.name
+            .iter()
+            .chain(&item.base_type)
+            .chain(&item.rarity)
+            .all(|s| sound(s))
+    );
+    assert!(
+        item.icon
+            .as_deref()
+            .is_none_or(|u| u.starts_with("https://web.poecdn.com/") && u.len() <= MAX_ICON)
+    );
+    assert!(item.properties.len() <= MAX_PROPERTIES);
+    for property in &item.properties {
+        assert!(sound(&property.name) && property.values.len() <= MAX_VALUES);
+        assert!(property.values.iter().all(|v| sound(v)));
     }
 }
 
