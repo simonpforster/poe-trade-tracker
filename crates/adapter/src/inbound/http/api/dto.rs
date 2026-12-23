@@ -410,7 +410,8 @@ pub struct Status {
     /// The trade client is holding off searches: a rate limit, a restriction or a block on the
     /// search policy. Holds on other trade endpoints (listings, league list) don't count.
     pub paused: bool,
-    /// Unix seconds the hold ends; present only while `paused`.
+    /// Unix seconds the hold ends. Always present: null when not `paused`.
+    #[schema(required = true, nullable = true)]
     pub paused_until: Option<i64>,
 }
 

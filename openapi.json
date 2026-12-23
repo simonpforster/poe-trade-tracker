@@ -926,7 +926,7 @@
             "type": "boolean"
           },
           "paused_until": {
-            "description": "Unix seconds the hold ends; present only while `paused`.",
+            "description": "Unix seconds the hold ends. Always present: null when not `paused`.",
             "format": "int64",
             "type": [
               "integer",
@@ -945,7 +945,8 @@
           "scheduler",
           "budget",
           "queue",
-          "paused"
+          "paused",
+          "paused_until"
         ],
         "type": "object"
       },

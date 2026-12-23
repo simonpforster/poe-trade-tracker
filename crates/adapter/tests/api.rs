@@ -982,6 +982,8 @@ async fn browsing_pages_with_a_cursor_and_does_not_count_views() {
         assert_eq!(reply.status.as_u16(), status, "{bad}");
         assert_eq!(problem_type(&reply), format!("/api/v1/docs#problem-{kind}"));
     }
+    let nowhere = api.get("/api/v1/leagues/poe2/Nowhere/searches").await;
+    assert_eq!(nowhere.json()["detail"], "no such league");
 }
 
 #[tokio::test]
@@ -1047,6 +1049,10 @@ async fn status_reports_an_idle_service_and_the_interactive_use_without_counting
     );
     assert_eq!(idle["queue"], json!({ "interactive": 0, "background": 0 }));
     assert_eq!(idle["paused"], false);
+    assert!(
+        idle.as_object().unwrap().contains_key("paused_until"),
+        "always present"
+    );
     assert!(idle["paused_until"].is_null());
 
     let link = "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22type%22%3A%22Divine%20Orb%22%7D";
