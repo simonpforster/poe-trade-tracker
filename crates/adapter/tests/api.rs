@@ -272,7 +272,12 @@ async fn registering_creates_then_finds_and_prices_through_the_interactive_lane(
         .await;
     assert_eq!(again.status, StatusCode::OK);
     assert_eq!(id_of(&again), id);
-    assert_eq!(again.header("location"), format!("/api/v1/searches/{id}"));
+    assert_eq!(
+        again.header("content-location"),
+        format!("/api/v1/searches/{id}")
+    );
+    assert_eq!(again.header("location"), "", "a 200 has no Location");
+    assert_eq!(created.header("content-location"), "");
     assert_eq!(api.trade.priorities.lock().unwrap().len(), 1);
 }
 

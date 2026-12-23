@@ -82,7 +82,7 @@ impl Params for UnitParam {
         (status = 201, description = "A new search.", body = dto::Search,
             headers(("Location" = String, description = "The search's URL"))),
         (status = 200, description = "Already tracked.", body = dto::Search,
-            headers(("Location" = String, description = "The search's URL"))),
+            headers(("Content-Location" = String, description = "The search's URL"))),
         (status = 400, description = "Not a trade search, an id that can't be read, an account filter, an oversize or invalid query, or an invalid body.", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "The body is over 256 KiB.", body = Problem, content_type = "application/problem+json"),
         (status = 415, description = "The Content-Type is not `application/json` (parameters such as a charset are fine).", body = Problem, content_type = "application/problem+json",
@@ -244,8 +244,15 @@ async fn answer(
     let body = dto::Search::new(record, latest.get(&record.id), Unit::Base, false);
     let mut response = cache::json(headers, status, &body, Cache::Never)?;
     let url = format!("/api/v1/searches/{}", dto::hex(&record.public_id));
+    // A 201 points at the new resource; a 200 only says where the answer's representation lives
+    // (RFC 9110 section 8.7), as Location on a 200 means nothing.
+    let name = if status == StatusCode::CREATED {
+        header::LOCATION
+    } else {
+        header::CONTENT_LOCATION
+    };
     if let Ok(location) = HeaderValue::from_str(&url) {
-        response.headers_mut().insert(header::LOCATION, location);
+        response.headers_mut().insert(name, location);
     }
     Ok(response)
 }
