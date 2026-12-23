@@ -445,7 +445,7 @@ pub struct InteractiveBudget {
     /// (85 percent of `sustained_per_hour`, less what the scheduler sent in the last hour).
     /// Compare with `used_last_hour`.
     pub allowance_per_hour: u32,
-    /// Whether the schedule has slack, so the allowance is derived rather than the cap alone.
+    /// Whether the allowance is above the cap: the schedule has slack and the budget leaves room.
     pub adaptive: bool,
     /// Taken in the last hour.
     pub used_last_hour: u32,

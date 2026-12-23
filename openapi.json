@@ -121,7 +121,7 @@
         "description": "First snapshots of new searches, taken at once.",
         "properties": {
           "adaptive": {
-            "description": "Whether the schedule has slack, so the allowance is derived rather than the cap alone.",
+            "description": "Whether the allowance is above the cap: the schedule has slack and the budget leaves room.",
             "type": "boolean"
           },
           "allowance_per_hour": {

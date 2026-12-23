@@ -210,7 +210,9 @@ impl Scheduler {
                 pages += 1;
                 if pages >= MAX_EMPTY_PAGES {
                     // Idle is the most slack there is, and the status should say so.
-                    self.observe(0, false).await?;
+                    if let Err(error) = self.observe(0, false).await {
+                        tracing::warn!(%error, "could not publish the idle slot");
+                    }
                     return Ok(Step::Idle);
                 }
                 continue;

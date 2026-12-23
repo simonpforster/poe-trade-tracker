@@ -50,7 +50,7 @@ fn view(figures: &Figures, interactive: InteractiveUse, now: i64) -> Status {
             interactive: InteractiveBudget {
                 limit_per_hour: interactive.cap,
                 allowance_per_hour: interactive.cap.max(room.unwrap_or(0)),
-                adaptive: room.is_some(),
+                adaptive: room.is_some_and(|r| r > interactive.cap),
                 used_last_hour: interactive.used,
             },
             scheduled: ScheduledBudget {

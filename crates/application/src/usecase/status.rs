@@ -140,7 +140,8 @@ impl Status {
     /// fixed cap alone applies.
     #[must_use]
     pub fn interactive_room(&self, now: i64) -> Option<u32> {
-        if !self.scheduler.has_slack(now) {
+        // A client held off the site has no room: registrations would wait on its queue.
+        if self.paused_until.is_some() || !self.scheduler.has_slack(now) {
             return None;
         }
         let sustained = self
@@ -306,6 +307,14 @@ mod tests {
             status_of(scheduler, Some(90.0)).interactive_room(1_000),
             Some(0)
         );
+    }
+
+    #[test]
+    fn a_held_off_client_has_no_room() {
+        let slack = state(true, Some(observed(1.0, 0, 1_000)));
+        let mut status = status_of(slack, Some(90.0));
+        status.paused_until = Some(1_300);
+        assert_eq!(status.interactive_room(1_000), None);
     }
 
     #[test]
