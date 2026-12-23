@@ -439,11 +439,13 @@ pub struct BudgetStatus {
 /// First snapshots of new searches, taken at once.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct InteractiveBudget {
-    /// The cap an hour while the schedule is behind or stretched, or its state is unknown.
+    /// The fixed cap an hour, which holds while the schedule is behind or stretched, or its state or the budget is unknown.
     pub limit_per_hour: u32,
-    /// The ceiling an hour while the schedule has slack; never below `limit_per_hour`.
-    pub burst_limit_per_hour: u32,
-    /// Whether the schedule has slack now, so the ceiling applies instead of the cap. It does not mean room is left: at the ceiling, snapshots still wait.
+    /// What the lane may send an hour right now: the cap, or more while the schedule has slack
+    /// (85 percent of `sustained_per_hour`, less what the scheduler sent in the last hour).
+    /// Compare with `used_last_hour`.
+    pub allowance_per_hour: u32,
+    /// Whether the schedule has slack, so the allowance is derived rather than the cap alone.
     pub adaptive: bool,
     /// Taken in the last hour.
     pub used_last_hour: u32,

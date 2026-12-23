@@ -17,6 +17,8 @@ use crate::usecase::status::{Observed, SchedulerReport};
 /// Share of the sustained search budget the scheduled refreshes may use. The rest is
 /// the interactive lane (at most 10 percent) and headroom (15), ADR 0003.
 pub const SCHEDULED_SHARE: f64 = 0.75;
+/// Share kept free for retries, the league list and a second page; the interactive lane never uses it.
+pub const HEADROOM_SHARE: f64 = 0.15;
 /// No view for this long and a search goes dormant.
 pub const DORMANT_AFTER_S: i64 = 14 * 86_400;
 /// Searches an hour assumed until a response has shown the site's limits: under any
@@ -208,7 +210,7 @@ impl Scheduler {
                 pages += 1;
                 if pages >= MAX_EMPTY_PAGES {
                     // Idle is the most slack there is, and the status should say so.
-                    self.observe(0).await?;
+                    self.observe(0, false).await?;
                     return Ok(Step::Idle);
                 }
                 continue;
@@ -227,24 +229,28 @@ impl Scheduler {
     }
 
     /// Publish this slot's figures and return the stretch factor.
-    async fn observe(&self, overdue_s: i64) -> Result<f64, RepoError> {
+    /// `sent`: this slot is about to search the trade site.
+    async fn observe(&self, overdue_s: i64, sent: bool) -> Result<f64, RepoError> {
         let scores = self.searches.active_scores().await?;
         let share = self.scheduled_per_hour();
         let stretch = stretch_factor(&scores, share);
-        self.report.record(Observed {
-            stretch_factor: stretch,
-            demand_per_hour: demand_per_hour(&scores),
-            share_per_hour: share,
-            overdue_s,
-            at: self.clock.now(),
-        });
+        self.report.record(
+            Observed {
+                stretch_factor: stretch,
+                demand_per_hour: demand_per_hour(&scores),
+                share_per_hour: share,
+                overdue_s,
+                at: self.clock.now(),
+            },
+            sent,
+        );
         self.note_stretch(stretch);
         Ok(stretch)
     }
 
     async fn price(&self, mut search: DueSearch) -> Result<Step, RepoError> {
         let overdue_s = self.clock.now().saturating_sub(search.next_due).max(0);
-        let stretch = self.observe(overdue_s).await?;
+        let stretch = self.observe(overdue_s, true).await?;
         search.interval_s = stretched_interval_s(Tier::for_score(search.demand_score), stretch);
         let id = search.id;
         match self.pricing.price(&search, TradePriority::Background).await {

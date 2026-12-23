@@ -37,6 +37,7 @@ pub async fn get(State(state): State<ApiState>, headers: HeaderMap) -> Result<Re
 }
 
 fn view(figures: &Figures, interactive: InteractiveUse, now: i64) -> Status {
+    let room = figures.interactive_room(now);
     let observed = figures.scheduler.observed;
     Status {
         scheduler: SchedulerStatus {
@@ -48,8 +49,8 @@ fn view(figures: &Figures, interactive: InteractiveUse, now: i64) -> Status {
             sustained_per_hour: figures.trade.sustained_per_hour,
             interactive: InteractiveBudget {
                 limit_per_hour: interactive.cap,
-                burst_limit_per_hour: interactive.burst,
-                adaptive: figures.scheduler.has_slack(now),
+                allowance_per_hour: interactive.cap.max(room.unwrap_or(0)),
+                adaptive: room.is_some(),
                 used_last_hour: interactive.used,
             },
             scheduled: ScheduledBudget {
