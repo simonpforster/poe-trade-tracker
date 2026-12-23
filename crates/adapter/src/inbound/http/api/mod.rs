@@ -32,6 +32,7 @@ use poe_trade_tracker_domain::state::SearchState;
 use crate::config::ApiConfig;
 use error::{ApiError, Kind};
 
+pub(crate) use cache::matches as etag_matches;
 pub(crate) use client::Client;
 pub(crate) use dto::{Unit, hex};
 pub(crate) use extract::parse_id;

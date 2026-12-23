@@ -198,11 +198,28 @@ async fn the_home_shell_is_small_cacheable_and_works_without_script() {
     let again = site
         .http
         .get(format!("{}/", site.base))
-        .header("if-none-match", etag)
+        .header("if-none-match", &etag)
         .send()
         .await
         .unwrap();
     assert_eq!(again.status(), 304);
+
+    let listed = site
+        .http
+        .get(format!("{}/", site.base))
+        .header("if-none-match", format!(r#""other", {etag}, "another""#))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), 304, "a list with the weak ETag in it");
+    let star = site
+        .http
+        .get(format!("{}/", site.base))
+        .header("if-none-match", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(star.status(), 304);
 }
 
 #[tokio::test]

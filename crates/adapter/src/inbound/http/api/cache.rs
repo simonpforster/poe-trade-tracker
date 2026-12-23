@@ -36,14 +36,17 @@ fn etag(body: &[u8]) -> String {
     format!("\"{:016x}\"", fnv(body))
 }
 
-fn matches(request: &HeaderMap, etag: &str) -> bool {
+/// Weak comparison: `W/` on either side is ignored.
+pub fn matches(request: &HeaderMap, etag: &str) -> bool {
     request
         .get_all(header::IF_NONE_MATCH)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .map(str::trim)
-        .any(|candidate| candidate == "*" || candidate.trim_start_matches("W/") == etag)
+        .any(|candidate| {
+            candidate == "*" || candidate.trim_start_matches("W/") == etag.trim_start_matches("W/")
+        })
 }
 
 /// `value` as JSON with `status`, the cache policy and an `ETag`.

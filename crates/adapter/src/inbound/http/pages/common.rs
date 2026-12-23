@@ -129,10 +129,7 @@ pub fn respond(
     cache: Cache,
 ) -> Response {
     let tag = format!("W/\"{:x}\"", chart::fnv(&body));
-    let fresh = request
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|t| t.trim() == tag));
+    let fresh = api::etag_matches(request, &tag);
     let mut response = if fresh {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
