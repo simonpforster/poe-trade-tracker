@@ -15,7 +15,8 @@ use crate::usecase::pricing::{PriceSearch, PricingError};
 use crate::usecase::status::{Observed, SchedulerReport};
 
 /// Share of the sustained search budget the scheduled refreshes may use. The rest is
-/// the interactive lane (at most 10 percent) and headroom (15), ADR 0003.
+/// the interactive lane (a fixed cap of 10 percent, more while the schedule has slack) and
+/// headroom (15), ADR 0003.
 pub const SCHEDULED_SHARE: f64 = 0.75;
 /// Share kept free for retries, the league list and a second page; the interactive lane never uses it.
 pub const HEADROOM_SHARE: f64 = 0.15;
@@ -210,7 +211,7 @@ impl Scheduler {
                 pages += 1;
                 if pages >= MAX_EMPTY_PAGES {
                     // Idle is the most slack there is, and the status should say so.
-                    if let Err(error) = self.observe(0, false).await {
+                    if let Err(error) = self.observe_idle().await {
                         tracing::warn!(%error, "could not publish the idle slot");
                     }
                     return Ok(Step::Idle);
@@ -228,6 +229,25 @@ impl Scheduler {
             // A page of dormant searches: they left the due set, so look again.
             pages = 0;
         }
+    }
+
+    /// Publish an idle slot: the last figures with nothing overdue, so an idle schedule
+    /// doesn't read every score each slot. The first one reads them.
+    async fn observe_idle(&self) -> Result<(), RepoError> {
+        let Some(last) = self.report.latest() else {
+            self.observe(0, false).await?;
+            return Ok(());
+        };
+        self.report.record(
+            Observed {
+                share_per_hour: self.scheduled_per_hour(),
+                overdue_s: 0,
+                at: self.clock.now(),
+                ..last
+            },
+            false,
+        );
+        Ok(())
     }
 
     /// Publish this slot's figures and return the stretch factor.

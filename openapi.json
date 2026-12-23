@@ -2,7 +2,7 @@
   "components": {
     "schemas": {
       "BudgetStatus": {
-        "description": "Searches an hour. Shares: interactive at most 10 percent, public scheduled 75, the rest headroom (ADR 0003).",
+        "description": "Searches an hour. Shares: interactive a fixed cap of 10 percent (more while the schedule has slack), public scheduled 75, the rest headroom (ADR 0003).",
         "properties": {
           "interactive": {
             "$ref": "#/components/schemas/InteractiveBudget"

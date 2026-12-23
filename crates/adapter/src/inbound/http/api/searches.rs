@@ -11,7 +11,8 @@ use utoipa::IntoParams;
 use poe_trade_tracker_application::port::RepoError;
 use poe_trade_tracker_application::port::demand::ClientKey;
 use poe_trade_tracker_application::port::search_repo::{DueSearch, SearchRecord};
-use poe_trade_tracker_application::port::trade_search::TradePriority;
+use poe_trade_tracker_application::port::trade_search::{TradeError, TradePriority};
+use poe_trade_tracker_application::usecase::pricing::PricingError;
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::search::Search;
 use poe_trade_tracker_domain::state::SearchState;
@@ -210,6 +211,14 @@ pub async fn register_search(
                 }
             }
             Ok(Err(error)) => {
+                // Refused before it reached the site: not a send, so not a use of the lane.
+                // A timeout below may still be sent later, so it keeps its place.
+                if matches!(
+                    error,
+                    PricingError::Trade(TradeError::QueueFull | TradeError::RateLimited { .. })
+                ) {
+                    state.limits.refund_interactive(now);
+                }
                 tracing::warn!(%error, "first snapshot failed; the search stays pending");
             }
             Err(_) => tracing::warn!("first snapshot took too long; the search stays pending"),

@@ -368,9 +368,9 @@ fn sustain(api: &Api, per_hour: f64) {
     api.trade_status.0.lock().unwrap().sustained_per_hour = Some(per_hour);
 }
 
-/// A real scheduler, publishing to the status the API reads, with the clock at `T0`.
-fn scheduler_for(api: &Api) -> Scheduler {
-    let clock = Arc::new(FixedClock::at(T0));
+/// A real scheduler, publishing to the status the API reads, with the clock at `at`.
+fn scheduler_at(api: &Api, at: i64) -> Scheduler {
+    let clock = Arc::new(FixedClock::at(at));
     let rates = StubRateSource::with(Realm::Poe2, 300.0, &[("chaos", 10.0)]);
     Scheduler::new(
         api.searches.clone(),
@@ -379,6 +379,13 @@ fn scheduler_for(api: &Api) -> Scheduler {
         clock,
     )
     .with_report(api.report.clone())
+}
+
+/// A scheduler that has been watched for a whole hour (the status trusts its count of sends
+/// only then): one idle slot an hour and a bit ago.
+async fn scheduler_for(api: &Api) -> Scheduler {
+    scheduler_at(api, T0 - HOUR - 100).step().await;
+    scheduler_at(api, T0)
 }
 
 #[tokio::test]
@@ -393,7 +400,7 @@ async fn the_interactive_lane_uses_what_the_scheduler_leaves_of_the_budget() {
     assert_eq!(before["budget"]["interactive"]["allowance_per_hour"], 2);
 
     // Nothing is due, so the scheduler publishes an idle, unstretched slot.
-    assert_eq!(scheduler_for(&api).step().await, Step::Idle);
+    assert_eq!(scheduler_for(&api).await.step().await, Step::Idle);
     for n in 0..8 {
         let item = format!("Item{n}");
         assert_eq!(
@@ -419,7 +426,10 @@ async fn the_schedulers_own_sends_come_out_of_the_interactive_allowance() {
     sustain(&api, 10.0);
     // Half a slot overdue: the schedule is on time, and its one send is counted.
     api.seed(Realm::Poe2, "Standard", "Old", T0 - 30).await;
-    assert!(matches!(scheduler_for(&api).step().await, Step::Priced(_)));
+    assert!(matches!(
+        scheduler_for(&api).await.step().await,
+        Step::Priced(_)
+    ));
     let status = api.get("/api/v1/status").await.json();
     assert_eq!(status["budget"]["interactive"]["allowance_per_hour"], 7);
 
@@ -437,7 +447,10 @@ async fn the_interactive_cap_holds_once_the_schedule_is_behind() {
     sustain(&api, 90.0);
     // A search ten minutes overdue, which the scheduler prices: a backlog of many slots.
     api.seed(Realm::Poe2, "Standard", "Old", T0 - 600).await;
-    assert!(matches!(scheduler_for(&api).step().await, Step::Priced(_)));
+    assert!(matches!(
+        scheduler_for(&api).await.step().await,
+        Step::Priced(_)
+    ));
     let status = api.get("/api/v1/status").await.json();
     assert_eq!(status["budget"]["interactive"]["adaptive"], false);
     assert_eq!(status["budget"]["interactive"]["allowance_per_hour"], 1);
@@ -447,9 +460,29 @@ async fn the_interactive_cap_holds_once_the_schedule_is_behind() {
 }
 
 #[tokio::test]
+async fn the_cap_holds_in_the_first_hour_after_a_restart() {
+    let api = start_with(vec![Ok(three())], |c| c.interactive_per_hour = 1).await;
+    sustain(&api, 90.0);
+    // The scheduler's count of its sends starts over with the process.
+    assert_eq!(scheduler_at(&api, T0).step().await, Step::Idle);
+    assert_eq!(api.register_query("One").await.json()["state"], "active");
+    assert_eq!(api.register_query("Two").await.json()["state"], "pending");
+}
+
+#[tokio::test]
+async fn a_first_snapshot_refused_before_the_site_gives_the_place_back() {
+    let api = start_with(vec![Err(TradeError::QueueFull), Ok(three())], |c| {
+        c.interactive_per_hour = 1;
+    })
+    .await;
+    assert_eq!(api.register_query("One").await.json()["state"], "pending");
+    assert_eq!(api.register_query("Two").await.json()["state"], "active");
+}
+
+#[tokio::test]
 async fn the_cap_holds_when_the_budget_is_unknown_even_with_slack() {
     let api = start_with(vec![Ok(three())], |c| c.interactive_per_hour = 1).await;
-    assert_eq!(scheduler_for(&api).step().await, Step::Idle);
+    assert_eq!(scheduler_for(&api).await.step().await, Step::Idle);
     assert_eq!(api.register_query("One").await.json()["state"], "active");
     assert_eq!(api.register_query("Two").await.json()["state"], "pending");
 }

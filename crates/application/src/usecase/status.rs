@@ -61,6 +61,9 @@ struct Reported {
     observed: Option<Observed>,
     /// When slots searched the trade site, oldest first.
     sent: VecDeque<i64>,
+    /// The first slot recorded since the report was made: the count of `sent` is only
+    /// whole an hour after it. Not persisted, so a restart starts it over.
+    first_at: Option<i64>,
 }
 
 /// The scheduler's latest figures, shared with whoever serves the status. The scheduler
@@ -91,16 +94,26 @@ impl SchedulerReport {
         if sent {
             r.sent.push_back(observed.at);
         }
+        r.first_at.get_or_insert(observed.at);
         r.observed = Some(observed);
     }
 
-    fn read(&self, now: i64) -> (bool, Option<Observed>, u32) {
+    /// The latest observation, if a slot has recorded one.
+    pub(crate) fn latest(&self) -> Option<Observed> {
+        self.reported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observed
+    }
+
+    fn read(&self, now: i64) -> (bool, Option<Observed>, u32, Option<i64>) {
         let r = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
         let sent = r.sent.iter().filter(|t| **t > now - SENT_WINDOW_S).count();
         (
             self.attached.load(Ordering::Relaxed),
             r.observed,
             u32::try_from(sent).unwrap_or(u32::MAX),
+            r.first_at,
         )
     }
 }
@@ -114,6 +127,8 @@ pub struct SchedulerState {
     pub observed: Option<Observed>,
     /// Searches the scheduler's slots sent to the trade site in the last hour.
     pub scheduled_last_hour: u32,
+    /// Unix seconds of the first slot recorded since this process started.
+    pub watched_since: Option<i64>,
 }
 
 impl SchedulerState {
@@ -142,6 +157,11 @@ impl Status {
     pub fn interactive_room(&self, now: i64) -> Option<u32> {
         // A client held off the site has no room: registrations would wait on its queue.
         if self.paused_until.is_some() || !self.scheduler.has_slack(now) {
+            return None;
+        }
+        // The count of the scheduler's sends lives in memory: before a whole hour has been
+        // watched, a restart would make the room look larger than it is.
+        if (self.scheduler.watched_since).is_none_or(|t| now.saturating_sub(t) < SENT_WINDOW_S) {
             return None;
         }
         let sustained = self
@@ -186,7 +206,8 @@ impl StatusService {
 impl ReadStatus for StatusService {
     fn status(&self) -> Status {
         let trade = self.trade.trade_status();
-        let (running, observed, scheduled_last_hour) = self.report.read(self.clock.now());
+        let (running, observed, scheduled_last_hour, watched_since) =
+            self.report.read(self.clock.now());
         let paused_until = trade
             .paused_for
             .map(|d| self.clock.now().saturating_add(ceil_secs(d)));
@@ -196,6 +217,7 @@ impl ReadStatus for StatusService {
                 stretch_factor: observed.map_or(1.0, |o| o.stretch_factor),
                 observed,
                 scheduled_last_hour,
+                watched_since,
             },
             trade,
             paused_until,
@@ -275,6 +297,7 @@ mod tests {
             stretch_factor: 1.0,
             observed,
             scheduled_last_hour: 0,
+            watched_since: Some(-10_000),
         }
     }
 
@@ -306,6 +329,26 @@ mod tests {
         assert_eq!(
             status_of(scheduler, Some(90.0)).interactive_room(1_000),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn there_is_no_room_until_a_whole_hour_has_been_watched() {
+        let mut scheduler = state(true, Some(observed(1.0, 0, 1_000)));
+        scheduler.watched_since = Some(1_000 - 3_599);
+        assert_eq!(
+            status_of(scheduler, Some(90.0)).interactive_room(1_000),
+            None
+        );
+        scheduler.watched_since = Some(1_000 - 3_600);
+        assert_eq!(
+            status_of(scheduler, Some(90.0)).interactive_room(1_000),
+            Some(76)
+        );
+        scheduler.watched_since = None;
+        assert_eq!(
+            status_of(scheduler, Some(90.0)).interactive_room(1_000),
+            None
         );
     }
 
