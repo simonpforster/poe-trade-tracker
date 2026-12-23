@@ -15,8 +15,9 @@ use poe_trade_tracker_application::port::search_repo::SearchRecord;
 use poe_trade_tracker_domain::search::{PUBLIC_ID_BYTES, Search};
 
 use super::ApiState;
+use super::dto::StateName;
 use super::dto::{RegisterRequest, hex};
-use super::error::{ApiError, ItemProblem, Kind, Problem, json_position};
+use super::error::{ApiError, Kind, Problem, json_position};
 use super::searches::{NEW_SEARCH_INTERVAL_S, search_of};
 use super::service::Service;
 
@@ -36,29 +37,35 @@ pub struct BatchRequest {
 /// What became of one item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
-pub enum ItemStatus {
-    /// Newly tracked by this batch.
+pub enum ItemResult {
+    /// Newly tracked by this batch. A success.
     Created,
-    /// Already tracked, or repeated earlier in this batch.
+    /// Already tracked, or repeated earlier in this batch. A success.
     Existing,
     /// Not registered; see `problem`.
     Invalid,
 }
 
-/// The answer for the item at `index` of the request.
+/// The answer for the item at `index` of the request. Every field is always present.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BatchItemResult {
+    /// Position of the item in the request, from 0.
     pub index: usize,
-    pub status: ItemStatus,
-    /// 32 lowercase hex characters; absent for an invalid item.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(example = "00112233445566778899aabbccddeeff")]
+    pub result: ItemResult,
+    /// 32 lowercase hex characters; null for an invalid item.
+    #[schema(
+        required = true,
+        nullable = true,
+        example = "00112233445566778899aabbccddeeff"
+    )]
     pub id: Option<String>,
-    /// `pending`, `active`, `dormant` or `ended`; absent for an invalid item.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub state: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub problem: Option<ItemProblem>,
+    /// The search's state as it is; null for an invalid item.
+    #[schema(required = true, nullable = true)]
+    pub state: Option<StateName>,
+    /// Why the item is invalid, as the single `POST /searches` would answer it (same
+    /// `type` and `status`, never the request's text); null for a valid item.
+    #[schema(required = true, nullable = true)]
+    pub problem: Option<Problem>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -69,11 +76,19 @@ pub struct BatchResponse {
 
 /// Register up to 200 searches in one call.
 ///
-/// Needs a service token. Idempotent by content: a search already tracked, or repeated in the
-/// batch, is `existing`. A new search is `pending` and due now, behind anything already
-/// overdue; it never takes an immediate snapshot and never uses the interactive allowance. A
-/// dormant search is reported as it is and is **not** woken (views, keepalives and
-/// single registrations wake). One bad item doesn't refuse the others.
+/// Needs a service token. Safe to retry: it is idempotent by content, and `created` and
+/// `existing` both mean the search is tracked. A repeat inside the batch is `existing` with
+/// the same id. A new search is `pending` and due now, behind anything already overdue; it
+/// never takes an immediate snapshot and never uses the interactive allowance.
+///
+/// Unlike a single registration with a token, a batch does **not** wake a dormant search: it
+/// is reported `existing` with `state: dormant`. Pre-registering in bulk is not interest in
+/// the prices; to revive a search, send a `keepalive` to `POST /views`.
+///
+/// The answer is 200 whatever the items: an item that is not an object, has both a link and a
+/// query, carries `client`, or is not a valid search is `invalid` with its `problem`, and
+/// the others are still registered. A body that is not JSON, has no `searches` array, or has
+/// more than 200 items is a 400 `invalid-body`.
 #[utoipa::path(
     post,
     path = "/api/v1/searches/batch",
@@ -83,10 +98,10 @@ pub struct BatchResponse {
     security(("serviceToken" = [])),
     responses(
         (status = 200, description = "One result per item, in request order.", body = BatchResponse),
-        (status = 400, description = "Not the shape above (`invalid-body`), or more than 200 items (`too-many-items`).", body = Problem, content_type = "application/problem+json"),
+        (status = 400, description = "`invalid-body`: not JSON, no `searches` array, or more than 200 items.", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "No token, or one that is not known.", body = Problem, content_type = "application/problem+json",
             headers(("WWW-Authenticate" = String, description = "`Bearer`"))),
-        (status = 413, description = "The body is over 16 MiB.", body = Problem, content_type = "application/problem+json"),
+        (status = 413, description = "The body is over 2 MiB (`body-too-large`).", body = Problem, content_type = "application/problem+json"),
         (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -97,7 +112,7 @@ pub async fn register(
 ) -> Result<Response, ApiError> {
     let body = body.map_err(|rejection| match rejection.status() {
         StatusCode::PAYLOAD_TOO_LARGE => {
-            ApiError::new(Kind::BodyTooLarge, "the body is over 16 MiB")
+            ApiError::new(Kind::BodyTooLarge, "the body is over 2 MiB")
         }
         _ => ApiError::new(Kind::InvalidBody, "the body could not be read"),
     })?;
@@ -119,7 +134,7 @@ fn parse(body: &[u8]) -> Result<Vec<Result<Search, ApiError>>, ApiError> {
     })?;
     if request.searches.len() > MAX_SEARCHES {
         return Err(ApiError::new(
-            Kind::TooManyItems,
+            Kind::InvalidBody,
             format!("send at most {MAX_SEARCHES} searches at a time"),
         ));
     }
@@ -180,24 +195,24 @@ async fn run(
         .map(|(index, item)| match item {
             Err(error) => BatchItemResult {
                 index,
-                status: ItemStatus::Invalid,
+                result: ItemResult::Invalid,
                 id: None,
                 state: None,
-                problem: Some(error.into_item_problem()),
+                problem: Some(error.into_problem()),
             },
             Ok(search) => {
                 let public = search.public_id();
                 let first = reported.insert(public);
-                let status = if first && created.contains(&public) {
-                    ItemStatus::Created
+                let result = if first && created.contains(&public) {
+                    ItemResult::Created
                 } else {
-                    ItemStatus::Existing
+                    ItemResult::Existing
                 };
                 BatchItemResult {
                     index,
-                    status,
+                    result,
                     id: Some(hex(&public)),
-                    state: records.get(&public).map(|r| r.state.as_str().to_string()),
+                    state: records.get(&public).map(|r| r.state.into()),
                     problem: None,
                 }
             }
@@ -240,16 +255,16 @@ mod tests {
             parse(batch(MAX_SEARCHES).as_bytes()).unwrap().len(),
             MAX_SEARCHES
         );
-        assert_eq!(kind_of(&batch(MAX_SEARCHES + 1)), Kind::TooManyItems);
+        assert_eq!(kind_of(&batch(MAX_SEARCHES + 1)), Kind::InvalidBody);
     }
 
     #[test]
     fn a_bad_item_is_its_own_problem_and_spares_the_others() {
         let body = format!(
-            r#"{{"searches":[{{"link":"{LINK}","client":"00112233445566778899aabbccddeeff"}},{{"nope":1}},7]}}"#
+            r#"{{"searches":[{{"link":"{LINK}","client":"00112233445566778899aabbccddeeff"}},{{"nope":1}},7,{{"link":"{LINK}","realm":"poe2","league":"L","query":{{}}}}]}}"#
         );
         let items = parse(body.as_bytes()).unwrap();
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 4);
         assert!(
             items
                 .iter()

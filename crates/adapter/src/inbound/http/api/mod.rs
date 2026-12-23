@@ -51,8 +51,8 @@ const VIEWS_BODY_LIMIT: usize = 128 * 1024;
 
 /// The registration body is a link or a query of at most 64 KiB; this leaves room for escaping.
 const REGISTER_BODY_LIMIT: usize = 256 * 1024;
-/// A batch is 200 registrations of up to 64 KiB each.
-const BATCH_BODY_LIMIT: usize = 16 * 1024 * 1024;
+/// A batch is 200 registrations; most are links or small queries.
+const BATCH_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// The registration answers without its first snapshot after this long.
 const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_secs(15);
 

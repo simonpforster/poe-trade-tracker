@@ -2,10 +2,10 @@
   "components": {
     "schemas": {
       "BatchItemResult": {
-        "description": "The answer for the item at `index` of the request.",
+        "description": "The answer for the item at `index` of the request. Every field is always present.",
         "properties": {
           "id": {
-            "description": "32 lowercase hex characters; absent for an invalid item.",
+            "description": "32 lowercase hex characters; null for an invalid item.",
             "example": "00112233445566778899aabbccddeeff",
             "type": [
               "string",
@@ -13,33 +13,42 @@
             ]
           },
           "index": {
+            "description": "Position of the item in the request, from 0.",
             "minimum": 0,
             "type": "integer"
           },
           "problem": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/ItemProblem"
+                "$ref": "#/components/schemas/Problem",
+                "description": "Why the item is invalid, as the single `POST /searches` would answer it (same\n`type` and `status`, never the request's text); null for a valid item."
               },
               {
                 "type": "null"
               }
             ]
           },
-          "state": {
-            "description": "`pending`, `active`, `dormant` or `ended`; absent for an invalid item.",
-            "type": [
-              "string",
-              "null"
-            ]
+          "result": {
+            "$ref": "#/components/schemas/ItemResult"
           },
-          "status": {
-            "$ref": "#/components/schemas/ItemStatus"
+          "state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StateName",
+                "description": "The search's state as it is; null for an invalid item."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
           "index",
-          "status"
+          "result",
+          "id",
+          "state",
+          "problem"
         ],
         "type": "object"
       },
@@ -225,30 +234,7 @@
         ],
         "type": "object"
       },
-      "ItemProblem": {
-        "description": "A problem inside a 200 answer, about one item of a batch: the same `type`, `title` and\n`detail` as an error response, without a status.",
-        "properties": {
-          "detail": {
-            "description": "What was wrong this time; never repeats what the caller sent.",
-            "type": "string"
-          },
-          "title": {
-            "type": "string"
-          },
-          "type": {
-            "description": "A stable URI naming the case, `/api/v1/docs#problem-<name>`.",
-            "example": "/api/v1/docs#problem-account-filter",
-            "type": "string"
-          }
-        },
-        "required": [
-          "type",
-          "title",
-          "detail"
-        ],
-        "type": "object"
-      },
-      "ItemStatus": {
+      "ItemResult": {
         "description": "What became of one item.",
         "enum": [
           "created",
@@ -1411,7 +1397,7 @@
     },
     "/api/v1/searches/batch": {
       "post": {
-        "description": "Needs a service token. Idempotent by content: a search already tracked, or repeated in the\nbatch, is `existing`. A new search is `pending` and due now, behind anything already\noverdue; it never takes an immediate snapshot and never uses the interactive allowance. A\ndormant search is reported as it is and is **not** woken (views, keepalives and\nsingle registrations wake). One bad item doesn't refuse the others.",
+        "description": "Needs a service token. Safe to retry: it is idempotent by content, and `created` and\n`existing` both mean the search is tracked. A repeat inside the batch is `existing` with\nthe same id. A new search is `pending` and due now, behind anything already overdue; it\nnever takes an immediate snapshot and never uses the interactive allowance.\n\nUnlike a single registration with a token, a batch does **not** wake a dormant search: it\nis reported `existing` with `state: dormant`. Pre-registering in bulk is not interest in\nthe prices; to revive a search, send a `keepalive` to `POST /views`.\n\nThe answer is 200 whatever the items: an item that is not an object, has both a link and a\nquery, carries `client`, or is not a valid search is `invalid` with its `problem`, and\nthe others are still registered. A body that is not JSON, has no `searches` array, or has\nmore than 200 items is a 400 `invalid-body`.",
         "operationId": "register_searches",
         "requestBody": {
           "content": {
@@ -1442,7 +1428,7 @@
                 }
               }
             },
-            "description": "Not the shape above (`invalid-body`), or more than 200 items (`too-many-items`)."
+            "description": "`invalid-body`: not JSON, no `searches` array, or more than 200 items."
           },
           "401": {
             "content": {
@@ -1470,7 +1456,7 @@
                 }
               }
             },
-            "description": "The body is over 16 MiB."
+            "description": "The body is over 2 MiB (`body-too-large`)."
           },
           "500": {
             "content": {

@@ -1886,7 +1886,7 @@ async fn a_batch_reports_each_item_and_repeating_it_only_finds_them() {
     }
     let status: Vec<_> = results
         .iter()
-        .map(|r| r["status"].as_str().unwrap())
+        .map(|r| r["result"].as_str().unwrap())
         .collect();
     assert_eq!(
         status,
@@ -1899,8 +1899,10 @@ async fn a_batch_reports_each_item_and_repeating_it_only_finds_them() {
     assert_eq!(results[2]["id"], public_hex(&dormant));
     assert_eq!(results[2]["state"], "dormant");
     for n in [3, 4, 5] {
-        assert!(results[n].get("id").is_none() && results[n].get("state").is_none());
+        assert!(results[n]["id"].is_null() && results[n]["state"].is_null());
         let problem = &results[n]["problem"];
+        assert_eq!(problem["status"], 400);
+        assert!(problem.get("instance").is_none());
         assert!(
             problem["type"]
                 .as_str()
@@ -1931,7 +1933,7 @@ async fn a_batch_reports_each_item_and_repeating_it_only_finds_them() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|r| r["status"].as_str().unwrap().to_string())
+        .map(|r| r["result"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(
         status,
@@ -1961,7 +1963,7 @@ async fn new_searches_are_pending_and_due_now_and_use_no_interactive_allowance()
         .await;
     for r in reply.json()["results"].as_array().unwrap() {
         assert_eq!(
-            (r["status"].as_str(), r["state"].as_str()),
+            (r["result"].as_str(), r["state"].as_str()),
             (Some("created"), Some("pending"))
         );
         let id = SearchId(
@@ -1999,7 +2001,7 @@ async fn a_batch_has_at_most_200_items_and_must_be_well_formed() {
         |n: usize| json!({"searches": (0..n).map(|i| item(&format!("S{i}"))).collect::<Vec<_>>()});
     let reply = api.batch(Some(&bearer()), &many(201)).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-    assert_eq!(problem_type(&reply), "/api/v1/docs#problem-too-many-items");
+    assert_eq!(problem_type(&reply), "/api/v1/docs#problem-invalid-body");
     let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM searches")
         .fetch_one(&api.pool)
         .await
@@ -2029,4 +2031,16 @@ async fn a_batch_has_at_most_200_items_and_must_be_well_formed() {
         )
         .await;
     assert_eq!(problem_type(&reply), "/api/v1/docs#problem-invalid-body");
+
+    let big = "x".repeat(3 * 1024 * 1024);
+    let reply = api
+        .send(
+            api.http
+                .post(format!("{}/api/v1/searches/batch", api.base))
+                .header("authorization", bearer())
+                .body(big),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(problem_type(&reply), "/api/v1/docs#problem-body-too-large");
 }

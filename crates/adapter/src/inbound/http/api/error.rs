@@ -20,7 +20,6 @@ pub enum Kind {
     NumberOutOfRange,
     MissingRealmOrLeague,
     InvalidBody,
-    TooManyItems,
     Unauthorized,
     InvalidSearchId,
     InvalidParameter,
@@ -34,7 +33,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 18] = [
         Self::NotATradeLink,
         Self::UndecodableId,
         Self::InvalidQuery,
@@ -43,7 +42,6 @@ impl Kind {
         Self::NumberOutOfRange,
         Self::MissingRealmOrLeague,
         Self::InvalidBody,
-        Self::TooManyItems,
         Self::Unauthorized,
         Self::InvalidSearchId,
         Self::InvalidParameter,
@@ -67,7 +65,6 @@ impl Kind {
             Self::NumberOutOfRange => "number-out-of-range",
             Self::MissingRealmOrLeague => "missing-realm-or-league",
             Self::InvalidBody => "invalid-body",
-            Self::TooManyItems => "too-many-items",
             Self::Unauthorized => "unauthorized",
             Self::InvalidSearchId => "invalid-search-id",
             Self::InvalidParameter => "invalid-parameter",
@@ -107,7 +104,6 @@ impl Kind {
             Self::NumberOutOfRange => "A number in the query is out of range",
             Self::MissingRealmOrLeague => "A pasted query needs a realm and a league",
             Self::InvalidBody => "The request body is not valid",
-            Self::TooManyItems => "Too many items in the request",
             Self::Unauthorized => "A valid service token is needed",
             Self::InvalidSearchId => "Not a search id",
             Self::InvalidParameter => "A parameter is not valid",
@@ -150,19 +146,6 @@ pub struct Problem {
     pub retry_after_s: Option<u64>,
 }
 
-/// A problem inside a 200 answer, about one item of a batch: the same `type`, `title` and
-/// `detail` as an error response, without a status.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct ItemProblem {
-    /// A stable URI naming the case, `/api/v1/docs#problem-<name>`.
-    #[serde(rename = "type")]
-    #[schema(example = "/api/v1/docs#problem-account-filter")]
-    pub kind: String,
-    pub title: String,
-    /// What was wrong this time; never repeats what the caller sent.
-    pub detail: String,
-}
-
 #[derive(Debug)]
 pub struct ApiError {
     kind: Kind,
@@ -194,12 +177,15 @@ impl ApiError {
         }
     }
 
+    /// The body of the response this error would be, for a problem inside a 200 answer.
     #[must_use]
-    pub fn into_item_problem(self) -> ItemProblem {
-        ItemProblem {
+    pub fn into_problem(self) -> Problem {
+        Problem {
             kind: format!("/api/v1/docs#problem-{}", self.kind.name()),
             title: self.kind.title().to_string(),
+            status: self.kind.status().as_u16(),
             detail: self.detail,
+            retry_after_s: self.retry_after_s,
         }
     }
 
@@ -236,13 +222,9 @@ impl From<RepoError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.kind.status();
-        let problem = Problem {
-            kind: format!("/api/v1/docs#problem-{}", self.kind.name()),
-            title: self.kind.title().to_string(),
-            status: status.as_u16(),
-            detail: self.detail,
-            retry_after_s: self.retry_after_s,
-        };
+        let retry_after_s = self.retry_after_s;
+        let kind = self.kind;
+        let problem = self.into_problem();
         let body = serde_json::to_vec(&problem).unwrap_or_default();
         let mut response = (status, body).into_response();
         let headers = response.headers_mut();
@@ -251,10 +233,10 @@ impl IntoResponse for ApiError {
             HeaderValue::from_static("application/problem+json"),
         );
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        if self.kind == Kind::Unauthorized {
+        if kind == Kind::Unauthorized {
             headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
-        if let Some(secs) = self.retry_after_s
+        if let Some(secs) = retry_after_s
             && let Ok(value) = HeaderValue::from_str(&secs.to_string())
         {
             headers.insert(header::RETRY_AFTER, value);
