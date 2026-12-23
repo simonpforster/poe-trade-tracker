@@ -1,0 +1,61 @@
+name: Fuzz
+
+# The cargo-fuzz targets in fuzz/ (nightly, libFuzzer), apart from ci.yml so that they never hold
+# up the Rust jobs there. A short smoke run on pull requests that touch a parser or the targets
+# (it replays the committed corpus and fuzzes each target for 30 s), and a longer run every
+# Monday. Crashing inputs are uploaded as an artefact. The same corpus replays on stable in
+# `cargo test`, which is what gates a merge.
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "fuzz/**"
+      - "scripts/fuzz.sh"
+      - ".github/workflows/fuzz.yml"
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: "300"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  fuzz:
+    name: ${{ github.event_name == 'pull_request' && 'Smoke' || 'Long run' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 120 }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain (nightly, from fuzz/rust-toolchain.toml)
+        working-directory: fuzz
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Fuzz every target
+        env:
+          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '30' || inputs.seconds || '300' }}
+        run: scripts/fuzz.sh run all "$SECONDS_PER_TARGET"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts
+          if-no-files-found: ignore

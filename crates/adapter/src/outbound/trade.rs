@@ -26,6 +26,8 @@ use poe_trade_tracker_domain::realm::Realm;
 use poe_trade_tracker_domain::search::Search;
 
 mod codec;
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 mod limits;
 mod listings;
 mod queue;

@@ -6,6 +6,8 @@ mod docs;
 mod dto;
 mod error;
 mod extract;
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 mod history;
 mod leagues;
 mod limits;

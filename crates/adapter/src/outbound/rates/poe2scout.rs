@@ -152,31 +152,7 @@ fn api_realm(realm: Realm) -> &'static str {
 impl RateSource for Poe2ScoutClient {
     async fn current(&self, realm: Realm, league: &str) -> Result<RateTable, RateError> {
         let listing = self.listing(realm, league).await?;
-        let now = SystemTime::now();
-        let is_divine =
-            |c: &CurrencyDto| c.api_id.as_deref() == Some(CurrencyId::divine().as_str());
-
-        let divine = listing
-            .iter()
-            .find(|c| is_divine(c))
-            .ok_or_else(|| RateError::InvalidResponse("no divine in the currency list".into()))?;
-        if divine.price_logs.is_none() {
-            return Err(RateError::InvalidResponse("PriceLogs is null".into()));
-        }
-        if !divine.updated_within(MAX_DATA_AGE, now) {
-            return Err(RateError::Stale(format!(
-                "{league}: no divine price in the last {MAX_DATA_AGE:?}"
-            )));
-        }
-        // A currency whose own prices stopped is left out rather than trusted.
-        RateTable::new(
-            &realm.base_currency(),
-            listing
-                .iter()
-                .filter(|c| c.updated_within(MAX_DATA_AGE, now))
-                .filter_map(|c| Some((CurrencyId::new(c.api_id.as_deref()?)?, c.current_price?))),
-        )
-        .ok_or_else(|| RateError::InvalidResponse("no divine rate in the currency list".into()))
+        current_table(&listing, realm, league, SystemTime::now())
     }
 
     async fn at(
@@ -228,14 +204,8 @@ impl RateSource for Poe2ScoutClient {
                 Err(RateError::UnknownLeague(_)) => continue,
                 Err(error) => return Err(error),
             };
-            let near = history
-                .price_history
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|p| serde_json::from_value::<HistoryPoint>(p).ok())
-                .find_map(|p| Some((p.price, parse_time(&p.time)?)))
-                .filter(|(_, t)| *t <= time && *t + MAX_HISTORY_GAP >= time);
-            if let Some((price, _)) = near {
+            let near = price_near(history, time);
+            if let Some(price) = near {
                 rates.push((currency, price));
             }
         }
@@ -252,6 +222,51 @@ impl CurrentLeagues for Poe2ScoutClient {
             .await?;
         Ok(current_names(&body))
     }
+}
+
+/// The rates of a league's currency listing, leaving out what has stopped updating.
+fn current_table(
+    listing: &[CurrencyDto],
+    realm: Realm,
+    league: &str,
+    now: SystemTime,
+) -> Result<RateTable, RateError> {
+    let is_divine = |c: &CurrencyDto| c.api_id.as_deref() == Some(CurrencyId::divine().as_str());
+
+    let divine = listing
+        .iter()
+        .find(|c| is_divine(c))
+        .ok_or_else(|| RateError::InvalidResponse("no divine in the currency list".into()))?;
+    if divine.price_logs.is_none() {
+        return Err(RateError::InvalidResponse("PriceLogs is null".into()));
+    }
+    if !divine.updated_within(MAX_DATA_AGE, now) {
+        return Err(RateError::Stale(format!(
+            "{league}: no divine price in the last {MAX_DATA_AGE:?}"
+        )));
+    }
+    // A currency whose own prices stopped is left out rather than trusted.
+    RateTable::new(
+        &realm.base_currency(),
+        listing
+            .iter()
+            .filter(|c| c.updated_within(MAX_DATA_AGE, now))
+            .filter_map(|c| Some((CurrencyId::new(c.api_id.as_deref()?)?, c.current_price?))),
+    )
+    .ok_or_else(|| RateError::InvalidResponse("no divine rate in the currency list".into()))
+}
+
+/// The price of the first usable history point if it is at or before `time` and not much
+/// older.
+fn price_near(history: HistoryPage, time: SystemTime) -> Option<f64> {
+    history
+        .price_history
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| serde_json::from_value::<HistoryPoint>(p).ok())
+        .find_map(|p| Some((p.price, parse_time(&p.time)?)))
+        .filter(|(_, t)| *t <= time && *t + MAX_HISTORY_GAP >= time)
+        .map(|(price, _)| price)
 }
 
 /// The response's shape is unverified: an array (or an object holding one) of entries
@@ -361,6 +376,68 @@ fn lenient_f64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error>
 
 fn required_f64<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     lenient_f64(d)?.ok_or_else(|| D::Error::custom("missing number"))
+}
+
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing {
+    //! Entry point for the cargo-fuzz target `scout` (`fuzz/`), also run on stable.
+
+    use std::time::{Duration, SystemTime};
+
+    use poe_trade_tracker_domain::Realm;
+
+    use super::{CategoryPage, CurrencyDto, HistoryPage, current_names, current_table, price_near};
+
+    /// A Scout response of any of the three kinds the client reads: the first byte picks
+    /// the currency listing, a price history or the league list.
+    ///
+    /// # Panics
+    ///
+    /// When an invariant breaks: that is the finding.
+    pub fn scout(data: &[u8]) {
+        let Some((&kind, body)) = data.split_first() else {
+            return;
+        };
+        let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) else {
+            return;
+        };
+        // Late 2026, so that seeds with real timestamps stay current.
+        let now = SystemTime::UNIX_EPOCH + Duration::from_mins(29_965_000);
+        match kind % 3 {
+            0 => {
+                let Ok(page) = serde_json::from_value::<CategoryPage>(body) else {
+                    return;
+                };
+                let listing: Vec<CurrencyDto> = page
+                    .items
+                    .into_iter()
+                    .filter_map(|item| serde_json::from_value(item).ok())
+                    .collect();
+                if let Ok(table) = current_table(&listing, Realm::Poe2, "Standard", now) {
+                    assert!(table.base_per_divine().is_finite() && table.base_per_divine() > 0.0);
+                    assert!(table.iter().all(|(_, rate)| rate.is_finite() && rate > 0.0));
+                }
+            }
+            1 => {
+                if let Ok(history) = serde_json::from_value::<HistoryPage>(body) {
+                    let at = now - Duration::from_secs(u64::from(kind) * 60);
+                    let _ = price_near(history, at);
+                }
+            }
+            _ => {
+                let names = current_names(&body);
+                assert!(names.len() <= 100_000);
+            }
+        }
+    }
+
+    #[test]
+    fn the_corpus_passes() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/scout");
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{dir:?}: {e}")) {
+            scout(&std::fs::read(entry.unwrap().path()).unwrap());
+        }
+    }
 }
 
 #[cfg(test)]

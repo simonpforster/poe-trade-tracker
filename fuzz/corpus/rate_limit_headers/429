@@ -1,0 +1,7 @@
+429 0 poe1
+Retry-After: 60
+X-Rate-Limit-Rules: Ip,Account
+X-Rate-Limit-Ip: 5:10:60
+X-Rate-Limit-Ip-State: 6:10:60
+X-Rate-Limit-Account: 2:5:30
+X-Rate-Limit-Account-State: 3:5:0

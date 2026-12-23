@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Fuzz the untrusted-input parsers with cargo-fuzz (libFuzzer). Needs cargo-fuzz
+# (`cargo install cargo-fuzz --locked`); the nightly toolchain comes from fuzz/rust-toolchain.toml.
+#
+#   scripts/fuzz.sh run [target|all] [seconds]   fuzz on a scratch copy of the corpus (default 60 s)
+#   scripts/fuzz.sh promote [target|all]         merge what the scratch corpus found into fuzz/corpus
+#   scripts/fuzz.sh list                         the targets
+#   scripts/fuzz.sh replay                       replay the committed corpus on stable (cargo test)
+#
+# Crashes land in fuzz/artifacts/<target>/ (git-ignored). Turn one into a regression unit test in the
+# owning crate, fix it, then add the input to fuzz/corpus/<target>/.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=${FUZZ_WORK:-$root/fuzz/target/work}
+targets=(trade_link canonical trade_response rate_limit_headers scout client_ip cursor http_request track_form)
+
+# The longest input worth trying for each target.
+max_len() {
+    case $1 in
+        trade_link | canonical | trade_response | scout) echo 70000 ;;
+        client_ip | cursor) echo 1024 ;;
+        *) echo 4096 ;;
+    esac
+}
+
+pick() {
+    if [[ ${1:-all} == all ]]; then printf '%s\n' "${targets[@]}"; else echo "$1"; fi
+}
+
+cmd=${1:-run}
+shift || true
+cd "$root/fuzz"
+case $cmd in
+    list) printf '%s\n' "${targets[@]}" ;;
+    replay)
+        cd "$root"
+        cargo test --workspace --lib the_corpus_passes
+        ;;
+    run)
+        seconds=${2:-60}
+        for t in $(pick "${1:-all}"); do
+            mkdir -p "$work/$t"
+            cp -n corpus/"$t"/* "$work/$t"/ 2>/dev/null || true
+            echo "== $t ($seconds s)"
+            cargo fuzz run "$t" "$work/$t" -- -max_total_time="$seconds" -timeout=20 \
+                -rss_limit_mb=2048 -max_len="$(max_len "$t")" -print_final_stats=1
+        done
+        ;;
+    promote)
+        for t in $(pick "${1:-all}"); do
+            [[ -d $work/$t ]] || continue
+            echo "== $t"
+            cargo fuzz run "$t" corpus/"$t" "$work/$t" -- -merge=1 -max_len="$(max_len "$t")"
+        done
+        ;;
+    *)
+        sed -n '2,12p' "$0"
+        exit 2
+        ;;
+esac

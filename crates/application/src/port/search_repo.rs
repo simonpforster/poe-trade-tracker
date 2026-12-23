@@ -69,7 +69,8 @@ pub struct Cursor {
 impl Cursor {
     #[must_use]
     pub fn encode(self) -> String {
-        format!("{:x}.{:x}", self.key, self.id)
+        let hex = |n: i64| format!("{}{:x}", if n < 0 { "-" } else { "" }, n.unsigned_abs());
+        format!("{}.{}", hex(self.key), hex(self.id))
     }
 
     #[must_use]
@@ -148,4 +149,41 @@ pub trait SearchRepository: Send + Sync {
 
     /// Stop refreshing a pending or active search: no view for 14 days.
     async fn set_dormant(&self, id: SearchId) -> Result<(), RepoError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cursor_reads_back_whatever_its_keys() {
+        for (key, id) in [
+            (0, 0),
+            (1, 2),
+            (-1, 0),
+            (i64::MIN, i64::MAX),
+            (i64::MAX, i64::MIN),
+        ] {
+            let cursor = Cursor { key, id };
+            assert_eq!(Cursor::decode(&cursor.encode()), Some(cursor), "{cursor:?}");
+        }
+        assert_eq!(Cursor { key: 255, id: -255 }.encode(), "ff.-ff");
+    }
+
+    #[test]
+    fn text_that_is_no_cursor_is_refused() {
+        for text in [
+            "",
+            ".",
+            "1",
+            "1.",
+            ".1",
+            "x.1",
+            "1.2.3",
+            "1.-",
+            "8000000000000000.0",
+        ] {
+            assert_eq!(Cursor::decode(text), None, "{text:?}");
+        }
+    }
 }

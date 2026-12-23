@@ -1,0 +1,6 @@
+[toolchain]
+# libFuzzer instrumentation needs nightly. Pinned to a date so runs repeat; bump with the
+# stable toolchain in ../rust-toolchain.toml.
+channel = "nightly-2026-12-01"
+components = ["llvm-tools"]
+profile = "minimal"

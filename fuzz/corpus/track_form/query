@@ -1,0 +1,4 @@
+Origin: http://localhost:8080
+Host: localhost:8080
+
+input=%7B%22query%22%3A%7B%22type%22%3A%22Gold%20Ring%22%7D%7D&realm=poe2&league=Fuzz+League

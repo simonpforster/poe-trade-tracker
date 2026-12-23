@@ -8,3 +8,8 @@
 # Real settings and credentials for deploy/
 deploy/.env.prod
 deploy/.env.r2
+
+# cargo-fuzz: build output, crash artefacts and coverage
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/coverage/

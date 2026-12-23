@@ -1,0 +1,4 @@
+POST /api/v1/searches
+content-type: application/json
+
+{"input":"{\"query\":{\"type\":\"Sapphire Ring\"}}","realm":"poe2","league":"Fuzz League"}

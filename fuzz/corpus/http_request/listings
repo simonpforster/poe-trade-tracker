@@ -1,0 +1,3 @@
+GET /api/v1/searches/5c54851721888f0526c8db975a27263b/listings?unit=divine
+If-None-Match: "abc"
+
