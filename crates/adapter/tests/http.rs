@@ -43,14 +43,31 @@ async fn serves_health_check_and_home_page() {
     assert!(body.contains("Watch a trade search"));
 }
 
+/// With every connection held, the check answers 503 in about its own 2 s bound, not after the
+/// pool's 30 s wait.
 #[tokio::test]
-async fn the_pool_waits_30_seconds_for_a_connection() {
+async fn health_check_answers_503_promptly_when_the_pool_is_exhausted() {
     let dir = tempfile::tempdir().unwrap();
     let pool = connect_database(dir.path().join("test.db")).await.unwrap();
-    assert_eq!(
-        pool.options().get_acquire_timeout(),
-        std::time::Duration::from_secs(30)
-    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = build_app(pool.clone(), &AppConfig::default())
+        .unwrap()
+        .router;
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut held = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        held.push(pool.acquire().await.unwrap());
+    }
+    let started = std::time::Instant::now();
+    let health = reqwest::get(format!("{base}/healthz")).await.unwrap();
+    assert_eq!(health.status(), 503);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+    drop(held);
+    let health = reqwest::get(format!("{base}/healthz")).await.unwrap();
+    assert_eq!(health.status(), 200, "a free pool is healthy again");
 }
 
 async fn serve_app() -> (String, tempfile::TempDir) {
@@ -77,8 +94,6 @@ fn header<'a>(response: &'a reqwest::Response, name: &str) -> &'a str {
         .map_or("", |v| v.to_str().unwrap())
 }
 
-/// Compressed or not, an answer names its encoding in `Vary` and keeps one weak `ETag`, and
-/// its 304 carries both.
 #[tokio::test]
 async fn compressed_and_plain_answers_share_a_weak_etag_and_vary_on_the_encoding() {
     let (base, _dir) = serve_app().await;
