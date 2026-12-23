@@ -282,8 +282,6 @@ impl Scheduler {
         if (stretch - before).abs() <= 0.01 * before {
             return;
         }
-        self.stretch_logged
-            .store(stretch.to_bits(), Ordering::Relaxed);
         if stretch > 1.0 {
             tracing::warn!(
                 stretch,

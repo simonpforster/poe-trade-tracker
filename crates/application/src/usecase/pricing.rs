@@ -82,40 +82,38 @@ impl PricingService {
         search: &Search,
         listings: Vec<TradeListing>,
     ) -> (Vec<Converted>, Option<f64>) {
-        let table = match self
+        let table = self
             .rates
             .current(search.realm(), search.league().as_str())
             .await
-        {
-            Ok(table) => table,
-            Err(error) => {
+            .inspect_err(|error| {
                 tracing::warn!(%error, "no rates for a snapshot; it is stored as no_rates");
-                return (
-                    listings
-                        .into_iter()
-                        .enumerate()
-                        .map(|(site_rank, l)| Converted::new(l, None, site_rank))
-                        .collect(),
-                    None,
-                );
-            }
-        };
+            })
+            .ok();
         let mut converted: Vec<Converted> = listings
             .into_iter()
             .enumerate()
-            .map(|(site_rank, l)| {
-                let rate = CurrencyId::new(&l.currency).and_then(|c| table.rate(&c));
-                Converted::new(l, rate, site_rank)
+            .map(|(site_rank, listing)| {
+                let rate = table
+                    .as_ref()
+                    .zip(CurrencyId::new(&listing.currency))
+                    .and_then(|(table, currency)| table.rate(&currency));
+                Converted {
+                    listing,
+                    rate,
+                    site_rank,
+                }
             })
             .collect();
-        // The site sorts by its own idea of price; ours is the converted one.
+        // The site sorts by its own idea of price; ours is the converted one. Without
+        // rates nothing compares, and the stable sort keeps the site's order.
         converted.sort_by(|a, b| match (a.price(), b.price()) {
             (Some(x), Some(y)) => x.total_cmp(&y),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,
         });
-        (converted, Some(table.base_per_divine()))
+        (converted, table.map(|t| t.base_per_divine()))
     }
 }
 
@@ -128,14 +126,6 @@ struct Converted {
 }
 
 impl Converted {
-    fn new(listing: TradeListing, rate: Option<f64>, site_rank: usize) -> Self {
-        Self {
-            listing,
-            rate,
-            site_rank,
-        }
-    }
-
     fn price(&self) -> Option<f64> {
         self.rate.map(|rate| self.listing.amount * rate)
     }
