@@ -89,8 +89,7 @@ impl Params for UnitParam {
             headers(("Accept-Post" = String, description = "`application/json`"))),
         (status = 401, description = "The Authorization header does not carry a known service token, or `client` was sent without one.", body = Problem, content_type = "application/problem+json",
             headers(("WWW-Authenticate" = String, description = "`Bearer`, or `Bearer error=\"invalid_token\"` for a token that is not known (RFC 6750 section 3)."))),
-        (status = 429, description = "This client registered too many new searches. Never for a service token.", body = Problem, content_type = "application/problem+json",
-            headers(("Retry-After" = u64, description = "Seconds until a place frees"))),
+        (status = 429),
         (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -316,9 +315,9 @@ pub(super) fn search_of(request: RegisterRequest) -> Result<Search, ApiError> {
     responses(
         (status = 200, description = "The search.", body = dto::Search, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges."))),
         (status = 400, description = "Not a search id, or a bad parameter.", body = Problem, content_type = "application/problem+json"),
-        (status = 404, description = "Not tracked.", body = Problem, content_type = "application/problem+json"),
-        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
-        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 404),
+        (status = 304),
+        (status = 429),
         (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]
@@ -353,9 +352,9 @@ pub async fn get(
     responses(
         (status = 200, description = "The listings, cheapest first.", body = ListingList, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "How long the answer may be reused: a minute for recent data, five for leagues, immutable for closed history ranges."))),
         (status = 400, description = "Not a search id, or a bad parameter.", body = Problem, content_type = "application/problem+json"),
-        (status = 404, description = "Not tracked.", body = Problem, content_type = "application/problem+json"),
-        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
-        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 404),
+        (status = 304),
+        (status = 429),
         (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
 )]

@@ -2457,3 +2457,113 @@ async fn every_route_names_its_methods_when_another_is_used() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_spec_shares_its_common_responses_and_states_the_limits_the_handlers_enforce() {
+    let api = start(vec![]).await;
+    let spec: Value = serde_json::from_str(&spec_json()).unwrap();
+    for name in [
+        "NotModified",
+        "NotFound",
+        "MethodNotAllowed",
+        "TooManyRequests",
+    ] {
+        assert!(spec["components"]["responses"][name].is_object(), "{name}");
+    }
+    for name in ["ETag", "Cache-Control", "Vary", "Retry-After", "Allow"] {
+        assert!(spec["components"]["headers"][name].is_object(), "{name}");
+    }
+    // A 429 may come from a CDN, so no body is promised.
+    assert!(spec["components"]["responses"]["TooManyRequests"]["content"].is_null());
+    assert_eq!(
+        spec["components"]["responses"]["TooManyRequests"]["headers"]["Retry-After"]["$ref"],
+        "#/components/headers/Retry-After"
+    );
+    assert!(spec["components"]["responses"]["MethodNotAllowed"]["headers"]["Allow"].is_object());
+
+    let mut read_ops = 0;
+    for (path, item) in spec["paths"].as_object().unwrap() {
+        for (method, op) in item.as_object().unwrap() {
+            let responses = &op["responses"];
+            for (status, shared) in [
+                ("304", "NotModified"),
+                ("404", "NotFound"),
+                ("429", "TooManyRequests"),
+            ] {
+                if !responses[status].is_null() {
+                    assert_eq!(
+                        responses[status]["$ref"],
+                        format!("#/components/responses/{shared}"),
+                        "{method} {path} {status}"
+                    );
+                }
+            }
+            if let Some(ok) = responses["200"]["headers"].as_object()
+                && ok.contains_key("ETag")
+            {
+                read_ops += 1;
+                assert!(responses["304"].is_object(), "{path} can answer 304");
+                for name in ["ETag", "Cache-Control", "Vary"] {
+                    assert_eq!(
+                        ok[name]["$ref"],
+                        format!("#/components/headers/{name}"),
+                        "{path}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(read_ops >= 8, "every cached read shares its headers");
+    // Every reference resolves.
+    let text = spec_json();
+    for reference in text.split("\"$ref\": \"#/").skip(1) {
+        let pointer = reference.split('"').next().unwrap();
+        assert!(spec.pointer(&format!("/{pointer}")).is_some(), "{pointer}");
+    }
+    let docs = api.get("/api/v1/docs").await;
+    assert!(docs.body.contains("Too many requests; wait"), "refs show");
+
+    let parameter = |path: &str, name: &str| -> Value {
+        spec["paths"][path]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("{path} {name}"))["schema"]
+            .clone()
+    };
+    for path in [
+        "/api/v1/searches/{id}",
+        "/api/v1/searches/{id}/history",
+        "/api/v1/searches/{id}/listings",
+    ] {
+        assert_eq!(parameter(path, "id")["pattern"], "^[0-9a-f]{32}$", "{path}");
+    }
+    let ids = parameter("/api/v1/latest", "ids");
+    assert_eq!(ids["maxItems"], 100);
+    assert_eq!(ids["items"]["pattern"], "^[0-9a-f]{32}$");
+    let spark = parameter("/api/v1/latest", "spark");
+    assert_eq!(spark["maximum"], 48);
+    let limit = parameter("/api/v1/leagues/{realm}/{league}/searches", "limit");
+    assert_eq!(
+        (limit["minimum"].clone(), limit["maximum"].clone()),
+        (json!(1), json!(100))
+    );
+
+    // The handlers hold exactly those limits.
+    let id = "0".repeat(32);
+    let spark_48 = api.get(&format!("/api/v1/latest?ids={id}&spark=48")).await;
+    assert_eq!(spark_48.status, StatusCode::OK);
+    let spark_49 = api.get(&format!("/api/v1/latest?ids={id}&spark=49")).await;
+    assert_eq!(spark_49.status, StatusCode::BAD_REQUEST);
+    let hundred: Vec<String> = (0..100).map(|n| format!("{n:032x}")).collect();
+    let ok = api
+        .get(&format!("/api/v1/latest?ids={}", hundred.join(",")))
+        .await;
+    assert_eq!(ok.status, StatusCode::OK);
+    let many: Vec<String> = (0..101).map(|n| format!("{n:032x}")).collect();
+    let over = api
+        .get(&format!("/api/v1/latest?ids={}", many.join(",")))
+        .await;
+    assert_eq!(over.status, StatusCode::BAD_REQUEST);
+}

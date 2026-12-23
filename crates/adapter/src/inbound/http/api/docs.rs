@@ -175,6 +175,16 @@ fn entries<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = (&'a String,
         .flatten()
 }
 
+/// The shared response a `$ref` names, or the response itself.
+fn resolved<'a>(spec: &'a Value, response: &'a Value) -> &'a Value {
+    response
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.strip_prefix('#'))
+        .and_then(|pointer| spec.pointer(pointer))
+        .unwrap_or(response)
+}
+
 fn operations(spec: &Value, tag: &str) -> Vec<OpView> {
     let mut ops = Vec::new();
     for (path, item) in entries(spec, "paths") {
@@ -204,6 +214,7 @@ fn operations(spec: &Value, tag: &str) -> Vec<OpView> {
                     .pointer("/requestBody/content/application~1json/schema")
                     .and_then(ref_name),
                 responses: entries(op, "responses")
+                    .map(|(status, r)| (status, resolved(spec, r)))
                     .map(|(status, r)| ResponseView {
                         status: status.clone(),
                         schema: r
