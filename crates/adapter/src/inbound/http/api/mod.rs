@@ -84,9 +84,7 @@ impl ApiState {
             clients: Arc::new(client::ClientResolver::new(config)),
         }
     }
-}
 
-impl ApiState {
     /// A view feeds demand, except that a client may only wake so many dormant searches an hour.
     pub(crate) fn count_view(&self, record: &SearchRecord, client: ClientKey) {
         if record.state == SearchState::Dormant && !self.limits.take_wake(client, self.clock.now())

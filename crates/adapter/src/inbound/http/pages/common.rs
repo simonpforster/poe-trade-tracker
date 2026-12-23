@@ -162,7 +162,7 @@ pub fn page<T: Template>(
     ))
 }
 
-/// The caller as the API counts them.
+/// The caller as the API counts them; resolved by the API's extractor on its own state.
 pub struct Client(pub ClientKey);
 
 impl FromRequestParts<PagesState> for Client {
