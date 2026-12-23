@@ -1192,7 +1192,7 @@ async fn every_operation_in_the_spec_is_served() {
             );
         }
     }
-    assert_eq!(operations, 9);
+    assert_eq!(operations, 10);
 }
 
 #[test]
@@ -1823,4 +1823,210 @@ async fn problem_details_do_not_repeat_the_request() {
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
         assert!(!reply.body.contains(MARKER), "echoed: {}", reply.body);
     }
+}
+
+// --- Batch registration (service token) ---
+
+impl Api {
+    async fn batch(&self, auth: Option<&str>, body: &Value) -> Reply {
+        let mut request = self
+            .http
+            .post(format!("{}/api/v1/searches/batch", self.base))
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        if let Some(auth) = auth {
+            request = request.header("authorization", auth);
+        }
+        self.send(request).await
+    }
+}
+
+fn item(name: &str) -> Value {
+    json!({"realm": "poe2", "league": "Standard", "query": {"type": name}})
+}
+
+#[tokio::test]
+async fn a_batch_needs_a_known_token() {
+    let api = start_with(vec![], token_config).await;
+    let body = json!({"searches": [item("A")]});
+    for auth in [None, Some("Bearer nope"), Some("Basic abc")] {
+        let reply = api.batch(auth, &body).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{auth:?}");
+        assert!(problem_type(&reply).ends_with("#problem-unauthorized"));
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM searches")
+        .fetch_one(&api.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+}
+
+#[tokio::test]
+async fn a_batch_reports_each_item_and_repeating_it_only_finds_them() {
+    let api = start_with(vec![], token_config).await;
+    let dormant = api
+        .seed(Realm::Poe2, "Standard", "Asleep", T0 - 30 * DAY)
+        .await;
+    api.make_dormant(dormant.id).await;
+    let body = json!({"searches": [
+        item("A"),
+        item("A"),
+        item("Asleep"),
+        {"link": "https://example.com/nope"},
+        {"realm": "poe2", "league": "Standard", "query": {"type": "B"}, "client": USER_A},
+        {"bogus": true},
+        item("B"),
+    ]});
+    let reply = api.batch(Some(&bearer()), &body).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let results = reply.json()["results"].as_array().unwrap().clone();
+    assert_eq!(results.len(), 7);
+    for (n, r) in results.iter().enumerate() {
+        assert_eq!(r["index"], n);
+    }
+    let status: Vec<_> = results
+        .iter()
+        .map(|r| r["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        status,
+        [
+            "created", "existing", "existing", "invalid", "invalid", "invalid", "created"
+        ]
+    );
+    assert_eq!(results[0]["id"], results[1]["id"], "duplicates share an id");
+    assert_eq!(results[0]["state"], "pending");
+    assert_eq!(results[2]["id"], public_hex(&dormant));
+    assert_eq!(results[2]["state"], "dormant");
+    for n in [3, 4, 5] {
+        assert!(results[n].get("id").is_none() && results[n].get("state").is_none());
+        let problem = &results[n]["problem"];
+        assert!(
+            problem["type"]
+                .as_str()
+                .unwrap()
+                .starts_with("/api/v1/docs#problem-")
+        );
+        assert!(problem["title"].is_string() && problem["detail"].is_string());
+        assert!(
+            !problem.to_string().contains(USER_A),
+            "never echoes the request"
+        );
+    }
+    assert_eq!(
+        results[3]["problem"]["type"],
+        "/api/v1/docs#problem-not-a-trade-link"
+    );
+
+    // A batch wakes nothing and takes no snapshot.
+    assert_eq!(api.record(dormant.id).await.state, SearchState::Dormant);
+    let snapshots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM snapshots")
+        .fetch_one(&api.pool)
+        .await
+        .unwrap();
+    assert_eq!(snapshots, 0);
+
+    let again = api.batch(Some(&bearer()), &body).await.json();
+    let status: Vec<_> = again["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["status"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        status,
+        [
+            "existing", "existing", "existing", "invalid", "invalid", "invalid", "existing"
+        ]
+    );
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM searches")
+        .fetch_one(&api.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 3, "Asleep, A and B");
+}
+
+#[tokio::test]
+async fn new_searches_are_pending_and_due_now_and_use_no_interactive_allowance() {
+    let api = start_with(vec![Ok(three())], |c| {
+        token_config(c);
+        c.interactive_per_hour = 1;
+    })
+    .await;
+    let reply = api
+        .batch(
+            Some(&bearer()),
+            &json!({"searches": [item("A"), item("B"), item("C")]}),
+        )
+        .await;
+    for r in reply.json()["results"].as_array().unwrap() {
+        assert_eq!(
+            (r["status"].as_str(), r["state"].as_str()),
+            (Some("created"), Some("pending"))
+        );
+        let id = SearchId(
+            sqlx::query_scalar("SELECT id FROM searches WHERE public_id = ?")
+                .bind(hex_bytes(r["id"].as_str().unwrap()))
+                .fetch_one(&api.pool)
+                .await
+                .unwrap(),
+        );
+        let record = api.record(id).await;
+        assert_eq!((record.state, record.next_due), (SearchState::Pending, T0));
+    }
+    assert!(
+        api.trade.priorities.lock().unwrap().is_empty(),
+        "no trade request"
+    );
+
+    // The single interactive place is still free.
+    let single = api.register_query("D").await;
+    assert_eq!(single.json()["state"], "active");
+    assert_eq!(api.trade.priorities.lock().unwrap().len(), 1);
+}
+
+fn hex_bytes(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_batch_has_at_most_200_items_and_must_be_well_formed() {
+    let api = start_with(vec![], token_config).await;
+    let many =
+        |n: usize| json!({"searches": (0..n).map(|i| item(&format!("S{i}"))).collect::<Vec<_>>()});
+    let reply = api.batch(Some(&bearer()), &many(201)).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(problem_type(&reply), "/api/v1/docs#problem-too-many-items");
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM searches")
+        .fetch_one(&api.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0, "nothing is registered from a refused batch");
+
+    let reply = api.batch(Some(&bearer()), &many(200)).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.json()["results"].as_array().unwrap().len(), 200);
+
+    for body in [
+        json!([]),
+        json!({}),
+        json!({"searches": {}}),
+        json!({"searches": [], "x": 1}),
+    ] {
+        let reply = api.batch(Some(&bearer()), &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(problem_type(&reply), "/api/v1/docs#problem-invalid-body");
+    }
+    let reply = api
+        .send(
+            api.http
+                .post(format!("{}/api/v1/searches/batch", api.base))
+                .header("authorization", bearer())
+                .body("{not json"),
+        )
+        .await;
+    assert_eq!(problem_type(&reply), "/api/v1/docs#problem-invalid-body");
 }

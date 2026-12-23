@@ -3,8 +3,8 @@
 use sqlx::SqlitePool;
 
 use super::search_repo::{
-    ACTIVE_SCORES_SQL, NEXT_DUE_SQL, WAKE_SQL, browse_sql, ids_of_sql, pull_forward_sql,
-    service_wake_sql, touch_sql,
+    ACTIVE_SCORES_SQL, NEXT_DUE_SQL, WAKE_SQL, browse_sql, find_many_sql, ids_of_sql,
+    pull_forward_sql, service_wake_sql, touch_sql,
 };
 use super::snapshot_repo::{HISTORY_SQL, UNPRICED_SQL, history_many_sql, latest_sql};
 use crate::connect_database;
@@ -64,6 +64,7 @@ async fn touches_and_id_lookups_seek_by_key() {
         (touch_sql(3), 4, "INTEGER PRIMARY KEY"),
         (service_wake_sql(3), 4, "INTEGER PRIMARY KEY"),
         (ids_of_sql(3), 3, "public_id"),
+        (find_many_sql(3), 3, "public_id"),
     ] {
         let plan = plan(&pool, &sql, binds).await;
         assert!(plan.contains(index), "{plan}");

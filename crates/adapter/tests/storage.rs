@@ -1305,3 +1305,44 @@ async fn an_unreadable_search_pushed_aside_is_not_pulled_back() {
         "the push is a backoff, not a tier"
     );
 }
+
+#[tokio::test]
+async fn register_many_answers_in_order_and_find_many_reads_only_the_known() {
+    let f = fixture().await;
+    let existing = search("Existing");
+    f.searches.register(&existing, 900, T0).await.unwrap();
+    // More than one transaction's worth, with the existing one among them.
+    let mut list: Vec<Search> = (0..45).map(|n| search(&format!("Item {n}"))).collect();
+    list.insert(7, existing.clone());
+
+    let done = f
+        .searches
+        .register_many(&list, 3_600, T0 + 5)
+        .await
+        .unwrap();
+    assert_eq!(done.len(), list.len());
+    for (search, registration) in list.iter().zip(&done) {
+        assert_eq!(registration.search.public_id, search.public_id());
+    }
+    assert_eq!(done.iter().filter(|r| r.created).count(), 45);
+    assert!(!done[7].created);
+    assert_eq!(
+        (done[7].search.next_due, done[7].search.interval_s),
+        (T0, 900)
+    );
+    assert_eq!(
+        (done[0].search.next_due, done[0].search.state),
+        (T0 + 5, SearchState::Pending)
+    );
+    assert_eq!(count(&f.pool, "searches").await, 46);
+
+    let ids: Vec<_> = list
+        .iter()
+        .map(Search::public_id)
+        .chain([[0; 16]])
+        .collect();
+    let found = f.searches.find_many(&ids).await.unwrap();
+    assert_eq!(found.len(), 46);
+    assert_eq!(found[&existing.public_id()], done[7].search);
+    assert!(f.searches.find_many(&[]).await.unwrap().is_empty());
+}

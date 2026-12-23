@@ -1,0 +1,4 @@
+POST /api/v1/searches/batch
+Authorization: Bearer fuzz-secret
+
+{"searches":[{"realm":"poe2","league":"Fuzz League","query":{"type":"Fuzz Orb"}},{"realm":"poe2","league":"Fuzz League","query":{"type":"Fuzz Orb"}},{"link":"https://www.pathofexile.com/trade2/search/poe2/Standard/abc123"},{"link":"x","client":"ffeeddccbbaa99887766554433221100"},7]}

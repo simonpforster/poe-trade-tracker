@@ -1,6 +1,80 @@
 {
   "components": {
     "schemas": {
+      "BatchItemResult": {
+        "description": "The answer for the item at `index` of the request.",
+        "properties": {
+          "id": {
+            "description": "32 lowercase hex characters; absent for an invalid item.",
+            "example": "00112233445566778899aabbccddeeff",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "problem": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ItemProblem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "description": "`pending`, `active`, `dormant` or `ended`; absent for an invalid item.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ItemStatus"
+          }
+        },
+        "required": [
+          "index",
+          "status"
+        ],
+        "type": "object"
+      },
+      "BatchRequest": {
+        "additionalProperties": false,
+        "description": "A batch of registrations.",
+        "properties": {
+          "searches": {
+            "description": "At most 200 items, each a link or a query as for `POST /searches`, but without\n`client`: a batch is no user's view.",
+            "items": {
+              "$ref": "#/components/schemas/RegisterRequest"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "searches"
+        ],
+        "type": "object"
+      },
+      "BatchResponse": {
+        "properties": {
+          "results": {
+            "description": "One per item, in request order.",
+            "items": {
+              "$ref": "#/components/schemas/BatchItemResult"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "type": "object"
+      },
       "BudgetStatus": {
         "description": "Searches an hour. Shares: interactive the fixed cap `INTERACTIVE_PER_HOUR` (more while the schedule has slack), public scheduled 75, the rest headroom (ADR 0003).",
         "properties": {
@@ -150,6 +224,38 @@
           "used_last_hour"
         ],
         "type": "object"
+      },
+      "ItemProblem": {
+        "description": "A problem inside a 200 answer, about one item of a batch: the same `type`, `title` and\n`detail` as an error response, without a status.",
+        "properties": {
+          "detail": {
+            "description": "What was wrong this time; never repeats what the caller sent.",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "description": "A stable URI naming the case, `/api/v1/docs#problem-<name>`.",
+            "example": "/api/v1/docs#problem-account-filter",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "ItemStatus": {
+        "description": "What became of one item.",
+        "enum": [
+          "created",
+          "existing",
+          "invalid"
+        ],
+        "type": "string"
       },
       "Latest": {
         "description": "The newest snapshot of a search, in the requested unit.",
@@ -851,7 +957,7 @@
       "name": ""
     },
     "title": "poe-trade-tracker",
-    "version": "1.3.0"
+    "version": "1.4.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -1298,6 +1404,91 @@
           }
         ],
         "summary": "Register a search from a link or a query. Idempotent.",
+        "tags": [
+          "searches"
+        ]
+      }
+    },
+    "/api/v1/searches/batch": {
+      "post": {
+        "description": "Needs a service token. Idempotent by content: a search already tracked, or repeated in the\nbatch, is `existing`. A new search is `pending` and due now, behind anything already\noverdue; it never takes an immediate snapshot and never uses the interactive allowance. A\ndormant search is reported as it is and is **not** woken (views, keepalives and\nsingle registrations wake). One bad item doesn't refuse the others.",
+        "operationId": "register_searches",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchResponse"
+                }
+              }
+            },
+            "description": "One result per item, in request order."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not the shape above (`invalid-body`), or more than 200 items (`too-many-items`)."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No token, or one that is not known.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "`Bearer`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 16 MiB."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Storage failed."
+          }
+        },
+        "security": [
+          {
+            "serviceToken": []
+          }
+        ],
+        "summary": "Register up to 200 searches in one call.",
         "tags": [
           "searches"
         ]

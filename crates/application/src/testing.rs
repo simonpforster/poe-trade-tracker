@@ -301,11 +301,27 @@ impl SearchRepository for MemSearches {
         Err(RepoError::Invalid("not modelled".into()))
     }
 
+    async fn register_many(
+        &self,
+        _searches: &[Search],
+        _interval_s: u32,
+        _now: i64,
+    ) -> Result<Vec<Registration>, RepoError> {
+        Err(RepoError::Invalid("not modelled".into()))
+    }
+
     async fn find(
         &self,
         _public_id: &[u8; PUBLIC_ID_BYTES],
     ) -> Result<Option<SearchRecord>, RepoError> {
         Ok(None)
+    }
+
+    async fn find_many(
+        &self,
+        _public_ids: &[[u8; PUBLIC_ID_BYTES]],
+    ) -> Result<std::collections::HashMap<[u8; PUBLIC_ID_BYTES], SearchRecord>, RepoError> {
+        Ok(std::collections::HashMap::new())
     }
 
     async fn next_due(&self, now: i64, limit: u32) -> Result<Vec<DueSearch>, RepoError> {

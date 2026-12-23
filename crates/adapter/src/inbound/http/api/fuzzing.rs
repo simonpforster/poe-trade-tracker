@@ -8,6 +8,7 @@ use poe_trade_tracker_application::port::search_repo::Cursor;
 use axum::http::{HeaderMap, HeaderValue, header};
 use sha2::{Digest, Sha256};
 
+use super::batch;
 use super::client::ClientResolver;
 use super::extract::parse_id;
 use super::service::{ServiceTokens, bearer};
@@ -115,8 +116,12 @@ pub fn service_input(data: &[u8]) {
         assert_eq!(asked.as_ref().is_ok_and(Option::is_some), right);
         assert_eq!(asked.is_err(), !right);
     }
-    if let Some(n) = parses(body.strip_prefix(b"\n").unwrap_or(body)) {
+    let body = body.strip_prefix(b"\n").unwrap_or(body);
+    if let Some(n) = parses(body) {
         assert!(n <= MAX_VIEWS);
+    }
+    if let Some(n) = batch::parses(body) {
+        assert!(n <= batch::MAX_SEARCHES);
     }
 }
 

@@ -26,7 +26,7 @@ use super::extract::{P, Params, Q, parse_id};
 use super::service::{MaybeService, ServiceName};
 
 /// A new search is refreshed hourly until demand sets its tier (ADR 0003).
-const NEW_SEARCH_INTERVAL_S: u32 = 3_600;
+pub(super) const NEW_SEARCH_INTERVAL_S: u32 = 3_600;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -279,14 +279,20 @@ fn parse_registration(
                 .map_err(|_| invalid("client is not 32 lowercase hex characters".into()))?,
         ),
     };
-    let search = match request {
+    let search = search_of(request)?;
+    Ok((search, user))
+}
+
+/// The search a registration names, from its link or its query.
+pub(super) fn search_of(request: RegisterRequest) -> Result<Search, ApiError> {
+    Ok(match request {
         RegisterRequest::Link(by) => Search::from_link(&by.link)?,
         RegisterRequest::Query(by) => {
-            let league = League::new(&by.league).map_err(|e| invalid(e.to_string()))?;
+            let league = League::new(&by.league)
+                .map_err(|e| ApiError::new(Kind::InvalidBody, e.to_string()))?;
             Search::new(by.realm.into(), league, by.query)?
         }
-    };
-    Ok((search, user))
+    })
 }
 
 /// A search, its state and its latest price.
