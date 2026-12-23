@@ -96,8 +96,14 @@ enum What {
 fn parse(body: &[u8]) -> Result<Vec<Parsed>, ApiError> {
     let invalid = |detail: String| ApiError::new(Kind::InvalidBody, detail);
     let request: ViewsRequest = serde_json::from_slice(body).map_err(|error| {
+        let what = match error.classify() {
+            serde_json::error::Category::Data => {
+                "an item or the batch has a missing or unknown field, or a value of the wrong kind"
+            }
+            _ => "the body is not complete JSON",
+        };
         invalid(format!(
-            "send {{\"views\": [{{\"id\": …, \"client\": …, \"kind\": \"view\" or \"keepalive\"}}]}}, and nothing else (the body stops making sense at {})",
+            "send {{\"views\": [{{\"id\": …, \"client\": …, \"kind\": \"view\" or \"keepalive\"}}]}}: {what} (at {})",
             json_position(&error)
         ))
     })?;

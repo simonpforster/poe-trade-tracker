@@ -90,7 +90,7 @@ impl Search {
     pub fn new(realm: Realm, league: League, query: Value) -> Result<Self, SearchError> {
         let query = canonical_query(query)?;
         let canonical = serde_json_canonicalizer::to_string(&query)
-            .map_err(|e| SearchError::InvalidQuery(e.to_string()))?;
+            .map_err(|_| SearchError::InvalidQuery("it has no canonical form".into()))?;
         if canonical.len() as u64 > MAX_QUERY_BYTES {
             return Err(SearchError::TooLarge);
         }
@@ -217,7 +217,14 @@ fn parse_json(text: &str) -> Result<Value, SearchError> {
     if text.len() as u64 > MAX_QUERY_BYTES {
         return Err(SearchError::TooLarge);
     }
-    serde_json::from_str(text).map_err(|e| SearchError::InvalidQuery(e.to_string()))
+    // Not the parser's text: it can quote the input.
+    serde_json::from_str(text).map_err(|e| {
+        SearchError::InvalidQuery(format!(
+            "not valid JSON (line {}, column {})",
+            e.line(),
+            e.column()
+        ))
+    })
 }
 
 /// The query a search id holds: the query JSON, gzipped and base64url-encoded
