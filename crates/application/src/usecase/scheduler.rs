@@ -273,14 +273,12 @@ impl Scheduler {
         })
     }
 
-    /// Log the stretch factor when it changes noticeably, not on every slot.
-    fn note_stretch(&self, stretch: f64) {
-        let before = f64::from_bits(
-            self.stretch_logged
-                .swap(stretch.to_bits(), Ordering::Relaxed),
-        );
-        if (stretch - before).abs() <= 0.01 * before {
-            return;
+    /// Log the stretch factor when it moved noticeably from the last one logged, not on
+    /// every slot. Returns whether it logged.
+    fn note_stretch(&self, stretch: f64) -> bool {
+        let logged = f64::from_bits(self.stretch_logged.load(Ordering::Relaxed));
+        if (stretch - logged).abs() <= 0.01 * logged {
+            return false;
         }
         self.stretch_logged
             .store(stretch.to_bits(), Ordering::Relaxed);
@@ -292,9 +290,38 @@ impl Scheduler {
         } else {
             tracing::info!("demand fits the budget again: intervals are not stretched");
         }
+        true
     }
 
     fn failures(&self) -> std::sync::MutexGuard<'_, HashMap<SearchId, u32>> {
         self.failures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{FixedBudget, FixedClock, MemSearches, RecordingPricing};
+
+    #[test]
+    fn a_slow_drift_in_the_stretch_is_logged_once_it_passes_one_percent() {
+        let clock = Arc::new(FixedClock::at(0));
+        let searches = Arc::new(MemSearches::default());
+        let scheduler = Scheduler::new(
+            searches.clone(),
+            Arc::new(RecordingPricing::new(searches, clock.clone())),
+            Arc::new(FixedBudget::of(60.0)),
+            clock,
+        );
+        assert!(!scheduler.note_stretch(1.0));
+        assert!(scheduler.note_stretch(2.0), "a jump is logged");
+        let mut logged = 0;
+        // Each step moves 0.5 percent, under the threshold, but the drift adds up.
+        let mut stretch = 2.0;
+        for _ in 0..3 {
+            stretch *= 1.005;
+            logged += u32::from(scheduler.note_stretch(stretch));
+        }
+        assert_eq!(logged, 1);
     }
 }

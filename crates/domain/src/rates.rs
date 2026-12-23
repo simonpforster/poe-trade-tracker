@@ -40,10 +40,6 @@ impl RateTable {
         self.base_per_divine
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&CurrencyId, f64)> {
-        self.rates.iter().map(|(c, r)| (c, *r))
-    }
-
     #[must_use]
     pub fn len(&self) -> usize {
         self.rates.len()

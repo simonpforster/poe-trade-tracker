@@ -12,7 +12,7 @@ use poe_trade_tracker_domain::search::{PUBLIC_ID_BYTES, Search};
 use poe_trade_tracker_domain::state::SearchState;
 
 use super::league_repo::ensure;
-use super::{corrupt, db_err, to_u32};
+use super::{DbResult, corrupt, realm_and_league, to_u32};
 
 pub struct SqliteSearchRepository {
     pool: SqlitePool,
@@ -90,6 +90,7 @@ struct SearchRow {
 
 impl SearchRow {
     fn record(&self) -> Result<SearchRecord, RepoError> {
+        let (realm, league) = realm_and_league(&self.realm, &self.name)?;
         Ok(SearchRecord {
             id: SearchId(self.id),
             public_id: self
@@ -97,8 +98,8 @@ impl SearchRow {
                 .as_slice()
                 .try_into()
                 .map_err(|_| corrupt("public id", self.id))?,
-            realm: Realm::parse(&self.realm).ok_or_else(|| corrupt("realm", &self.realm))?,
-            league: League::new(&self.name).map_err(|_| corrupt("league", &self.name))?,
+            realm,
+            league,
             query: self.query.clone(),
             label: self.label.clone(),
             state: SearchState::parse(&self.state).ok_or_else(|| corrupt("state", &self.state))?,
@@ -139,10 +140,10 @@ impl SearchRepository for SqliteSearchRepository {
         interval_s: u32,
         now: i64,
     ) -> Result<Registration, RepoError> {
-        let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
+        let mut tx = self.pool.begin().await.db()?;
         let league = ensure(&mut tx, search.realm(), search.league(), now)
             .await
-            .map_err(|e| db_err(&e))?;
+            .db()?;
         let state = if league.ended_at.is_some() {
             SearchState::Ended
         } else {
@@ -168,7 +169,7 @@ impl SearchRepository for SqliteSearchRepository {
         .bind(now)
         .execute(&mut *tx)
         .await
-        .map_err(|e| db_err(&e))?;
+        .db()?;
         let row = sqlx::query_as::<_, SearchRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM searches s JOIN leagues l ON l.id = s.league_id
              WHERE s.hash = ?"
@@ -176,8 +177,8 @@ impl SearchRepository for SqliteSearchRepository {
         .bind(search.hash().as_slice())
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| db_err(&e))?;
-        tx.commit().await.map_err(|e| db_err(&e))?;
+        .db()?;
+        tx.commit().await.db()?;
         Ok(Registration {
             search: row.record()?,
             created: inserted.rows_affected() == 1,
@@ -195,7 +196,7 @@ impl SearchRepository for SqliteSearchRepository {
         .bind(public_id.as_slice())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| db_err(&e))?
+        .db()?
         .map(|row| row.record())
         .transpose()
     }
@@ -206,7 +207,7 @@ impl SearchRepository for SqliteSearchRepository {
             .bind(i64::from(limit))
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| db_err(&e))?;
+            .db()?;
         let mut due = Vec::with_capacity(rows.len());
         let mut bad = 0_u32;
         for row in &rows {
@@ -254,7 +255,7 @@ impl SearchRepository for SqliteSearchRepository {
             .bind(i64::from(limit) + 1)
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| db_err(&e))?;
+            .db()?;
         let more = rows.len() > limit as usize;
         rows.truncate(limit as usize);
         let items = rows
@@ -275,7 +276,7 @@ impl SearchRepository for SqliteSearchRepository {
     }
 
     async fn record_demand(&self, day: i64, demand: &[Demand], now: i64) -> Result<(), RepoError> {
-        let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
+        let mut tx = self.pool.begin().await.db()?;
         for d in demand {
             sqlx::query(
                 "INSERT INTO search_demand (search_id, day, clients)
@@ -287,14 +288,14 @@ impl SearchRepository for SqliteSearchRepository {
             .bind(i64::from(d.clients))
             .execute(&mut *tx)
             .await
-            .map_err(|e| db_err(&e))?;
+            .db()?;
             if d.clients > 0 {
                 sqlx::query("UPDATE searches SET last_view = MAX(last_view, ?) WHERE id = ?")
                     .bind(now)
                     .bind(d.search.0)
                     .execute(&mut *tx)
                     .await
-                    .map_err(|e| db_err(&e))?;
+                    .db()?;
                 // A view wakes a dormant search, due at once at the slowest tier, within
                 // the global cap; over it the search stays dormant for a later flush.
                 let woken = sqlx::query(WAKE_SQL)
@@ -304,13 +305,13 @@ impl SearchRepository for SqliteSearchRepository {
                     .bind(MAX_WAKES_PER_HOUR)
                     .execute(&mut *tx)
                     .await
-                    .map_err(|e| db_err(&e))?;
+                    .db()?;
                 if woken.rows_affected() > 0 {
                     sqlx::query("INSERT INTO search_wakes (at) VALUES (?)")
                         .bind(now)
                         .execute(&mut *tx)
                         .await
-                        .map_err(|e| db_err(&e))?;
+                        .db()?;
                 }
             }
         }
@@ -323,25 +324,25 @@ impl SearchRepository for SqliteSearchRepository {
         .bind(day)
         .execute(&mut *tx)
         .await
-        .map_err(|e| db_err(&e))?;
+        .db()?;
         sqlx::query("DELETE FROM search_wakes WHERE at <= ?")
             .bind(now.saturating_sub(WAKE_WINDOW_S))
             .execute(&mut *tx)
             .await
-            .map_err(|e| db_err(&e))?;
+            .db()?;
         sqlx::query("DELETE FROM search_demand WHERE day < ? - 7")
             .bind(day)
             .execute(&mut *tx)
             .await
-            .map_err(|e| db_err(&e))?;
-        tx.commit().await.map_err(|e| db_err(&e))
+            .db()?;
+        tx.commit().await.db()
     }
 
     async fn active_scores(&self) -> Result<Vec<i64>, RepoError> {
         sqlx::query_scalar(ACTIVE_SCORES_SQL)
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| db_err(&e))
+            .db()
     }
 
     async fn defer(&self, id: SearchId, next_due: i64) -> Result<(), RepoError> {
@@ -352,7 +353,7 @@ impl SearchRepository for SqliteSearchRepository {
         .bind(id.0)
         .execute(&self.pool)
         .await
-        .map_err(|e| db_err(&e))?;
+        .db()?;
         Ok(())
     }
 
@@ -363,7 +364,7 @@ impl SearchRepository for SqliteSearchRepository {
         .bind(id.0)
         .execute(&self.pool)
         .await
-        .map_err(|e| db_err(&e))?;
+        .db()?;
         Ok(())
     }
 }

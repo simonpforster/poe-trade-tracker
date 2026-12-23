@@ -6,7 +6,7 @@ use poe_trade_tracker_application::port::league_repo::{LeagueRecord, LeagueRepos
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
 
-use super::{corrupt, db_err};
+use super::{DbResult, realm_and_league};
 
 pub struct SqliteLeagueRepository {
     pool: SqlitePool,
@@ -32,9 +32,10 @@ pub(super) struct LeagueRow {
 
 impl LeagueRow {
     fn into_record(self) -> Result<LeagueRecord, RepoError> {
+        let (realm, league) = realm_and_league(&self.realm, &self.name)?;
         Ok(LeagueRecord {
-            realm: Realm::parse(&self.realm).ok_or_else(|| corrupt("realm", &self.realm))?,
-            league: League::new(&self.name).map_err(|_| corrupt("league", &self.name))?,
+            realm,
+            league,
             first_seen: self.first_seen,
             ended_at: self.ended_at,
             archived_at: self.archived_at,
@@ -74,10 +75,10 @@ impl LeagueRepository for SqliteLeagueRepository {
         league: &League,
         now: i64,
     ) -> Result<LeagueRecord, RepoError> {
-        let mut conn = self.pool.acquire().await.map_err(|e| db_err(&e))?;
+        let mut conn = self.pool.acquire().await.db()?;
         ensure(&mut conn, realm, league, now)
             .await
-            .map_err(|e| db_err(&e))?
+            .db()?
             .into_record()
     }
 
@@ -90,7 +91,7 @@ impl LeagueRepository for SqliteLeagueRepository {
         .bind(league.as_str())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| db_err(&e))?
+        .db()?
         .map(LeagueRow::into_record)
         .transpose()
     }
@@ -102,7 +103,7 @@ impl LeagueRepository for SqliteLeagueRepository {
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| db_err(&e))?
+        .db()?
         .into_iter()
         .map(LeagueRow::into_record)
         .collect()
@@ -114,24 +115,22 @@ impl LeagueRepository for SqliteLeagueRepository {
         leagues: &[League],
         now: i64,
     ) -> Result<(), RepoError> {
-        let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
+        let mut tx = self.pool.begin().await.db()?;
         for league in leagues {
-            ensure(&mut tx, realm, league, now)
-                .await
-                .map_err(|e| db_err(&e))?;
+            ensure(&mut tx, realm, league, now).await.db()?;
             sqlx::query("UPDATE leagues SET last_listed = ? WHERE realm = ? AND name = ?")
                 .bind(now)
                 .bind(realm.as_str())
                 .bind(league.as_str())
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| db_err(&e))?;
+                .db()?;
         }
-        tx.commit().await.map_err(|e| db_err(&e))
+        tx.commit().await.db()
     }
 
     async fn mark_ended(&self, realm: Realm, league: &League, at: i64) -> Result<(), RepoError> {
-        let mut tx = self.pool.begin().await.map_err(|e| db_err(&e))?;
+        let mut tx = self.pool.begin().await.db()?;
         let ended = sqlx::query(
             "UPDATE leagues SET ended_at = ? WHERE realm = ? AND name = ? AND ended_at IS NULL",
         )
@@ -140,7 +139,7 @@ impl LeagueRepository for SqliteLeagueRepository {
         .bind(league.as_str())
         .execute(&mut *tx)
         .await
-        .map_err(|e| db_err(&e))?;
+        .db()?;
         if ended.rows_affected() > 0 {
             sqlx::query(
                 "UPDATE searches SET state = 'ended'
@@ -151,8 +150,8 @@ impl LeagueRepository for SqliteLeagueRepository {
             .bind(league.as_str())
             .execute(&mut *tx)
             .await
-            .map_err(|e| db_err(&e))?;
+            .db()?;
         }
-        tx.commit().await.map_err(|e| db_err(&e))
+        tx.commit().await.db()
     }
 }

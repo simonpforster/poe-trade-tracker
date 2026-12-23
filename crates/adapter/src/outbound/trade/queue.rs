@@ -21,9 +21,9 @@ use poe_trade_tracker_domain::search::Search;
 use super::limits::LimitState;
 use super::with_jitter;
 
-/// How often a request waits for a rate limit to lift before giving up.
 /// The most callers that wait on one search; more are refused as a full queue.
 const MAX_WAITERS: usize = 64;
+/// How often a request waits for a rate limit to lift before giving up.
 const MAX_LIMIT_HOLDS: u32 = 3;
 /// The longest the queue holds itself for a rate limit. A longer one (a
 /// penalty of minutes or hours) is reported to the caller instead, who tries
@@ -124,13 +124,14 @@ impl<U: Upstream> Shared<U> {
             (depth, oldest, paused_for(&state))
         };
         let limit = self.upstream.limit_state();
+        let (rule, rule_state) = rule_fields(limit.as_ref());
         tracing::warn!(
             reason,
             lane = lane.name(),
             queue_depth = depth,
             oldest_age_ms = oldest,
-            rule = limit.as_ref().map_or("none", |l| l.rule.as_str()),
-            rule_state = limit.as_ref().map_or("none", |l| l.state.as_str()),
+            rule,
+            rule_state,
             paused_for_secs = paused,
             "{message}"
         );
@@ -138,6 +139,13 @@ impl<U: Upstream> Shared<U> {
 }
 
 impl State {
+    fn enqueue(&mut self, request: Request, lane: Lane) {
+        match lane {
+            Lane::Interactive => self.interactive.push_back(request),
+            Lane::Background => self.background.push_back(request),
+        }
+    }
+
     /// Fail everything waiting with `error` (or, with none, by dropping the
     /// waiters, which callers read as the queue having stopped).
     fn clear_pending(&mut self, error: Option<&TradeError>) {
@@ -230,7 +238,7 @@ impl<U: Upstream> QueuedTradeSearch<U> {
                     pending.lane = Lane::Interactive;
                     if state.background.contains(&request) {
                         state.background.retain(|r| *r != request);
-                        state.interactive.push_back(request);
+                        state.enqueue(request, Lane::Interactive);
                     }
                 }
             } else if state.pending.len() >= room {
@@ -238,10 +246,7 @@ impl<U: Upstream> QueuedTradeSearch<U> {
                 shared.warn_refused("full", lane, "trade request refused");
                 return Err(TradeError::QueueFull);
             } else {
-                match lane {
-                    Lane::Interactive => state.interactive.push_back(request.clone()),
-                    Lane::Background => state.background.push_back(request.clone()),
-                }
+                state.enqueue(request.clone(), lane);
                 state.pending.insert(
                     request,
                     Pending {
@@ -256,6 +261,10 @@ impl<U: Upstream> QueuedTradeSearch<U> {
         };
         reply.await.unwrap_or_else(|_| stopped())
     }
+}
+
+fn rule_fields(limit: Option<&LimitState>) -> (&str, &str) {
+    limit.map_or(("none", "none"), |l| (l.rule.as_str(), l.state.as_str()))
 }
 
 fn depth_and_oldest(state: &State) -> (usize, u64) {
@@ -355,10 +364,8 @@ async fn work<U: Upstream>(shared: Arc<Shared<U>>) {
                 // since, and must not lose the request to the clean-up.
                 pending.waiters.retain(|w| !w.is_closed());
                 if !pending.waiters.is_empty() {
-                    match pending.lane {
-                        Lane::Interactive => state.interactive.push_back(request),
-                        Lane::Background => state.background.push_back(request),
-                    }
+                    let lane = pending.lane;
+                    state.enqueue(request, lane);
                     drop(state);
                     shared.wake.notify_one();
                     continue;
@@ -432,11 +439,12 @@ async fn pause<U: Upstream>(shared: &Shared<U>, wait: Duration, lane: Lane) {
     let wait = with_jitter(wait);
     shared.state().paused_until = Instant::now().checked_add(wait);
     let limit = shared.upstream.limit_state();
+    let (rule, rule_state) = rule_fields(limit.as_ref());
     tracing::info!(
         lane = lane.name(),
         paused_for_secs = wait.as_secs(),
-        rule = limit.as_ref().map_or("none", |l| l.rule.as_str()),
-        rule_state = limit.as_ref().map_or("none", |l| l.state.as_str()),
+        rule,
+        rule_state,
         "trade queue paused by a rate limit"
     );
     tokio::time::sleep(wait).await;

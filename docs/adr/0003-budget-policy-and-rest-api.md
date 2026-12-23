@@ -58,6 +58,10 @@ Why (C) over the others: (A) wastes the budget on squatters and punishes late ar
 
 poe-queue integration is deferred by the owner (2026-12-22); the service comes first, and nothing below is built or designed further. The idea: poe-queue registers through the same endpoints with a **service token** (a static secret, no accounts) that marks its searches **pinned**: exempt from the per-IP limits and never dormant, drawing on a **reserved share of the budget** (suggested 25 percent, about 22 refreshes an hour, taken out of the public share) with a renewal call so abandoned entries stop costing budget. A pinned search's interval is the share divided by the number of pins (`pins / 22` hours, at least 15 minutes), so 300 pins refresh every 14 hours and a `degraded` flag would be the normal state at that scale. The `searches` table, the API and the shares above leave room for it; none of it is in v1.
 
+### As built
+
+- Not implemented yet: `GET /api/v1/status`, `GET /api/v1/exports`, and the "at capacity" 503 of decision 7. Past the ceiling the scheduler only stretches every interval (decision 3); registration is never refused for capacity. The stretch factor is logged, not served.
+
 ### Still open
 
 - The exact thresholds, shares and per-IP numbers above; they are starting points.

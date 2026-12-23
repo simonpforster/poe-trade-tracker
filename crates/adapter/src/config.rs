@@ -381,7 +381,7 @@ fn jobs_config(value: &impl Fn(&str) -> String, problems: &mut Vec<String>) -> O
     let demand_flush = flag("DEMAND_FLUSH_ENABLED");
     let no_rates_fill = flag("NO_RATES_FILL_ENABLED");
     let league_sync = flag("LEAGUE_SYNC_ENABLED");
-    // A count in `1..=max`, scaled by `unit` seconds.
+    // A whole number in `1..=max`.
     let mut count = |name: &str, max: u64| {
         let raw = value(name);
         let parsed = raw

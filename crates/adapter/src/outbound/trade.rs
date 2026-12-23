@@ -108,6 +108,10 @@ impl PoeTradeClient {
         })
     }
 
+    fn limiter(&self) -> std::sync::MutexGuard<'_, RateLimiter> {
+        self.limiter.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Send a request, again if the site fails it (a 5xx, or no answer).
     async fn send(
         &self,
@@ -141,11 +145,10 @@ impl PoeTradeClient {
         endpoint: Endpoint,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, TradeError> {
-        let limiter = || self.limiter.lock().unwrap_or_else(PoisonError::into_inner);
         let refused = |wait: Duration| TradeError::RateLimited {
             retry_after_secs: wait.as_secs().max(1),
         };
-        let wait = limiter().delay(endpoint, Instant::now());
+        let wait = self.limiter().delay(endpoint, Instant::now());
         if wait > MAX_INLINE_WAIT {
             return Err(refused(wait));
         }
@@ -158,7 +161,8 @@ impl PoeTradeClient {
                     tokio::time::sleep(wait).await;
                 }
             }
-            let start = limiter()
+            let start = self
+                .limiter()
                 .reserve(endpoint, Instant::now(), MAX_INLINE_WAIT)
                 .map_err(refused)?;
             tokio::time::sleep_until(start).await;
@@ -171,7 +175,7 @@ impl PoeTradeClient {
             .await
             .map_err(|e| TradeError::Unavailable(e.to_string()))?;
         let too_many = response.status() == StatusCode::TOO_MANY_REQUESTS;
-        let pause = limiter().observe(
+        let pause = self.limiter().observe(
             endpoint,
             sent_at,
             Instant::now(),
@@ -196,7 +200,8 @@ impl PoeTradeClient {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ) {
             tracing::warn!(status = %response.status(), ?endpoint, "trade site blocked a request; pausing");
-            limiter().pause(endpoint, Instant::now(), BLOCKED_PAUSE);
+            self.limiter()
+                .pause(endpoint, Instant::now(), BLOCKED_PAUSE);
             return Err(refused(BLOCKED_PAUSE));
         }
         if response.status().is_server_error() {
@@ -265,7 +270,7 @@ impl Upstream for PoeTradeClient {
     }
 
     fn sustained_searches_per_hour(&self) -> Option<f64> {
-        let limiter = self.limiter.lock().unwrap_or_else(PoisonError::into_inner);
+        let limiter = self.limiter();
         Realm::ALL
             .into_iter()
             .filter_map(|realm| limiter.sustained_per_hour(Endpoint::Search(realm)))
@@ -273,8 +278,7 @@ impl Upstream for PoeTradeClient {
     }
 
     fn limit_state(&self) -> Option<limits::LimitState> {
-        let limiter = self.limiter.lock().unwrap_or_else(PoisonError::into_inner);
-        limiter.tightest(Instant::now())
+        self.limiter().tightest(Instant::now())
     }
 }
 
