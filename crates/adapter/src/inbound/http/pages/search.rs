@@ -68,10 +68,9 @@ fn latest_view(
     realm: Realm,
     latest: &poe_trade_tracker_application::port::snapshot_repo::LatestSnapshot,
 ) -> Latest {
-    let show = |v: Option<f64>| {
-        let unit = choice.for_amount(v, latest.base_per_divine);
-        Money::in_unit(unit, realm, v, latest.base_per_divine)
-    };
+    // The median and the cheapest are read side by side: one unit, the median's.
+    let unit = choice.for_amount(latest.median, latest.base_per_divine);
+    let show = |v: Option<f64>| Money::in_unit(unit, realm, v, latest.base_per_divine);
     let note = match latest.outcome {
         Outcome::Priced => "",
         Outcome::NoListings => "Nothing is listed right now.",

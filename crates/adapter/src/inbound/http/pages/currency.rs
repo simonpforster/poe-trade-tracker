@@ -14,8 +14,8 @@ const POE1_ART: &str = "https://web.poecdn.com/image/Art/2DItems/Currency/";
 const POE2_DIVINE: &str = "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lNb2RWYWx1ZXMiLCJzY2FsZSI6MSwicmVhbG0iOiJwb2UyIn1d/2986e220b3/CurrencyModValues.png";
 const POE2_EXALTED: &str = "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lBZGRNb2RUb1JhcmUiLCJzY2FsZSI6MSwicmVhbG0iOiJwb2UyIn1d/ad7c366789/CurrencyAddModToRare.png";
 
-/// The icon of a currency as the trade site spells it. the second game's art lives at hashed URLs
-/// that can't be derived, so only the two it shows by default are known.
+/// The icon of a currency as the trade site spells it. Only chaos, exalted and divine have icons (the
+/// second game's art lives at hashed URLs that can't be derived); others show a name.
 pub fn icon(realm: Realm, currency: &str) -> Option<String> {
     let poe1 = |file: &str| Some(format!("{POE1_ART}{file}.png"));
     match (realm, currency) {
@@ -114,15 +114,23 @@ impl UnitChoice {
         }
     }
 
-    /// A chart's single axis: divine when the typical median is worth one or more.
+    /// A chart's single axis: divine when the typical median is worth one or more
+    /// and every priced point can be converted.
     pub fn for_series<'a>(self, series: impl IntoIterator<Item = &'a [HistoryPoint]>) -> Unit {
         match self {
             Self::Base => Unit::Base,
             Self::Divine => Unit::Divine,
             Self::Auto => {
-                let medians: Vec<f64> = series
+                let points: Vec<&HistoryPoint> = series.into_iter().flatten().collect();
+                // A point with no rate would be a gap in divine, so keep the base.
+                if points
+                    .iter()
+                    .any(|h| h.median.is_some() && h.base_per_divine.is_none())
+                {
+                    return Unit::Base;
+                }
+                let medians: Vec<f64> = points
                     .into_iter()
-                    .flatten()
                     .filter_map(|h| Unit::Divine.convert(h.median, h.base_per_divine))
                     .collect();
                 match median(&medians) {
@@ -187,6 +195,12 @@ mod tests {
         assert_eq!(UnitChoice::Auto.for_series([&cheap[..]]), Unit::Base);
         assert_eq!(UnitChoice::Auto.for_series([&dear[..]]), Unit::Divine);
         assert_eq!(UnitChoice::Auto.for_series([&unrated[..]]), Unit::Base);
+        let gap = [point(Some(900.0), Some(300.0)), point(Some(900.0), None)];
+        assert_eq!(
+            UnitChoice::Auto.for_series([&gap[..]]),
+            Unit::Base,
+            "no gaps"
+        );
         assert_eq!(
             UnitChoice::Auto.for_series([&cheap[..], &dear[..]]),
             Unit::Base
