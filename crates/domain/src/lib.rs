@@ -2,6 +2,7 @@
 pub mod currency;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
+pub mod items;
 pub mod league;
 pub mod rates;
 pub mod realm;

@@ -1,0 +1,1 @@
+{"result":[{"id":"gem","entries":[{"type":""},{"type":"A\u0007"},{"name":"","type":"B"},{"name":"N"},{"type":"Ok","flags":{"unique":"yes"}}]},{"id":"bad id!","entries":[{"type":"X"}]},{"id":"gem","entries":[{"type":"dup"}]}]}

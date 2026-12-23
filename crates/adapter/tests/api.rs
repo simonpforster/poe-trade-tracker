@@ -23,11 +23,13 @@ use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority,
 };
 use poe_trade_tracker_application::testing::FixedBudget;
-use poe_trade_tracker_application::testing::{FixedClock, StubRateSource, listing};
+use poe_trade_tracker_application::testing::{FixedClock, StubRateSource, StubTradeItems, listing};
 use poe_trade_tracker_application::usecase::demand::{DemandCounter, DemandFlush};
+use poe_trade_tracker_application::usecase::items::ItemSync;
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricedSnapshot, PricingError};
 use poe_trade_tracker_application::usecase::scheduler::{Scheduler, Step};
 use poe_trade_tracker_domain::Realm;
+use poe_trade_tracker_domain::items::{ItemCategory, ItemEntry, ItemList};
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::search::Search;
 use poe_trade_tracker_domain::snapshot::Outcome;
@@ -1192,7 +1194,7 @@ async fn every_operation_in_the_spec_is_served() {
             );
         }
     }
-    assert_eq!(operations, 10);
+    assert_eq!(operations, 11);
 }
 
 #[test]
@@ -2085,4 +2087,210 @@ async fn overlapping_batches_agree_on_ids_and_create_each_search_once() {
         .await
         .unwrap();
     assert_eq!(stored, 60);
+}
+
+fn item_list() -> ItemList {
+    let entry = |base_type: &str, name: Option<&str>| ItemEntry {
+        base_type: base_type.into(),
+        name: name.map(Into::into),
+    };
+    ItemList {
+        categories: vec![
+            ItemCategory {
+                id: "gem".into(),
+                label: "Gems".into(),
+                entries: vec![entry("Arc", None)],
+            },
+            ItemCategory {
+                id: "accessory".into(),
+                label: "Accessories".into(),
+                entries: vec![
+                    entry("Leather Belt", Some("Headhunter")),
+                    entry("Leather Belt", None),
+                ],
+            },
+        ],
+    }
+}
+
+/// Fetch poe2's names into the API's catalog, as the job does.
+async fn fetch_items(
+    api: &Api,
+    answers: Vec<Result<ItemList, TradeError>>,
+) -> Result<usize, TradeError> {
+    fetch_items_at(api, answers, T0).await
+}
+
+async fn fetch_items_at(
+    api: &Api,
+    answers: Vec<Result<ItemList, TradeError>>,
+    at: i64,
+) -> Result<usize, TradeError> {
+    let sync = ItemSync::new(
+        Arc::new(StubTradeItems::answering(answers)),
+        api.items.clone(),
+        Arc::new(FixedClock::at(at)),
+    );
+    sync.run(Realm::Poe2).await
+}
+
+#[tokio::test]
+async fn item_types_are_503_with_retry_after_until_the_first_fetch() {
+    let api = start(vec![]).await;
+    let reply = api.get("/api/v1/item-types?realm=poe2").await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.header("content-type"), "application/problem+json");
+    assert!(reply.header("retry-after").parse::<u64>().unwrap() > 0);
+    assert_eq!(
+        reply.json()["type"],
+        "/api/v1/docs#problem-item-types-not-ready"
+    );
+    assert_eq!(reply.header("cache-control"), "no-store");
+}
+
+#[tokio::test]
+async fn item_types_are_served_by_category_with_null_names() {
+    let api = start(vec![]).await;
+    fetch_items(&api, vec![Ok(item_list())]).await.unwrap();
+    let reply = api.get("/api/v1/item-types?realm=poe2").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(
+        reply
+            .header("cache-control")
+            .starts_with("public, max-age=3600")
+    );
+    assert_eq!(
+        reply.header("last-modified"),
+        "Fri, 15 Jan 2027 08:00:00 GMT"
+    );
+    let body = reply.json();
+    assert_eq!(body["realm"], "poe2");
+    assert!(body.get("fetched_at").is_none(), "the date is a header");
+    assert_eq!(body["categories"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        body["categories"][0],
+        json!({"id": "gem", "label": "Gems", "entries": [{"base_type": "Arc", "name": null}]})
+    );
+    let belts = &body["categories"][1]["entries"];
+    assert_eq!(
+        belts[0],
+        json!({"base_type": "Leather Belt", "name": "Headhunter"})
+    );
+    assert_eq!(belts[1], json!({"base_type": "Leather Belt", "name": null}));
+
+    let gems = api
+        .get("/api/v1/item-types?realm=poe2&category=gem")
+        .await
+        .json();
+    assert_eq!(gems["categories"].as_array().unwrap().len(), 1);
+
+    for bad in [
+        "/api/v1/item-types",
+        "/api/v1/item-types?realm=poe3",
+        "/api/v1/item-types?realm=poe2&category=nope",
+    ] {
+        let reply = api.get(bad).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(
+            reply.json()["type"],
+            "/api/v1/docs#problem-invalid-parameter"
+        );
+    }
+    assert_eq!(
+        api.get("/api/v1/item-types?realm=poe1").await.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "each realm has its own first fetch"
+    );
+}
+
+#[tokio::test]
+async fn item_types_revalidate_and_a_failed_refetch_keeps_the_copy() {
+    let api = start(vec![]).await;
+    fetch_items(&api, vec![Ok(item_list())]).await.unwrap();
+    let url = format!("{}/api/v1/item-types?realm=poe2", api.base);
+    let first = api.get("/api/v1/item-types?realm=poe2").await;
+    let etag = first.header("etag").to_string();
+    let modified = first.header("last-modified").to_string();
+    let send =
+        |header: &'static str, value: String| api.send(api.http.get(&url).header(header, value));
+    let same = send("if-none-match", etag.clone()).await;
+    assert_eq!(same.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(same.body, "");
+    assert_eq!(
+        (same.header("etag"), same.header("last-modified")),
+        (etag.as_str(), modified.as_str())
+    );
+    assert!(
+        same.header("cache-control")
+            .starts_with("public, max-age=3600")
+    );
+    assert_eq!(
+        send("if-modified-since", modified.clone()).await.status,
+        StatusCode::NOT_MODIFIED
+    );
+
+    let failed = fetch_items(&api, vec![Err(TradeError::Unavailable("down".into()))]).await;
+    assert!(failed.is_err());
+    assert_eq!(
+        send("if-none-match", etag.clone()).await.status,
+        StatusCode::NOT_MODIFIED,
+        "the old copy is still served"
+    );
+
+    // The same names fetched a day later change nothing, the date included.
+    fetch_items_at(&api, vec![Ok(item_list())], T0 + DAY)
+        .await
+        .unwrap();
+    let later = api.get("/api/v1/item-types?realm=poe2").await;
+    assert_eq!(later.header("etag"), etag);
+    assert_eq!(later.header("last-modified"), modified);
+    assert_eq!(
+        send("if-modified-since", modified.clone()).await.status,
+        StatusCode::NOT_MODIFIED
+    );
+
+    // Different names, fetched in the same second: a new body, and the date moves.
+    let mut changed = item_list();
+    changed.categories.remove(0);
+    fetch_items_at(&api, vec![Ok(changed)], T0 + 2 * DAY)
+        .await
+        .unwrap();
+    let fresh = send("if-none-match", etag).await;
+    assert_eq!(fresh.status, StatusCode::OK);
+    assert_ne!(fresh.header("last-modified"), modified);
+    assert_eq!(fresh.json()["categories"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        send("if-modified-since", modified).await.status,
+        StatusCode::OK,
+        "changed since the date"
+    );
+}
+
+#[tokio::test]
+async fn item_types_say_so_when_the_sync_is_switched_off() {
+    let stack = Stack::open(vec![]).await;
+    let clock = Arc::new(FixedClock::at(T0));
+    let pricing =
+        Arc::new(stack.pricing(StubRateSource::with(Realm::Poe2, 300.0, &[]), clock.clone()));
+    let mut state = stack.api_state(pricing, clock, &AppConfig::default().api);
+    state.items =
+        Arc::new(poe_trade_tracker_application::usecase::items::ItemCatalog::switched_off());
+    let api = Api {
+        base: stack::serve(router(state)).await,
+        http: reqwest::Client::new(),
+        stack,
+    };
+    let reply = api.get("/api/v1/item-types?realm=poe2").await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.header("retry-after"), "", "retrying won't help");
+    assert_eq!(
+        reply.json()["type"],
+        "/api/v1/docs#problem-item-types-not-ready"
+    );
+    assert!(
+        reply.json()["detail"]
+            .as_str()
+            .unwrap()
+            .contains("switched off")
+    );
 }

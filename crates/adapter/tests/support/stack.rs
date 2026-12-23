@@ -19,6 +19,7 @@ use poe_trade_tracker_application::port::search_repo::SearchRecord;
 use poe_trade_tracker_application::port::status::{TradeState, TradeStatus};
 use poe_trade_tracker_application::port::trade_search::{SearchListings, TradeError};
 use poe_trade_tracker_application::testing::{RecordingDemand, StubRateSource, StubTradeSearch};
+use poe_trade_tracker_application::usecase::items::ItemCatalog;
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricingService};
 use poe_trade_tracker_application::usecase::status::{SchedulerReport, StatusService};
 
@@ -42,6 +43,7 @@ pub struct Stack {
     /// What the status reads; a test attaches a scheduler to it with `with_report`.
     pub report: Arc<SchedulerReport>,
     pub trade_status: Arc<SettableTradeStatus>,
+    pub items: Arc<ItemCatalog>,
     _dir: tempfile::TempDir,
 }
 
@@ -58,6 +60,7 @@ impl Stack {
             demand: Arc::new(RecordingDemand::default()),
             report: Arc::default(),
             trade_status: Arc::default(),
+            items: Arc::default(),
             pool,
             _dir: dir,
         }
@@ -90,6 +93,7 @@ impl Stack {
                     self.report.clone(),
                     clock.clone(),
                 )),
+                items: self.items.clone(),
                 clock,
             },
             config,

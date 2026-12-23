@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use poe_trade_tracker_domain::items::ItemList;
 
 /// Answers each request from a script, taking `latency` of (paused) time, and
 /// notes what it was asked and when.
@@ -47,6 +48,18 @@ impl Upstream for Arc<Script> {
             .push((format!("leagues {}", realm.as_str()), Instant::now()));
         tokio::time::sleep(self.latency).await;
         Ok(vec!["Fate".into()])
+    }
+
+    async fn items(&self, _: Realm) -> Result<Arc<ItemList>, TradeError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.asked
+            .lock()
+            .unwrap()
+            .push(("items".into(), Instant::now()));
+        tokio::time::sleep(self.latency).await;
+        Err(TradeError::RateLimited {
+            retry_after_secs: 30,
+        })
     }
 
     fn limit_state(&self) -> Option<LimitState> {
@@ -612,4 +625,33 @@ async fn the_status_counts_each_lane_and_reports_a_pause() {
     first.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
     assert_eq!(queue.trade_status(), TradeState::default());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_item_types_request_does_not_hold_the_queue() {
+    let script = Arc::new(Script::new(Duration::from_secs(1), vec![]));
+    let queue = queue(&script, 10);
+    let start = Instant::now();
+    let items = tokio::spawn({
+        let queue = queue.clone();
+        async move { queue.items(Realm::Poe2).await }
+    });
+    tokio::task::yield_now().await;
+    let search = ask(&queue, "urgent").await;
+    assert!(matches!(
+        items.await.unwrap(),
+        Err(TradeError::RateLimited {
+            retry_after_secs: 30
+        })
+    ));
+    search.await.unwrap().unwrap();
+    let asked = script.asked.lock().unwrap().clone();
+    let names: Vec<&str> = asked.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["items", "urgent"], "asked once, no retry");
+    assert_eq!(
+        asked[1].1 - start,
+        secs(1),
+        "the search went out as soon as the worker was free, not after a 30 s hold"
+    );
+    assert_eq!(queue.trade_status().paused_for, None);
 }

@@ -40,6 +40,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "items_response"
+path = "fuzz_targets/items_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "rate_limit_headers"
 path = "fuzz_targets/rate_limit_headers.rs"
 test = false
