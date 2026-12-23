@@ -50,6 +50,7 @@ pub async fn connect_database(path: impl AsRef<Path>) -> Result<SqlitePool, sqlx
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5))
         // Only takes effect on a new file (ADR 0002); frees pages in steps, not with a blocking VACUUM.
         .auto_vacuum(SqliteAutoVacuum::Incremental);
 
