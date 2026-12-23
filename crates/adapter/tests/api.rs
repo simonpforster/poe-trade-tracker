@@ -1651,3 +1651,43 @@ async fn registering_a_dormant_search_wakes_it_and_anonymous_wakes_stay_limited(
     }
     assert_eq!(service.demand.keepalives.lock().unwrap().len(), 12);
 }
+
+/// A problem body says where and what kind, never what the caller sent (serde's own text
+/// quotes field names and values).
+#[tokio::test]
+async fn problem_details_do_not_repeat_the_request() {
+    const MARKER: &str = "EchoMarker";
+    let api = start_with(vec![], token_config).await;
+    let id = public_hex(&api.seed(Realm::Poe2, "Standard", "Orb", T0).await);
+    let replies = vec![
+        api.views(
+            Some(&bearer()),
+            &json!({"views": [{"id": id, "client": USER_A, MARKER: 1}]}),
+        )
+        .await,
+        api.views(
+            Some(&bearer()),
+            &json!({"views": [{"id": id, "client": USER_A, "kind": MARKER}]}),
+        )
+        .await,
+        api.views(Some(&bearer()), &json!({MARKER: []})).await,
+        api.post(&json!({"link": "x", MARKER: 1}).to_string()).await,
+        api.post(&json!({"realm": MARKER, "league": "Standard", "query": {}}).to_string())
+            .await,
+        api.post(
+            &json!({"realm": "poe2", "league": "Standard", "query": {"query": {}, MARKER: 1}})
+                .to_string(),
+        )
+        .await,
+        api.get(&format!("/api/v1/searches/{id}?unit={MARKER}"))
+            .await,
+        api.get(&format!("/api/v1/latest?ids={id}&spark={MARKER}"))
+            .await,
+        api.get(&format!("/api/v1/searches/{id}/history?from={MARKER}"))
+            .await,
+    ];
+    for reply in replies {
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+        assert!(!reply.body.contains(MARKER), "echoed: {}", reply.body);
+    }
+}

@@ -20,7 +20,7 @@ use super::ApiState;
 use super::cache::{self, Cache};
 use super::client::Client;
 use super::dto::{self, ListingEntry, ListingList, RegisterRequest, Unit};
-use super::error::{ApiError, Kind, Problem};
+use super::error::{ApiError, Kind, Problem, json_position};
 use super::extract::{P, Q, parse_id};
 use super::service::{MaybeService, ServiceName};
 
@@ -235,7 +235,10 @@ fn parse_registration(
 ) -> Result<(Search, Option<[u8; 16]>), ApiError> {
     let invalid = |detail: String| ApiError::new(Kind::InvalidBody, detail);
     if let Err(error) = serde_json::from_slice::<serde_json::Value>(body) {
-        return Err(invalid(format!("the body is not JSON: {error}")));
+        return Err(invalid(format!(
+            "the body is not JSON (it stops making sense at {})",
+            json_position(&error)
+        )));
     }
     let request: RegisterRequest = serde_json::from_slice(body).map_err(|_| {
         invalid(

@@ -246,10 +246,10 @@ fn canonical_query(value: Value) -> Result<Value, SearchError> {
     // A canonical query always has a status, so one that was unwrapped once
     // is never mistaken for a body again.
     if matches!(object.get("query"), Some(Value::Object(_))) {
-        if let Some(extra) = object.keys().find(|k| *k != "query" && *k != "sort") {
-            return Err(SearchError::InvalidQuery(format!(
-                "`{extra}` is not part of a search request"
-            )));
+        if object.keys().any(|k| k != "query" && k != "sort") {
+            return Err(SearchError::InvalidQuery(
+                "a key beside `query` is not part of a search request".into(),
+            ));
         }
         let Some(Value::Object(inner)) = object.remove("query") else {
             unreachable!("checked above");

@@ -11,7 +11,7 @@ use poe_trade_tracker_application::port::demand::ClientKey;
 
 use super::ApiState;
 use super::dto::{ViewItem, ViewKind, ViewsAccepted, ViewsRequest};
-use super::error::{ApiError, Kind, Problem};
+use super::error::{ApiError, Kind, Problem, json_position};
 use super::extract::parse_id;
 use super::service::Service;
 
@@ -97,7 +97,8 @@ fn parse(body: &[u8]) -> Result<Vec<Parsed>, ApiError> {
     let invalid = |detail: String| ApiError::new(Kind::InvalidBody, detail);
     let request: ViewsRequest = serde_json::from_slice(body).map_err(|error| {
         invalid(format!(
-            "send {{\"views\": [{{\"id\": …, \"client\": …, \"kind\": \"view\" or \"keepalive\"}}]}}: {error}"
+            "send {{\"views\": [{{\"id\": …, \"client\": …, \"kind\": \"view\" or \"keepalive\"}}]}}, and nothing else (the body stops making sense at {})",
+            json_position(&error)
         ))
     })?;
     if request.views.len() > MAX_VIEWS {

@@ -1,0 +1,5 @@
+POST /api/v1/views
+Authorization: Bearer fuzz-secret
+Content-Type: applscation/json
+
+{"views":[{"idFuzzSeller#000121100"},{"id":"01a72e212bfe18b4446a7c283853dfd2","kind":"keepalive"}]}
