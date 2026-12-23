@@ -18,7 +18,7 @@ use super::dto::{
     self, History, HistoryPoint, LatestItem, LatestMany, ResolutionName, SparkPoint, Unit,
 };
 use super::error::{ApiError, Problem};
-use super::extract::{P, Q, parse_id};
+use super::extract::{P, Params, Q, parse_id};
 use super::searches::find;
 
 const DAY: i64 = 86_400;
@@ -44,6 +44,10 @@ pub struct HistoryParams {
     /// The unit of the prices. Default `base`.
     #[serde(default)]
     unit: Unit,
+}
+
+impl Params for HistoryParams {
+    const NAMES: &'static str = "from, to, resolution, unit";
 }
 
 /// The price history of a search, bucketed.
@@ -176,6 +180,10 @@ pub struct LatestParams {
     /// The unit of the prices. Default `base`.
     #[serde(default)]
     unit: Unit,
+}
+
+impl Params for LatestParams {
+    const NAMES: &'static str = "ids, spark, unit";
 }
 
 /// The latest price of many searches, for a board or watch list.

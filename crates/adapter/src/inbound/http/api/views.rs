@@ -11,7 +11,7 @@ use poe_trade_tracker_application::port::demand::ClientKey;
 
 use super::ApiState;
 use super::dto::{ViewItem, ViewKind, ViewsAccepted, ViewsRequest};
-use super::error::{ApiError, Kind, Problem};
+use super::error::{ApiError, Kind, Problem, json_position};
 use super::extract::parse_id;
 use super::service::Service;
 
@@ -96,8 +96,15 @@ enum What {
 fn parse(body: &[u8]) -> Result<Vec<Parsed>, ApiError> {
     let invalid = |detail: String| ApiError::new(Kind::InvalidBody, detail);
     let request: ViewsRequest = serde_json::from_slice(body).map_err(|error| {
+        let what = match error.classify() {
+            serde_json::error::Category::Data => {
+                "an item takes only id, client and kind (view or keepalive), the batch only views, and every value must be text"
+            }
+            _ => "the body is not complete JSON",
+        };
         invalid(format!(
-            "send {{\"views\": [{{\"id\": …, \"client\": …, \"kind\": \"view\" or \"keepalive\"}}]}}: {error}"
+            "send {{\"views\": [{{\"id\": …, \"client\": …, \"kind\": \"view\" or \"keepalive\"}}]}}: {what} (at {})",
+            json_position(&error)
         ))
     })?;
     if request.views.len() > MAX_VIEWS {

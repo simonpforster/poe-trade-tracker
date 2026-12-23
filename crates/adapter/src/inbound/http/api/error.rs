@@ -183,6 +183,13 @@ impl ApiError {
     }
 }
 
+/// Where a JSON parser stopped. Its own message can quote the request (an unknown field's
+/// name, a value), and a problem body must not repeat what the caller sent.
+#[must_use]
+pub fn json_position(error: &serde_json::Error) -> String {
+    format!("line {}, column {}", error.line(), error.column())
+}
+
 impl From<SearchError> for ApiError {
     fn from(error: SearchError) -> Self {
         Self::new(Kind::of(&error), error.to_string())
