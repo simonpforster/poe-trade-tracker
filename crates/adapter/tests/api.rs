@@ -584,7 +584,7 @@ async fn answers_revalidate_with_their_etag() {
 
     let first = api.get(&path).await;
     let etag = first.header("etag").to_string();
-    assert!(etag.starts_with('"'));
+    assert!(etag.starts_with("W/\""));
     let revalidated = api
         .send(
             api.http
@@ -795,7 +795,7 @@ async fn only_closed_ranges_that_can_no_longer_change_are_immutable() {
     let old = api.get(&range(T0 - 8 * DAY)).await;
     assert_eq!(old.json()["points"][0]["outcome"], "no_rates");
     assert_eq!(old.header("cache-control"), immutable);
-    assert!(old.header("etag").starts_with('"'));
+    assert!(old.header("etag").starts_with("W/\""));
     // Closed, but a no_rates snapshot in it could still be filled.
     assert_eq!(
         api.get(&range(T0 - DAY)).await.header("cache-control"),

@@ -39,8 +39,10 @@ impl Cache {
     }
 }
 
+/// Weak: a response may be served gzip-compressed or not, and a strong tag would name two
+/// different byte sequences (RFC 9110 section 8.8.1).
 pub fn etag(body: &[u8]) -> String {
-    format!("\"{:016x}\"", fnv(body))
+    format!("W/\"{:016x}\"", fnv(body))
 }
 
 /// Weak comparison: `W/` on either side is ignored.
