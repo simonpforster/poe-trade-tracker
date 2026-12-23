@@ -124,7 +124,7 @@ Point the hostname at the VPS (a tunnel does this itself; otherwise proxy it wit
   - When: URI path *starts with* `/api/v1/` and request method *equals* `GET` (HEAD is fine too).
   - Then: *Eligible for cache*, **Edge TTL: use cache-control header if present, bypass cache if not**
     (the app sets `Cache-Control` on every cacheable response: `immutable` for closed ranges, 60 s and 300 s
-    with `stale-while-revalidate` for the rest), and *Browser TTL: respect origin*.
+    with `stale-while-revalidate` for the rest, and 15 s without it for `/api/v1/status`), and *Browser TTL: respect origin*.
   - Don't override the TTL: the app decides which responses are final.
 - **POSTs are never cached:** Cloudflare doesn't cache them, and the rule above is limited to GET, so
   `POST /api/v1/searches` (registration) always reaches the origin. Don't add a rule that matches POST.

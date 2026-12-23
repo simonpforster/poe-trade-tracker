@@ -872,6 +872,54 @@ async fn leagues_list_both_realms_with_their_state() {
 }
 
 #[tokio::test]
+async fn status_reports_an_idle_service_and_the_interactive_use_without_counting_views() {
+    let api = start(vec![Ok(three())]).await;
+    let first = api.get("/api/v1/status").await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.header("cache-control"), "public, max-age=15");
+    let idle = first.json();
+    // Jobs are off: no scheduler, nothing stretched, nothing queued or held.
+    assert_eq!(idle["scheduler"]["running"], false);
+    assert_eq!(idle["scheduler"]["stretch_factor"], 1.0);
+    assert!(idle["scheduler"]["observed_at"].is_null());
+    assert!(idle["budget"]["sustained_per_hour"].is_null());
+    assert!(idle["budget"]["scheduled"]["demand_per_hour"].is_null());
+    assert_eq!(idle["budget"]["interactive"]["used_last_hour"], 0);
+    assert!(
+        idle["budget"]["interactive"]["limit_per_hour"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(idle["queue"], json!({ "interactive": 0, "background": 0 }));
+    assert_eq!(idle["paused"], false);
+    assert!(idle["paused_until"].is_null());
+
+    let link = "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22type%22%3A%22Divine%20Orb%22%7D";
+    assert_eq!(
+        api.post(&json!({ "link": link }).to_string()).await.status,
+        StatusCode::CREATED
+    );
+    let used = api.get("/api/v1/status").await;
+    assert_eq!(used.json()["budget"]["interactive"]["used_last_hour"], 1);
+
+    let tag = used.header("etag").to_string();
+    let again = api
+        .send(
+            api.http
+                .get(format!("{}/api/v1/status", api.base))
+                .header("if-none-match", tag),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::NOT_MODIFIED);
+
+    assert!(
+        api.demand.views.lock().unwrap().is_empty(),
+        "status is not a view"
+    );
+}
+
+#[tokio::test]
 async fn clients_are_keyed_by_the_cdn_header_only_from_a_trusted_peer() {
     let trusted = start_with(vec![], |c| {
         c.client_ip_header = Some("CF-Connecting-IP".into());
@@ -997,7 +1045,7 @@ async fn every_operation_in_the_spec_is_served() {
             );
         }
     }
-    assert_eq!(operations, 7);
+    assert_eq!(operations, 8);
 }
 
 #[test]

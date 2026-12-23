@@ -400,6 +400,66 @@ pub struct LeagueList {
     pub leagues: Vec<League>,
 }
 
+/// Operational status: how the trade budget is spent and whether the trade client is held back.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Status {
+    pub scheduler: SchedulerStatus,
+    pub budget: BudgetStatus,
+    /// Requests waiting for the trade site (or running), per lane.
+    pub queue: QueueStatus,
+    /// The trade client is holding off searches: a rate limit, a restriction or a block on the
+    /// search policy. Holds on other trade endpoints (listings, league list) don't count.
+    pub paused: bool,
+    /// Unix seconds the hold ends; present only while `paused`.
+    pub paused_until: Option<i64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SchedulerStatus {
+    /// False when no scheduler is configured in this deployment: nothing refreshes by itself.
+    /// True does not prove its loop is alive; check `observed_at`.
+    pub running: bool,
+    /// How much every tier's interval is stretched because demand exceeds the public share;
+    /// 1 when it is not. Also 1 before the scheduler has priced a search. It is as old as
+    /// `observed_at`: it is not refreshed while nothing is due.
+    pub stretch_factor: f64,
+    /// Unix seconds of the slot the figures under `budget.scheduled` come from; absent until one has run.
+    pub observed_at: Option<i64>,
+}
+
+/// Searches an hour. Shares: interactive at most 10 percent, public scheduled 75, the rest headroom (ADR 0003).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BudgetStatus {
+    /// What the trade site's limits sustain with the safety margin kept free; absent until a response has shown them.
+    pub sustained_per_hour: Option<f64>,
+    pub interactive: InteractiveBudget,
+    pub scheduled: ScheduledBudget,
+}
+
+/// First snapshots of new searches, taken at once.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct InteractiveBudget {
+    pub limit_per_hour: u32,
+    /// Taken in the last hour.
+    pub used_last_hour: u32,
+}
+
+/// Refreshes of public searches by tier.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ScheduledBudget {
+    /// What the public share allows an hour; absent while `sustained_per_hour` is, since the
+    /// scheduler then paces at an assumed rate.
+    pub share_per_hour: Option<f64>,
+    /// What the active searches ask for at their tiers, before any stretch; compare with `share_per_hour`.
+    pub demand_per_hour: Option<f64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct QueueStatus {
+    pub interactive: usize,
+    pub background: usize,
+}
+
 /// Register by a trade site link.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]

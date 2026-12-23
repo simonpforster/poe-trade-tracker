@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 use poe_trade_tracker_application::port::budget::TradeBudget;
 use poe_trade_tracker_application::port::league_source::TradeLeagues;
+use poe_trade_tracker_application::port::status::{TradeState, TradeStatus};
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority, TradeSearch,
 };
@@ -63,6 +64,10 @@ pub trait Upstream: Send + Sync + 'static {
     fn limit_state(&self) -> Option<LimitState>;
     /// Searches an hour the site's limits sustain, once the margin is kept free.
     fn sustained_searches_per_hour(&self) -> Option<f64> {
+        None
+    }
+    /// How much longer the limiter holds searches for a 429, restriction or block.
+    fn paused_for(&self) -> Option<Duration> {
         None
     }
 }
@@ -486,6 +491,30 @@ impl<U: Upstream> TradeLeagues for QueuedTradeSearch<U> {
 impl<U: Upstream> TradeBudget for QueuedTradeSearch<U> {
     fn sustained_searches_per_hour(&self) -> Option<f64> {
         Self::sustained_searches_per_hour(self)
+    }
+}
+
+impl<U: Upstream> TradeStatus for QueuedTradeSearch<U> {
+    fn trade_status(&self) -> TradeState {
+        let (queued_interactive, queued_background, held) = {
+            let state = self.shared.state();
+            let in_lane = |lane| state.pending.values().filter(|p| p.lane == lane).count();
+            let held = state
+                .paused_until
+                .map(|until| until.saturating_duration_since(Instant::now()));
+            (in_lane(Lane::Interactive), in_lane(Lane::Background), held)
+        };
+        let paused_for = [held, self.shared.upstream.paused_for()]
+            .into_iter()
+            .flatten()
+            .filter(|left| !left.is_zero())
+            .max();
+        TradeState {
+            sustained_per_hour: self.sustained_searches_per_hour(),
+            queued_interactive,
+            queued_background,
+            paused_for,
+        }
     }
 }
 

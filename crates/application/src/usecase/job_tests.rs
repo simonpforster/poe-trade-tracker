@@ -20,12 +20,14 @@ use crate::port::clock::Clock;
 use crate::port::demand::{ClientKey, DemandRecorder};
 use crate::port::search_repo::{DueSearch, SearchId};
 use crate::port::snapshot_repo::{SnapshotId, StoredListing, UnpricedSnapshot};
+use crate::port::status::TradeState;
 use crate::port::trade_search::{TradeError, TradePriority};
 use crate::testing::{
-    FixedBudget, FixedClock, MemLeagues, MemSearches, MemSnapshots, RecordingPricing, StubLeagues,
-    StubRateSource,
+    FixedBudget, FixedClock, FixedTradeStatus, MemLeagues, MemSearches, MemSnapshots,
+    RecordingPricing, StubLeagues, StubRateSource,
 };
 use crate::usecase::pricing::PricingError;
+use crate::usecase::status::{ReadStatus, SchedulerReport, StatusService};
 
 const NOW: i64 = 1_800_000_000;
 
@@ -141,6 +143,36 @@ async fn stretches_every_interval_when_demand_exceeds_the_budget() {
     r.scheduler.step().await;
     let interval = r.pricing.calls.lock().unwrap()[0].1;
     assert!((2_400..=2_401).contains(&interval), "{interval}");
+}
+
+#[tokio::test]
+async fn publishes_the_stretch_it_priced_with() {
+    let clock = Arc::new(FixedClock::at(NOW));
+    let searches = Arc::new(MemSearches::default());
+    let report = Arc::new(SchedulerReport::default());
+    let scheduler = Scheduler::new(
+        searches.clone(),
+        Arc::new(RecordingPricing::new(searches.clone(), clock.clone())),
+        Arc::new(FixedBudget::of(8.0)),
+        clock,
+    )
+    .with_report(report.clone());
+    for n in 1..=4 {
+        searches.add(search(n, 50));
+    }
+    scheduler.step().await;
+    let status = StatusService::new(
+        Arc::new(FixedTradeStatus(TradeState::default())),
+        report,
+        Arc::new(FixedClock::at(NOW)),
+    )
+    .status();
+    let seen = status.scheduler.observed.unwrap();
+    assert!(status.scheduler.running);
+    assert!((seen.demand_per_hour - 16.0).abs() < 1e-9);
+    assert!((seen.share_per_hour - 6.0).abs() < 1e-9);
+    assert!((seen.stretch_factor - 16.0 / 6.0).abs() < 1e-9);
+    assert_eq!(seen.at, NOW);
 }
 
 #[tokio::test]

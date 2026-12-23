@@ -31,6 +31,7 @@ use crate::port::snapshot_repo::{
     FilledSnapshot, LatestSnapshot, SearchUpdate, SnapshotId, SnapshotRepository, SnapshotToStore,
     StoredListing, UnpricedSnapshot,
 };
+use crate::port::status::{TradeState, TradeStatus};
 use crate::port::trade_search::{
     SearchListings, TradeError, TradeListing, TradePriority, TradeSearch,
 };
@@ -237,6 +238,15 @@ impl FixedBudget {
 impl TradeBudget for FixedBudget {
     fn sustained_searches_per_hour(&self) -> Option<f64> {
         *lock(&self.0)
+    }
+}
+
+/// A trade client that reports what it is given.
+pub struct FixedTradeStatus(pub TradeState);
+
+impl TradeStatus for FixedTradeStatus {
+    fn trade_status(&self) -> TradeState {
+        self.0
     }
 }
 

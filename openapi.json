@@ -1,6 +1,30 @@
 {
   "components": {
     "schemas": {
+      "BudgetStatus": {
+        "description": "Searches an hour. Shares: interactive at most 10 percent, public scheduled 75, the rest headroom (ADR 0003).",
+        "properties": {
+          "interactive": {
+            "$ref": "#/components/schemas/InteractiveBudget"
+          },
+          "scheduled": {
+            "$ref": "#/components/schemas/ScheduledBudget"
+          },
+          "sustained_per_hour": {
+            "description": "What the trade site's limits sustain with the safety margin kept free; absent until a response has shown them.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "interactive",
+          "scheduled"
+        ],
+        "type": "object"
+      },
       "History": {
         "properties": {
           "currency": {
@@ -90,6 +114,27 @@
           "t",
           "total",
           "outcome"
+        ],
+        "type": "object"
+      },
+      "InteractiveBudget": {
+        "description": "First snapshots of new searches, taken at once.",
+        "properties": {
+          "limit_per_hour": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "used_last_hour": {
+            "description": "Taken in the last hour.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "limit_per_hour",
+          "used_last_hour"
         ],
         "type": "object"
       },
@@ -383,6 +428,23 @@
         ],
         "type": "object"
       },
+      "QueueStatus": {
+        "properties": {
+          "background": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "interactive": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "interactive",
+          "background"
+        ],
+        "type": "object"
+      },
       "RealmName": {
         "enum": [
           "poe1",
@@ -447,6 +509,54 @@
           "1d"
         ],
         "type": "string"
+      },
+      "ScheduledBudget": {
+        "description": "Refreshes of public searches by tier.",
+        "properties": {
+          "demand_per_hour": {
+            "description": "What the active searches ask for at their tiers, before any stretch; compare with `share_per_hour`.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "share_per_hour": {
+            "description": "What the public share allows an hour; absent while `sustained_per_hour` is, since the\nscheduler then paces at an assumed rate.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SchedulerStatus": {
+        "properties": {
+          "observed_at": {
+            "description": "Unix seconds of the slot the figures under `budget.scheduled` come from; absent until one has run.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "running": {
+            "description": "False when no scheduler is configured in this deployment: nothing refreshes by itself.\nTrue does not prove its loop is alive; check `observed_at`.",
+            "type": "boolean"
+          },
+          "stretch_factor": {
+            "description": "How much every tier's interval is stretched because demand exceeds the public share;\n1 when it is not. Also 1 before the scheduler has priced a search. It is as old as\n`observed_at`: it is not refreshed while nothing is due.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "running",
+          "stretch_factor"
+        ],
+        "type": "object"
       },
       "Search": {
         "description": "A tracked search. Its `id` is the first 16 bytes of its hash, in lowercase hex.",
@@ -571,6 +681,40 @@
         ],
         "type": "string"
       },
+      "Status": {
+        "description": "Operational status: how the trade budget is spent and whether the trade client is held back.",
+        "properties": {
+          "budget": {
+            "$ref": "#/components/schemas/BudgetStatus"
+          },
+          "paused": {
+            "description": "The trade client is holding off searches: a rate limit, a restriction or a block on the\nsearch policy. Holds on other trade endpoints (listings, league list) don't count.",
+            "type": "boolean"
+          },
+          "paused_until": {
+            "description": "Unix seconds the hold ends; present only while `paused`.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "queue": {
+            "$ref": "#/components/schemas/QueueStatus",
+            "description": "Requests waiting for the trade site (or running), per lane."
+          },
+          "scheduler": {
+            "$ref": "#/components/schemas/SchedulerStatus"
+          }
+        },
+        "required": [
+          "scheduler",
+          "budget",
+          "queue",
+          "paused"
+        ],
+        "type": "object"
+      },
       "Tier": {
         "description": "How often a search is refreshed.",
         "enum": [
@@ -593,12 +737,12 @@
     }
   },
   "info": {
-    "description": "Price history of Path of Exile (PoE1 and PoE2) trade searches. Public and read-only except registration. Seller names never appear.\n\nEvery JSON read of data carries an ETag and answers If-None-Match with 304. Closed history ranges are `immutable`; other reads are cached for a minute (leagues for five). Errors are RFC 9457 problem JSON (`application/problem+json`) whose `type` is stable: switch on it.",
+    "description": "Price history of Path of Exile (PoE1 and PoE2) trade searches. Public and read-only except registration. Seller names never appear.\n\nEvery JSON read of data carries an ETag and answers If-None-Match with 304. Closed history ranges are `immutable`; other reads are cached for a minute (leagues for five, status for fifteen seconds, never stale). Errors are RFC 9457 problem JSON (`application/problem+json`) whose `type` is stable: switch on it.",
     "license": {
       "name": ""
     },
     "title": "poe-trade-tracker",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -1360,6 +1504,65 @@
           "searches"
         ]
       }
+    },
+    "/api/v1/status": {
+      "get": {
+        "description": "Not a view of anything: it never feeds demand.",
+        "operationId": "get_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            },
+            "description": "The current status.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Fifteen seconds, never served stale.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "A hash of the body; send it back as If-None-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: If-None-Match matched the ETag. No body."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Over the request rate limit of the CDN in front of the service, which sets Retry-After."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The response could not be written."
+          }
+        },
+        "summary": "Budget use, trade queue depth, the tier stretch factor and whether the trade client is held back.",
+        "tags": [
+          "status"
+        ]
+      }
     }
   },
   "tags": [
@@ -1370,6 +1573,10 @@
     {
       "description": "Leagues and the searches in them.",
       "name": "leagues"
+    },
+    {
+      "description": "How the trade budget is spent and whether the service is held back.",
+      "name": "status"
     }
   ]
 }

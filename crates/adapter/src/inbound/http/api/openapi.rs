@@ -5,12 +5,12 @@ use axum::response::{IntoResponse, Response};
 use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as Spec;
 
-use super::{dto, error, history, leagues, searches};
+use super::{dto, error, history, leagues, searches, status};
 
 /// The API contract version, bumped by hand when the contract changes: minor for an
 /// additive change, major for a breaking one (which also needs a new path prefix).
 /// Not the crate version: release PRs would otherwise fail the drift check.
-pub const API_VERSION: &str = "1.0.0";
+pub const API_VERSION: &str = "1.1.0";
 
 #[derive(OpenApi)]
 #[openapi(
@@ -19,7 +19,7 @@ pub const API_VERSION: &str = "1.0.0";
         description = "Price history of Path of Exile (PoE1 and PoE2) trade searches. \
 Public and read-only except registration. Seller names never appear.\n\n\
 Every JSON read of data carries an ETag and answers If-None-Match with 304. Closed history ranges are \
-`immutable`; other reads are cached for a minute (leagues for five). Errors are RFC 9457 problem JSON \
+`immutable`; other reads are cached for a minute (leagues for five, status for fifteen seconds, never stale). Errors are RFC 9457 problem JSON \
 (`application/problem+json`) whose `type` is stable: switch on it.",
     ),
     paths(
@@ -30,6 +30,7 @@ Every JSON read of data carries an ETag and answers If-None-Match with 304. Clos
         history::latest,
         leagues::list,
         leagues::browse,
+        status::get,
     ),
     components(schemas(
         dto::Search,
@@ -44,6 +45,12 @@ Every JSON read of data carries an ETag and answers If-None-Match with 304. Clos
         dto::SearchPage,
         dto::LeagueList,
         dto::League,
+        dto::Status,
+        dto::SchedulerStatus,
+        dto::BudgetStatus,
+        dto::InteractiveBudget,
+        dto::ScheduledBudget,
+        dto::QueueStatus,
         dto::RegisterRequest,
         dto::RegisterByLink,
         dto::RegisterByQuery,
@@ -52,6 +59,7 @@ Every JSON read of data carries an ETag and answers If-None-Match with 304. Clos
     tags(
         (name = "searches", description = "Register searches and read their prices."),
         (name = "leagues", description = "Leagues and the searches in them."),
+        (name = "status", description = "How the trade budget is spent and whether the service is held back."),
     )
 )]
 struct ApiDoc;

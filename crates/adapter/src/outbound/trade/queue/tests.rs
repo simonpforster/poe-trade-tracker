@@ -591,3 +591,25 @@ async fn the_league_list_goes_through_the_queue_behind_interactive_requests() {
         .collect();
     assert_eq!(order, ["first", "urgent", "leagues poe1"]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_status_counts_each_lane_and_reports_a_pause() {
+    let limited = Err(TradeError::RateLimited {
+        retry_after_secs: 30,
+    });
+    let script = Arc::new(Script::new(Duration::ZERO, vec![limited]));
+    let queue = queue(&script, 10);
+    assert_eq!(queue.trade_status(), TradeState::default());
+    let first = ask(&queue, "a").await;
+    let second = ask_as(&queue, "b", TradePriority::Background).await;
+    let during = queue.trade_status();
+    assert_eq!(
+        (during.queued_interactive, during.queued_background),
+        (1, 1)
+    );
+    let held = during.paused_for.expect("held after the 429");
+    assert!(held >= secs(30) && held <= secs(38), "{held:?}");
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert_eq!(queue.trade_status(), TradeState::default());
+}

@@ -12,6 +12,8 @@ use crate::inbound::http::chart::fnv;
 pub enum Cache {
     /// A closed range that can no longer change.
     Immutable,
+    /// Live figures: seconds, and never served stale, so a CDN holds one at most that long.
+    Brief,
     /// Recent data: a minute, then served stale while it is fetched again.
     Short,
     /// Leagues change rarely.
@@ -25,6 +27,7 @@ impl Cache {
     pub fn header(self) -> &'static str {
         match self {
             Self::Immutable => "public, max-age=31536000, immutable",
+            Self::Brief => "public, max-age=15",
             Self::Short => "public, max-age=60, stale-while-revalidate=60",
             Self::Medium => "public, max-age=300, stale-while-revalidate=300",
             Self::Never => "no-store",
