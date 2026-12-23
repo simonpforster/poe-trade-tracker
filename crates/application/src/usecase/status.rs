@@ -23,8 +23,8 @@ pub struct Observed {
 }
 
 /// The oldest an observation may be and still count as the schedule's state, at least
-/// this many seconds (and three slots, when slots are slower than that).
-const MIN_FRESH_S: i64 = 300;
+/// this many seconds (and two slots, when slots are slower than that).
+const MIN_FRESH_S: i64 = 120;
 /// A search overdue by more than this many slots means the schedule is behind.
 const BEHIND_AFTER_SLOTS: i64 = 2;
 
@@ -44,7 +44,7 @@ impl Observed {
     #[must_use]
     pub fn has_slack(&self, now: i64) -> bool {
         let slot = self.slot_s();
-        now.saturating_sub(self.at) <= MIN_FRESH_S.max(slot.saturating_mul(3))
+        now.saturating_sub(self.at) <= MIN_FRESH_S.max(slot.saturating_mul(2))
             && self.stretch_factor <= 1.0
             && self.overdue_s <= slot.saturating_mul(BEHIND_AFTER_SLOTS)
     }
@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn a_stale_observation_has_none() {
         let s = state(true, Some(observed(1.0, 0, 1_000)));
-        assert!(s.has_slack(1_300));
-        assert!(!s.has_slack(1_301));
+        assert!(s.has_slack(1_120));
+        assert!(!s.has_slack(1_121));
     }
 }

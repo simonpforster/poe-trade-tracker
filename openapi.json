@@ -121,7 +121,7 @@
         "description": "First snapshots of new searches, taken at once.",
         "properties": {
           "adaptive": {
-            "description": "Whether the lane is adaptive now (the schedule has slack, so the ceiling applies) or capped.",
+            "description": "Whether the schedule has slack now, so the ceiling applies instead of the cap. It does not mean room is left: at the ceiling, snapshots still wait.",
             "type": "boolean"
           },
           "burst_limit_per_hour": {
@@ -1173,7 +1173,7 @@
     },
     "/api/v1/searches": {
       "post": {
-        "description": "A search that is already tracked answers 200 and counts against no limit; if it is dormant,\nthe registration wakes it (as a view would, so anonymous callers stay under the wake limits).\nA new one answers 201 and, within the interactive share of the trade budget, is priced before\nthe answer, so `latest` is filled; otherwise it is `pending` and its first snapshot comes with\nthe schedule.\n\nWith a service token the registration is exempt from every registration and wake limit\n(only the interactive cap for an immediate first snapshot still applies), and `client` may\nname the user it is a view for. A token that is not known is a 401, never anonymous.",
+        "description": "A search that is already tracked answers 200 and counts against no limit; if it is dormant,\nthe registration wakes it (as a view would, so anonymous callers stay under the wake limits).\nA new one answers 201 and, within the interactive share of the trade budget, is priced before\nthe answer, so `latest` is filled; otherwise it is `pending` and its first snapshot comes with\nthe schedule.\n\nWith a service token the registration is exempt from every registration and wake limit\n(only the interactive limit for an immediate first snapshot still applies: the cap, or a higher ceiling while the schedule has slack), and `client` may\nname the user it is a view for. A token that is not known is a 401, never anonymous.",
         "operationId": "register_search",
         "requestBody": {
           "content": {

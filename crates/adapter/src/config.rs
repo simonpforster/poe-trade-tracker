@@ -32,7 +32,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("REGISTER_PER_IP_DAY", "25"),
     ("REGISTER_GLOBAL_HOUR", "200"),
     ("INTERACTIVE_PER_HOUR", "9"),
-    ("INTERACTIVE_BURST_PER_HOUR", "20"),
+    ("INTERACTIVE_BURST_PER_HOUR", "14"),
     ("SERVICE_TOKENS", ""),
 ];
 
@@ -805,7 +805,7 @@ mod tests {
         let defaults = AppConfig::default().api;
         assert_eq!(defaults.client_ip_header, None);
         assert_eq!(defaults.interactive_per_hour, 9);
-        assert_eq!(defaults.interactive_burst_per_hour, 20);
+        assert_eq!(defaults.interactive_burst_per_hour, 14);
     }
 
     #[test]

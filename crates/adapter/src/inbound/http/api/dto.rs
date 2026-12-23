@@ -443,7 +443,7 @@ pub struct InteractiveBudget {
     pub limit_per_hour: u32,
     /// The ceiling an hour while the schedule has slack; never below `limit_per_hour`.
     pub burst_limit_per_hour: u32,
-    /// Whether the lane is adaptive now (the schedule has slack, so the ceiling applies) or capped.
+    /// Whether the schedule has slack now, so the ceiling applies instead of the cap. It does not mean room is left: at the ceiling, snapshots still wait.
     pub adaptive: bool,
     /// Taken in the last hour.
     pub used_last_hour: u32,

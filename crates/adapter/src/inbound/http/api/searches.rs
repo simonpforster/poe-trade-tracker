@@ -60,7 +60,7 @@ pub struct UnitParam {
 /// the schedule.
 ///
 /// With a service token the registration is exempt from every registration and wake limit
-/// (only the interactive cap for an immediate first snapshot still applies), and `client` may
+/// (only the interactive limit for an immediate first snapshot still applies: the cap, or a higher ceiling while the schedule has slack), and `client` may
 /// name the user it is a view for. A token that is not known is a 401, never anonymous.
 #[utoipa::path(
     post,
@@ -131,9 +131,9 @@ impl From<RepoError> for RegisterError {
 
 /// Register `search` for `client`, the one way in for the API and the pages: a tracked
 /// search is returned as it is (not counted against any limit, but a dormant one is woken); a
-/// new one is stored and, within the interactive share of the trade budget, priced before
+/// new one is stored and, within the interactive lane (a fixed cap, or a higher ceiling while the schedule has slack), priced before
 /// returning. The flag is whether it is new. A `service` call (a verified token) skips the
-/// registration and wake limits; the interactive cap stays.
+/// registration and wake limits; the interactive limit stays.
 ///
 /// # Errors
 ///
