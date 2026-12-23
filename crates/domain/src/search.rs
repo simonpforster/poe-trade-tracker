@@ -255,7 +255,7 @@ fn canonical_query(value: Value) -> Result<Value, SearchError> {
     if matches!(object.get("query"), Some(Value::Object(_))) {
         if object.keys().any(|k| k != "query" && k != "sort") {
             return Err(SearchError::InvalidQuery(
-                "a key beside `query` is not part of a search request".into(),
+                "only `query` and `sort` are allowed beside `query` in a search request".into(),
             ));
         }
         let Some(Value::Object(inner)) = object.remove("query") else {

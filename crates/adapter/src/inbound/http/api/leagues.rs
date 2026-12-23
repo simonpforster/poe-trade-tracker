@@ -14,7 +14,7 @@ use super::ApiState;
 use super::cache::{self, Cache};
 use super::dto::{self, LeagueList, RealmName, SearchPage, Unit};
 use super::error::{ApiError, Kind, Problem};
-use super::extract::{P, Q};
+use super::extract::{P, Params, Q};
 
 const DEFAULT_PAGE: u32 = 50;
 
@@ -23,6 +23,10 @@ const DEFAULT_PAGE: u32 = 50;
 pub struct LeaguesParams {
     /// Only this realm's leagues.
     realm: Option<RealmName>,
+}
+
+impl Params for LeaguesParams {
+    const NAMES: &'static str = "realm";
 }
 
 /// The leagues of both realms, oldest first.
@@ -85,6 +89,10 @@ pub struct BrowseParams {
     /// The unit of the prices. Default `base`.
     #[serde(default)]
     unit: Unit,
+}
+
+impl Params for BrowseParams {
+    const NAMES: &'static str = "sort, cursor, limit, unit";
 }
 
 /// The searches of one league, a page at a time.

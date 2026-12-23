@@ -9,21 +9,29 @@ use poe_trade_tracker_domain::search::PUBLIC_ID_BYTES;
 use super::error::{ApiError, Kind};
 
 // The rejections' own text quotes the values that were sent; a problem body must not.
-const QUERY_PROBLEM: &str =
-    "a query parameter is not valid or has a value of the wrong kind; see /api/v1/docs";
-const PATH_PROBLEM: &str = "a path parameter is not valid; see /api/v1/docs";
+const PATH_PROBLEM: &str = "a path segment is not valid: a search id is 32 lowercase hex characters, a realm is poe1 or poe2; see /api/v1/docs";
+
+/// The query parameters an endpoint takes, for the message when one is wrong.
+pub trait Params {
+    const NAMES: &'static str;
+}
 
 /// A query string deserialised into `T`.
 pub struct Q<T>(pub T);
 
-impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for Q<T> {
+impl<T: DeserializeOwned + Params, S: Send + Sync> FromRequestParts<S> for Q<T> {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         Query::<T>::from_request_parts(parts, state)
             .await
             .map(|Query(value)| Self(value))
-            .map_err(|_| ApiError::param(QUERY_PROBLEM))
+            .map_err(|_| {
+                ApiError::param(format!(
+                    "a query parameter is not valid or has a value of the wrong kind; this endpoint takes {}; see /api/v1/docs",
+                    T::NAMES
+                ))
+            })
     }
 }
 

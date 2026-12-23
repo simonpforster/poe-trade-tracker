@@ -98,7 +98,7 @@ fn parse(body: &[u8]) -> Result<Vec<Parsed>, ApiError> {
     let request: ViewsRequest = serde_json::from_slice(body).map_err(|error| {
         let what = match error.classify() {
             serde_json::error::Category::Data => {
-                "an item or the batch has a missing or unknown field, or a value of the wrong kind"
+                "an item takes only id, client and kind (view or keepalive), the batch only views, and every value must be text"
             }
             _ => "the body is not complete JSON",
         };

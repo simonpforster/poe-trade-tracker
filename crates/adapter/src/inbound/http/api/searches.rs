@@ -21,7 +21,7 @@ use super::cache::{self, Cache};
 use super::client::Client;
 use super::dto::{self, ListingEntry, ListingList, RegisterRequest, Unit};
 use super::error::{ApiError, Kind, Problem, json_position};
-use super::extract::{P, Q, parse_id};
+use super::extract::{P, Params, Q, parse_id};
 use super::service::{MaybeService, ServiceName};
 
 /// A new search is refreshed hourly until demand sets its tier (ADR 0003).
@@ -37,6 +37,10 @@ pub struct SearchParams {
     include: Option<Include>,
 }
 
+impl Params for SearchParams {
+    const NAMES: &'static str = "unit, include";
+}
+
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Include {
@@ -49,6 +53,10 @@ pub struct UnitParam {
     /// The unit of the prices.
     #[serde(default)]
     unit: Unit,
+}
+
+impl Params for UnitParam {
+    const NAMES: &'static str = "unit";
 }
 
 /// Register a search from a link or a query. Idempotent.
