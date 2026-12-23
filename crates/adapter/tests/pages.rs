@@ -217,7 +217,7 @@ async fn the_home_page_links_leagues_that_exist() {
 }
 
 #[tokio::test]
-async fn the_script_is_served() {
+async fn the_script_is_served_and_the_demo_is_gone() {
     let site = site().await;
     let (status, headers, body) = site.get("/static/app.js").await;
     assert_eq!(status, 200);
@@ -229,6 +229,7 @@ async fn the_script_is_served() {
     );
     assert!(body.contains("localStorage"));
     assert!(body.len() < 10_000, "{} bytes", body.len());
+    assert_eq!(site.get("/charts/demo").await.0, 404);
 }
 
 #[tokio::test]
