@@ -5,6 +5,7 @@ pub mod outbound;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use sqlx::SqlitePool;
@@ -27,7 +28,6 @@ use outbound::trade::{PoeTradeClient, QueuedTradeSearch};
 use poe_trade_tracker_application::port::clock::{Clock, SystemClock};
 use poe_trade_tracker_application::port::demand::DemandRecorder;
 use poe_trade_tracker_application::port::league_repo::LeagueRepository;
-use poe_trade_tracker_application::port::league_source::{CurrentLeagues, TradeLeagues};
 use poe_trade_tracker_application::port::rate_source::{RateError, RateSource};
 use poe_trade_tracker_application::port::search_repo::SearchRepository;
 use poe_trade_tracker_application::port::snapshot_repo::SnapshotRepository;
@@ -56,7 +56,7 @@ pub async fn connect_database(path: impl AsRef<Path>) -> Result<SqlitePool, sqlx
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
         // Fails a health check in seconds, not sqlx's default 30.
-        .acquire_timeout(std::time::Duration::from_secs(5))
+        .acquire_timeout(Duration::from_secs(5))
         .connect_with(options)
         .await?;
 
@@ -155,14 +155,13 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
     let searches = Arc::new(SqliteSearchRepository::new(pool.clone()));
     let snapshots = Arc::new(SqliteSnapshotRepository::new(pool.clone()));
     let leagues = Arc::new(SqliteLeagueRepository::new(pool.clone()));
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let pricing = Arc::new(PricingService::new(
         trade.clone(),
         cache.clone(),
         snapshots.clone(),
-        Arc::new(SystemClock),
+        clock.clone(),
     ));
-
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let demand = Arc::new(DemandCounter::new(clock.clone()));
     let jobs = spawn_jobs(
         config,
@@ -223,6 +222,10 @@ struct Services {
     clock: Arc<dyn Clock>,
 }
 
+fn seconds(d: Duration) -> i64 {
+    i64::try_from(d.as_secs()).unwrap_or(i64::MAX)
+}
+
 /// Start the jobs the configuration enables; they stop when `stop` is dropped.
 fn spawn_jobs(config: &AppConfig, s: &Services, stop: &watch::Sender<()>) -> Vec<JoinHandle<()>> {
     let jobs = &config.jobs;
@@ -258,9 +261,9 @@ fn spawn_jobs(config: &AppConfig, s: &Services, stop: &watch::Sender<()>) -> Vec
             s.rates.clone(),
             s.clock.clone(),
             FillConfig {
-                deadline_s: i64::try_from(job.deadline.as_secs()).unwrap_or(i64::MAX),
+                deadline_s: seconds(job.deadline),
                 batch: job.batch,
-                retry_after_s: i64::try_from(job.retry.as_secs()).unwrap_or(i64::MAX),
+                retry_after_s: seconds(job.retry),
             },
         ));
         handles.push(background::supervise(
@@ -270,14 +273,12 @@ fn spawn_jobs(config: &AppConfig, s: &Services, stop: &watch::Sender<()>) -> Vec
         ));
     }
     if let Some(job) = jobs.league_sync {
-        let trade: Arc<dyn TradeLeagues> = s.trade.clone();
-        let scout: Arc<dyn CurrentLeagues> = s.scout.clone();
         let sync = Arc::new(LeagueSync::new(
-            trade,
-            scout,
+            s.trade.clone(),
+            s.scout.clone(),
             s.leagues.clone(),
             s.clock.clone(),
-            i64::try_from(job.end_after.as_secs()).unwrap_or(i64::MAX),
+            seconds(job.end_after),
         ));
         handles.push(background::supervise(
             "league sync",
