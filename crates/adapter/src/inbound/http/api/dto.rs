@@ -427,7 +427,7 @@ pub struct SchedulerStatus {
     pub observed_at: Option<i64>,
 }
 
-/// Searches an hour. Shares: interactive a fixed cap of 10 percent (more while the schedule has slack), public scheduled 75, the rest headroom (ADR 0003).
+/// Searches an hour. Shares: interactive the fixed cap `INTERACTIVE_PER_HOUR` (more while the schedule has slack), public scheduled 75, the rest headroom (ADR 0003).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BudgetStatus {
     /// What the trade site's limits sustain with the safety margin kept free; absent until a response has shown them.

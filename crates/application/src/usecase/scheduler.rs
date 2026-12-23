@@ -15,7 +15,7 @@ use crate::usecase::pricing::{PriceSearch, PricingError};
 use crate::usecase::status::{Observed, SchedulerReport};
 
 /// Share of the sustained search budget the scheduled refreshes may use. The rest is
-/// the interactive lane (a fixed cap of 10 percent, more while the schedule has slack) and
+/// the interactive lane (the fixed cap `INTERACTIVE_PER_HOUR`, more while the schedule has slack) and
 /// headroom (15), ADR 0003.
 pub const SCHEDULED_SHARE: f64 = 0.75;
 /// Share kept free for retries, the league list and a second page; the interactive lane never uses it.
@@ -32,6 +32,8 @@ const PAGE: u32 = 16;
 const MAX_EMPTY_PAGES: u32 = 3;
 const BACKOFF_BASE_S: u64 = 60;
 const BACKOFF_MAX_S: u64 = 3_600;
+/// An idle schedule reads its scores again on every this many slots.
+const IDLE_REREAD_EVERY: u64 = 10;
 const MAX_TRACKED_FAILURES: usize = 10_000;
 
 /// How often a search is refreshed, from its demand score.
@@ -151,6 +153,8 @@ pub struct Scheduler {
     /// The last stretch factor logged, as bits, so a change is logged once.
     stretch_logged: AtomicU64,
     report: Arc<SchedulerReport>,
+    /// Idle slots seen, to read the scores on every tenth.
+    idle_slots: AtomicU64,
 }
 
 impl Scheduler {
@@ -169,6 +173,7 @@ impl Scheduler {
             failures: Mutex::new(HashMap::new()),
             stretch_logged: AtomicU64::new(1.0_f64.to_bits()),
             report: Arc::default(),
+            idle_slots: AtomicU64::new(0),
         }
     }
 
@@ -232,9 +237,14 @@ impl Scheduler {
     }
 
     /// Publish an idle slot: the last figures with nothing overdue, so an idle schedule
-    /// doesn't read every score each slot. The first one reads them.
+    /// reads the scores only on every tenth slot (and the first).
     async fn observe_idle(&self) -> Result<(), RepoError> {
-        let Some(last) = self.report.latest() else {
+        let idle = self.idle_slots.fetch_add(1, Ordering::Relaxed);
+        let last = self
+            .report
+            .latest()
+            .filter(|_| !idle.is_multiple_of(IDLE_REREAD_EVERY));
+        let Some(last) = last else {
             self.observe(0, false).await?;
             return Ok(());
         };

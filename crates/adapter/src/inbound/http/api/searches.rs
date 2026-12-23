@@ -211,12 +211,9 @@ pub async fn register_search(
                 }
             }
             Ok(Err(error)) => {
-                // Refused before it reached the site: not a send, so not a use of the lane.
-                // A timeout below may still be sent later, so it keeps its place.
-                if matches!(
-                    error,
-                    PricingError::Trade(TradeError::QueueFull | TradeError::RateLimited { .. })
-                ) {
+                // Only a full queue is known never to have reached the site: a rate limit may
+                // be a 429 it saw, and a timeout below may still be sent later.
+                if matches!(error, PricingError::Trade(TradeError::QueueFull)) {
                     state.limits.refund_interactive(now);
                 }
                 tracing::warn!(%error, "first snapshot failed; the search stays pending");
