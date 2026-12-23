@@ -9,6 +9,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
+use poe_trade_tracker_application::port::trade_search::TradeError;
 use poe_trade_tracker_application::usecase::demand::DemandFlush;
 use poe_trade_tracker_application::usecase::fill::NoRatesFill;
 use poe_trade_tracker_application::usecase::items::ItemSync;
@@ -161,9 +162,12 @@ pub async fn run_item_types_sync(
             }
             Err(error) => {
                 failures = failures.saturating_add(1);
-                let backoff = ITEMS_RETRY_FIRST
+                let mut backoff = ITEMS_RETRY_FIRST
                     .saturating_mul(1_u32 << (failures - 1).min(16))
                     .min(ITEMS_RETRY_MAX);
+                if let TradeError::RateLimited { retry_after_secs } = error {
+                    backoff = backoff.max(Duration::from_secs(retry_after_secs));
+                }
                 tracing::warn!(realm = realm.as_str(), %error, failures, retry_in_s = backoff.as_secs(), "item names fetch failed; keeping the last copy");
                 backoff.min(period)
             }

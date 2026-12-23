@@ -92,40 +92,40 @@ pub struct Page {
 }
 
 /// The answers built so far, per realm and category, for the list they were built from:
-/// a new fetch replaces the lot, and nothing is serialised twice for one fetch. At most a
-/// page per category and one for all of them.
+/// a newer fetch replaces the lot, and nothing is serialised twice for one fetch (bar two
+/// requests racing for the same page). At most a page per category and one for all of them.
 #[derive(Default)]
 pub struct Rendered {
     realms: Mutex<HashMap<Realm, Built>>,
 }
 
 struct Built {
+    fetched_at: i64,
     list: Arc<ItemList>,
     pages: HashMap<Option<String>, Arc<Page>>,
 }
 
 impl Rendered {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Realm, Built>> {
+        self.realms.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn page(
         &self,
         realm: Realm,
         fetched: &FetchedItems,
         category: Option<&str>,
     ) -> Result<Arc<Page>, ApiError> {
-        let mut realms = self.realms.lock().unwrap_or_else(PoisonError::into_inner);
-        let built = realms.entry(realm).or_insert_with(|| Built {
-            list: fetched.list.clone(),
-            pages: HashMap::new(),
-        });
-        if !Arc::ptr_eq(&built.list, &fetched.list) {
-            *built = Built {
-                list: fetched.list.clone(),
-                pages: HashMap::new(),
-            };
-        }
         let key = category.map(String::from);
-        if let Some(page) = built.pages.get(&key) {
-            return Ok(page.clone());
+        let cached = self
+            .lock()
+            .get(&realm)
+            .filter(|b| Arc::ptr_eq(&b.list, &fetched.list))
+            .and_then(|b| b.pages.get(&key).cloned());
+        if let Some(page) = cached {
+            return Ok(page);
         }
+        // Serialised outside the lock: a few MiB of JSON must not hold up other requests.
         let body = serde_json::to_vec(&dto::ItemTypeList::new(realm, &fetched.list, category))
             .map_err(|e| {
                 tracing::error!(error = %e, "response serialisation failed");
@@ -135,7 +135,23 @@ impl Rendered {
             etag: cache::etag(&body),
             body: Bytes::from(body),
         });
-        built.pages.insert(key, page.clone());
+        let mut realms = self.lock();
+        let built = realms.entry(realm).or_insert_with(|| Built {
+            fetched_at: fetched.fetched_at,
+            list: fetched.list.clone(),
+            pages: HashMap::new(),
+        });
+        if Arc::ptr_eq(&built.list, &fetched.list) {
+            built.pages.insert(key, page.clone());
+        } else if built.fetched_at < fetched.fetched_at {
+            *built = Built {
+                fetched_at: fetched.fetched_at,
+                list: fetched.list.clone(),
+                pages: HashMap::from([(key, page.clone())]),
+            };
+        }
+        // Otherwise the request held an older list than the cache has: it gets its own page
+        // and leaves the newer pages alone.
         Ok(page)
     }
 }

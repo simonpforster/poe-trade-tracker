@@ -106,10 +106,38 @@ fn http_date(unix: i64) -> Option<String> {
         .ok()
 }
 
-fn parse_http_date(text: &str) -> Option<i64> {
-    let format = time::format_description::parse_borrowed::<2>(HTTP_DATE).ok()?;
-    time::PrimitiveDateTime::parse(text.trim(), &format)
+/// RFC 850 with its year in four digits, and asctime: the obsolete formats a recipient must
+/// still accept (RFC 9110 section 5.6.7).
+const OBSOLETE_DATES: [&str; 2] = [
+    "[weekday repr:long], [day]-[month repr:short]-[year] [hour]:[minute]:[second] GMT",
+    "[weekday repr:short] [month repr:short] [day padding:space] [hour]:[minute]:[second] [year]",
+];
+
+/// An RFC 850 date's two-digit year written out in full, as 1970 to 2069.
+fn widen_rfc850_year(text: &str) -> Option<String> {
+    let (day_month, rest) = text.rsplit_once('-')?;
+    let (year, time) = rest.split_once(' ')?;
+    let year: u32 = year
+        .parse()
         .ok()
+        .filter(|_| rest.starts_with(|c: char| c.is_ascii_digit()))?;
+    if rest.find(' ')? != 2 {
+        return None;
+    }
+    let full = if year >= 70 { 1900 + year } else { 2000 + year };
+    Some(format!("{day_month}-{full} {time}"))
+}
+
+fn parse_http_date(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let widened = widen_rfc850_year(text);
+    let parse = |description: &str, text: &str| {
+        let format = time::format_description::parse_borrowed::<2>(description).ok()?;
+        time::PrimitiveDateTime::parse(text, &format).ok()
+    };
+    parse(HTTP_DATE, text)
+        .or_else(|| parse(OBSOLETE_DATES[1], text))
+        .or_else(|| widened.and_then(|w| parse(OBSOLETE_DATES[0], &w)))
         .map(|t| t.assume_utc().unix_timestamp())
 }
 
@@ -202,6 +230,22 @@ mod tests {
         let date = http_date(t).unwrap();
         assert_eq!(date, "Fri, 15 Jan 2027 08:00:00 GMT");
         assert_eq!(parse_http_date(&date), Some(t));
+        // The two obsolete formats name the same moment.
+        assert_eq!(parse_http_date("Friday, 15-Jan-27 08:00:00 GMT"), Some(t));
+        assert_eq!(parse_http_date("Fri Jan 15 08:00:00 2027"), Some(t));
+        assert_eq!(
+            parse_http_date("Sun Nov  6 08:49:37 1994"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(parse_http_date("Fri, 15 Jan 2027 08:00:00 UTC"), None);
         let mut request = HeaderMap::new();
         let status = |request: &HeaderMap| {
             respond_with(

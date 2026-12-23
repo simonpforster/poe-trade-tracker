@@ -48,8 +48,9 @@ const MAX_BODY_BYTES: usize = 1 << 20;
 /// where a query up to 64 KiB (ADR 0001) makes a long one; the site's own
 /// limit on URLs applies beyond this.
 const MAX_QUERY_ID_LEN: usize = 32 * 1024;
-/// The item names are the one large body: a realm's list is a few hundred KiB to a few MiB.
-const MAX_ITEMS_BYTES: usize = 8 << 20;
+/// The item names are the one large body. No fixture of the real one exists here, so this is
+/// an estimate: a realm's list is about 1 to 1.5 MiB, and this leaves room to grow.
+const MAX_ITEMS_BYTES: usize = 5 << 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// The fetch endpoint takes at most 10 ids.
 const FETCH_LISTINGS: usize = 10;
@@ -124,12 +125,22 @@ impl PoeTradeClient {
     async fn send(
         &self,
         endpoint: Endpoint,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, TradeError> {
+        self.send_within(endpoint, request, MAX_INLINE_WAIT).await
+    }
+
+    /// [`Self::send`], waiting at most `max_wait` for a rate-limit window.
+    async fn send_within(
+        &self,
+        endpoint: Endpoint,
         mut request: reqwest::RequestBuilder,
+        max_wait: Duration,
     ) -> Result<reqwest::Response, TradeError> {
         let mut failures = 0;
         loop {
             let again = request.try_clone();
-            match self.send_once(endpoint, request).await {
+            match self.send_once(endpoint, request, max_wait).await {
                 Err(TradeError::Unavailable(why)) if failures < self.retry_backoffs.len() => {
                     let Some(next) = again else {
                         return Err(TradeError::Unavailable(why));
@@ -152,12 +163,13 @@ impl PoeTradeClient {
         &self,
         endpoint: Endpoint,
         request: reqwest::RequestBuilder,
+        max_wait: Duration,
     ) -> Result<reqwest::Response, TradeError> {
         let refused = |wait: Duration| TradeError::RateLimited {
             retry_after_secs: wait.as_secs().max(1),
         };
         let wait = self.limiter().delay(endpoint, Instant::now());
-        if wait > MAX_INLINE_WAIT {
+        if wait > max_wait {
             return Err(refused(wait));
         }
         let sent_at = {
@@ -171,7 +183,7 @@ impl PoeTradeClient {
             }
             let start = self
                 .limiter()
-                .reserve(endpoint, Instant::now(), MAX_INLINE_WAIT)
+                .reserve(endpoint, Instant::now(), max_wait)
                 .map_err(refused)?;
             tokio::time::sleep_until(start).await;
             let sent_at = Instant::now();
@@ -279,8 +291,10 @@ impl Upstream for PoeTradeClient {
 
     async fn items(&self, realm: Realm) -> Result<Arc<ItemList>, TradeError> {
         let url = format!("{}{}", self.base_url, items_path(realm));
+        // Never waits for a window: the job has its own backoff, and the worker is better
+        // spent on searches.
         let response = self
-            .send(Endpoint::Items(realm), self.http.get(&url))
+            .send_within(Endpoint::Items(realm), self.http.get(&url), Duration::ZERO)
             .await?;
         let status = response.status();
         if !status.is_success() {
@@ -291,6 +305,11 @@ impl Upstream for PoeTradeClient {
             )));
         }
         let body = body_bytes(response, MAX_ITEMS_BYTES).await?;
+        tracing::debug!(
+            realm = realm.as_str(),
+            bytes = body.len(),
+            "item types downloaded"
+        );
         items::parse_items(&body).map(Arc::new)
     }
 

@@ -1194,7 +1194,7 @@ async fn every_operation_in_the_spec_is_served() {
             );
         }
     }
-    assert_eq!(operations, 10);
+    assert_eq!(operations, 11);
 }
 
 #[test]
@@ -2087,6 +2087,8 @@ async fn overlapping_batches_agree_on_ids_and_create_each_search_once() {
         .await
         .unwrap();
     assert_eq!(stored, 60);
+}
+
 fn item_list() -> ItemList {
     let entry = |base_type: &str, name: Option<&str>| ItemEntry {
         base_type: base_type.into(),

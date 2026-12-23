@@ -41,6 +41,31 @@ struct Harness {
     _dir: PathBuf,
 }
 
+fn seeded_items() -> poe_trade_tracker_application::usecase::items::FetchedItems {
+    use poe_trade_tracker_domain::items::{ItemCategory, ItemEntry, ItemList};
+    let entry = |base_type: &str, name: Option<&str>| ItemEntry {
+        base_type: base_type.into(),
+        name: name.map(Into::into),
+    };
+    poe_trade_tracker_application::usecase::items::FetchedItems {
+        fetched_at: 1_800_000_000,
+        list: std::sync::Arc::new(ItemList {
+            categories: vec![
+                ItemCategory {
+                    id: "gem".into(),
+                    label: "Gems".into(),
+                    entries: vec![entry("Arc", None), entry("Herald of Ice", None)],
+                },
+                ItemCategory {
+                    id: "accessory".into(),
+                    label: "Accessories".into(),
+                    entries: vec![entry("Leather Belt", Some("Headhunter"))],
+                },
+            ],
+        }),
+    }
+}
+
 fn harness() -> &'static Harness {
     static HARNESS: OnceLock<Harness> = OnceLock::new();
     HARNESS.get_or_init(|| {
@@ -66,7 +91,13 @@ fn harness() -> &'static Harness {
                 name: "fuzz".into(),
                 hash: sha2::Sha256::digest(SERVICE_SECRET).into(),
             }];
-            build_app(pool, &config).expect("the app")
+            let app = build_app(pool, &config).expect("the app");
+            // Jobs are off, so the catalogue is filled by hand: the endpoint's checks and its
+            // render cache are reachable, and a 503 would trip the no-server-error invariant.
+            for realm in poe_trade_tracker_domain::Realm::ALL {
+                app.items.put(realm, seeded_items());
+            }
+            app
         });
         Harness {
             runtime,

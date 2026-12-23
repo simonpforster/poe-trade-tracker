@@ -577,7 +577,7 @@ pub struct ItemTypeEntry {
     #[schema(example = "Leather Belt")]
     pub base_type: String,
     /// The unique's name; null when the entry has none.
-    #[schema(example = "Headhunter")]
+    #[schema(example = "Headhunter", required = true)]
     pub name: Option<String>,
 }
 

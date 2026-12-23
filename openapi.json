@@ -332,7 +332,8 @@
           }
         },
         "required": [
-          "base_type"
+          "base_type",
+          "name"
         ],
         "type": "object"
       },

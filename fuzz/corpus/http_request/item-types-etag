@@ -1,0 +1,4 @@
+GET /api/v1/item-types?realm=poe2&category=accessory
+If-None-Match: "0000000000000000"
+If-Modified-Since: Friday, 15-Jan-27 08:00:00 GMT
+

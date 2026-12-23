@@ -27,6 +27,8 @@ pub struct Policies {
     pub search_poe2: Policy,
     pub fetch_poe1: Policy,
     pub fetch_poe2: Policy,
+    /// `data/*`, both realms.
+    pub data: Policy,
 }
 
 #[derive(Default)]
@@ -59,6 +61,7 @@ impl StubSite {
             &policies.search_poe2,
             &policies.fetch_poe1,
             &policies.fetch_poe2,
+            &policies.data,
         ] {
             state
                 .lock()
@@ -102,6 +105,7 @@ async fn handle(state: &Mutex<State>, policies: &Policies, req: Request) -> Resp
         return StatusCode::NOT_FOUND.into_response();
     };
     let policy = match (realm, kind) {
+        (_, "data") => &policies.data,
         (1, "search") => &policies.search_poe1,
         (_, "search") => &policies.search_poe2,
         (1, _) => &policies.fetch_poe1,
@@ -150,6 +154,10 @@ async fn handle(state: &Mutex<State>, policies: &Policies, req: Request) -> Resp
             let ids: Vec<String> = (0..12).map(|n| format!("L{n}")).collect();
             axum::Json(json!({"id": "QID", "total": 345, "result": ids})).into_response()
         }
+        ("data", &Method::GET) => axum::Json(
+            json!({"result": [{"id": "gem", "label": "Gems", "entries": [{"type": "Arc"}]}]}),
+        )
+        .into_response(),
         ("fetch", &Method::GET) if query == "query=QID" => {
             let listings: Vec<Value> = rest
                 .split(',')
@@ -184,6 +192,7 @@ fn route(path: &str) -> Option<(u8, &'static str, String)> {
     let kind = match kind {
         "search" => "search",
         "fetch" => "fetch",
+        "data" => "data",
         _ => return None,
     };
     Some((realm, kind, rest.rsplit('/').next()?.to_string()))

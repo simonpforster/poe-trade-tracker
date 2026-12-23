@@ -5,6 +5,7 @@ mod support;
 
 use poe_trade_tracker_adapter::config::AppConfig;
 use poe_trade_tracker_adapter::{App, build_app, connect_database};
+use poe_trade_tracker_application::port::items::TradeItems;
 use poe_trade_tracker_application::port::trade_search::{TradeError, TradePriority, TradeSearch};
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::realm::Realm;
@@ -14,6 +15,8 @@ use support::{Policies, Policy, StubSite};
 
 const SEARCH_RULES: &[(u64, u64, u64)] = &[(3, 2, 2), (6, 6, 6)];
 const FETCH_RULES: &[(u64, u64, u64)] = &[(4, 2, 2)];
+/// No hit is allowed: every request to `data/*` is a 429.
+const DATA_RULES: &[(u64, u64, u64)] = &[(0, 60, 60)];
 
 fn policy(name: &'static str, rules: &'static [(u64, u64, u64)]) -> Policy {
     Policy { name, rules }
@@ -27,6 +30,7 @@ fn shared() -> Policies {
         search_poe2: search,
         fetch_poe1: fetch.clone(),
         fetch_poe2: fetch,
+        data: policy("data", DATA_RULES),
     }
 }
 
@@ -37,6 +41,7 @@ fn separate() -> Policies {
         search_poe2: policy("search-poe2", SEARCH_RULES),
         fetch_poe1: policy("fetch-poe1", FETCH_RULES),
         fetch_poe2: policy("fetch-poe2", FETCH_RULES),
+        data: policy("data", DATA_RULES),
     }
 }
 
@@ -170,4 +175,41 @@ async fn shutting_the_app_down_stops_the_queue() {
         "{refused:?}"
     );
     assert_eq!(site.served(), []);
+}
+
+#[tokio::test]
+async fn a_429_on_item_types_is_kept_to_its_own_key_and_does_not_hold_searches() {
+    let site = StubSite::start(separate()).await;
+    let (app, _dir) = app_for(&site).await;
+    let started = std::time::Instant::now();
+
+    let limited = app.trade.items(Realm::Poe2).await;
+    assert!(
+        matches!(limited, Err(TradeError::RateLimited { .. })),
+        "{limited:?}"
+    );
+    assert_eq!(site.over_limit(), 1);
+    // The 429 was recorded against the items key: asking again is refused without a send.
+    let again = app.trade.items(Realm::Poe2).await;
+    assert!(
+        matches!(again, Err(TradeError::RateLimited { .. })),
+        "{again:?}"
+    );
+    assert_eq!(site.over_limit(), 1, "the second request was not sent");
+
+    // Searches, on their own policy, go out at once.
+    let league = League::new("Standard").unwrap();
+    let search = Search::new(Realm::Poe2, league, json!({"term": "item"})).unwrap();
+    let found = app
+        .trade
+        .listings(&search, TradePriority::Interactive)
+        .await
+        .unwrap();
+    assert_eq!(found.total, 345);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(site.over_limit(), 1);
 }
