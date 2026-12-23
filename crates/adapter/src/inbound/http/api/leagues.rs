@@ -126,10 +126,7 @@ pub async fn browse(
     let realm = Realm::parse(&realm).ok_or_else(|| ApiError::param("the realm is poe1 or poe2"))?;
     let league = League::new(&league).map_err(|e| ApiError::param(e.to_string()))?;
     if state.leagues.find(realm, &league).await?.is_none() {
-        return Err(ApiError::new(
-            Kind::LeagueNotFound,
-            "no search was registered in this league",
-        ));
+        return Err(ApiError::new(Kind::LeagueNotFound, "no such league"));
     }
     let limit = params.limit.unwrap_or(DEFAULT_PAGE);
     if !(1..=MAX_PAGE).contains(&limit) {
