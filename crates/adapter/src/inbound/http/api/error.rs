@@ -161,6 +161,8 @@ pub struct ApiError {
     kind: Kind,
     detail: String,
     retry_after_s: Option<u64>,
+    /// The `WWW-Authenticate` challenge of a 401; plain `Bearer` when none is given.
+    challenge: Option<&'static str>,
 }
 
 impl ApiError {
@@ -169,6 +171,16 @@ impl ApiError {
             kind,
             detail: detail.into(),
             retry_after_s: None,
+            challenge: None,
+        }
+    }
+
+    /// A well-formed bearer token that no service has (RFC 6750 section 3.1).
+    #[must_use]
+    pub fn invalid_token() -> Self {
+        Self {
+            challenge: Some(r#"Bearer error="invalid_token""#),
+            ..Self::new(Kind::Unauthorized, "this token is not known")
         }
     }
 
@@ -184,6 +196,7 @@ impl ApiError {
                 "too many new searches from this client; try again in {retry_after_s}s"
             ),
             retry_after_s: Some(retry_after_s),
+            challenge: None,
         }
     }
 
@@ -206,6 +219,7 @@ impl ApiError {
             kind: Kind::ItemTypesNotReady,
             detail: format!("the item types are fetched at start; try again in {retry_after_s}s"),
             retry_after_s: Some(retry_after_s),
+            challenge: None,
         }
     }
 
@@ -253,6 +267,7 @@ impl IntoResponse for ApiError {
         let status = self.kind.status();
         let retry_after_s = self.retry_after_s;
         let kind = self.kind;
+        let challenge = self.challenge.unwrap_or("Bearer");
         let problem = self.into_problem();
         let body = serde_json::to_vec(&problem).unwrap_or_default();
         let mut response = (status, body).into_response();
@@ -263,7 +278,10 @@ impl IntoResponse for ApiError {
         );
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         if kind == Kind::Unauthorized {
-            headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            headers.insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(challenge),
+            );
         }
         if kind == Kind::UnsupportedMediaType {
             headers.insert(

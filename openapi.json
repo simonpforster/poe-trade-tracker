@@ -1563,7 +1563,7 @@
             "description": "The Authorization header does not carry a known service token, or `client` was sent without one.",
             "headers": {
               "WWW-Authenticate": {
-                "description": "`Bearer`",
+                "description": "`Bearer`, or `Bearer error=\"invalid_token\"` for a token that is not known (RFC 6750 section 3).",
                 "schema": {
                   "type": "string"
                 }
@@ -1695,7 +1695,7 @@
             "description": "No token, or one that is not known.",
             "headers": {
               "WWW-Authenticate": {
-                "description": "`Bearer`",
+                "description": "`Bearer`, or `Bearer error=\"invalid_token\"` for a token that is not known (RFC 6750 section 3).",
                 "schema": {
                   "type": "string"
                 }
@@ -2192,7 +2192,7 @@
             "description": "No token, or one that is not known.",
             "headers": {
               "WWW-Authenticate": {
-                "description": "`Bearer`",
+                "description": "`Bearer`, or `Bearer error=\"invalid_token\"` for a token that is not known (RFC 6750 section 3).",
                 "schema": {
                   "type": "string"
                 }

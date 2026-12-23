@@ -53,9 +53,7 @@ impl ServiceTokens {
                 found = Some(Arc::clone(&token.name));
             }
         }
-        found
-            .map(Some)
-            .ok_or_else(|| refused("this token is not known"))
+        found.map(Some).ok_or_else(ApiError::invalid_token)
     }
 }
 

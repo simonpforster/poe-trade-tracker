@@ -88,7 +88,7 @@ impl Params for UnitParam {
         (status = 415, description = "The Content-Type is not `application/json` (parameters such as a charset are fine).", body = Problem, content_type = "application/problem+json",
             headers(("Accept-Post" = String, description = "`application/json`"))),
         (status = 401, description = "The Authorization header does not carry a known service token, or `client` was sent without one.", body = Problem, content_type = "application/problem+json",
-            headers(("WWW-Authenticate" = String, description = "`Bearer`"))),
+            headers(("WWW-Authenticate" = String, description = "`Bearer`, or `Bearer error=\"invalid_token\"` for a token that is not known (RFC 6750 section 3)."))),
         (status = 429, description = "This client registered too many new searches. Never for a service token.", body = Problem, content_type = "application/problem+json",
             headers(("Retry-After" = u64, description = "Seconds until a place frees"))),
         (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),

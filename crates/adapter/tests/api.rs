@@ -1441,7 +1441,13 @@ async fn a_token_is_needed_for_views_and_a_bad_one_is_never_anonymous() {
         let reply = api.views(auth, &body).await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{auth:?}");
         assert_eq!(problem_type(&reply), "/api/v1/docs#problem-unauthorized");
-        assert_eq!(reply.header("www-authenticate"), "Bearer");
+        // Only a well-formed token that is not known is `invalid_token` (RFC 6750 section 3.1).
+        let challenge = if auth == Some(wrong.as_str()) {
+            r#"Bearer error="invalid_token""#
+        } else {
+            "Bearer"
+        };
+        assert_eq!(reply.header("www-authenticate"), challenge, "{auth:?}");
     }
     // Registering with a bad token is a 401 too, not an anonymous registration.
     let register = api
@@ -1457,6 +1463,10 @@ async fn a_token_is_needed_for_views_and_a_bad_one_is_never_anonymous() {
         )
         .await;
     assert_eq!(register.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        register.header("www-authenticate"),
+        r#"Bearer error="invalid_token""#
+    );
     // And `client` without a token is refused rather than ignored.
     let anonymous = api
         .post(
@@ -1870,7 +1880,12 @@ async fn a_batch_needs_a_known_token() {
         let reply = api.batch(auth, &body).await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{auth:?}");
         assert!(problem_type(&reply).ends_with("#problem-unauthorized"));
-        assert_eq!(reply.header("www-authenticate"), "Bearer");
+        let challenge = if auth == Some("Bearer nope") {
+            r#"Bearer error="invalid_token""#
+        } else {
+            "Bearer"
+        };
+        assert_eq!(reply.header("www-authenticate"), challenge, "{auth:?}");
     }
     let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM searches")
         .fetch_one(&api.pool)
