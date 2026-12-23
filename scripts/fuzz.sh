@@ -25,7 +25,14 @@ max_len() {
 }
 
 pick() {
-    if [[ ${1:-all} == all ]]; then printf '%s\n' "${targets[@]}"; else echo "$1"; fi
+    if [[ ${1:-all} == all ]]; then
+        printf '%s\n' "${targets[@]}"
+    elif printf '%s\n' "${targets[@]}" | grep -qx -- "$1"; then
+        echo "$1"
+    else
+        echo "unknown target '$1'; one of: ${targets[*]}" >&2
+        exit 2
+    fi
 }
 
 cmd=${1:-run}
@@ -39,7 +46,8 @@ case $cmd in
         ;;
     run)
         seconds=${2:-60}
-        for t in $(pick "${1:-all}"); do
+        picked=$(pick "${1:-all}")
+        for t in $picked; do
             mkdir -p "$work/$t"
             for seed in corpus/"$t"/*; do
                 [[ -e $work/$t/${seed##*/} ]] || cp "$seed" "$work/$t"/
@@ -50,7 +58,8 @@ case $cmd in
         done
         ;;
     promote)
-        for t in $(pick "${1:-all}"); do
+        picked=$(pick "${1:-all}")
+        for t in $picked; do
             [[ -d $work/$t ]] || continue
             echo "== $t"
             cargo fuzz run "$t" corpus/"$t" "$work/$t" -- -merge=1 -max_len="$(max_len "$t")"

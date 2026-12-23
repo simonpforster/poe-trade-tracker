@@ -10,6 +10,14 @@ on:
       - "fuzz/**"
       - "scripts/fuzz.sh"
       - ".github/workflows/fuzz.yml"
+  # Saves the build cache that pull request runs read.
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "fuzz/**"
+      - "scripts/fuzz.sh"
+      - ".github/workflows/fuzz.yml"
   schedule:
     - cron: "0 4 * * 1"
   workflow_dispatch:
@@ -31,9 +39,9 @@ env:
 
 jobs:
   fuzz:
-    name: ${{ github.event_name == 'pull_request' && 'Smoke' || 'Long run' }}
+    name: ${{ github.event_name == 'schedule' && 'Long run' || 'Smoke' }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 120 }}
+    timeout-minutes: ${{ github.event_name == 'schedule' && 120 || 25 }}
     steps:
       - uses: actions/checkout@v7
       - name: Toolchain (nightly, from fuzz/rust-toolchain.toml)
@@ -41,14 +49,14 @@ jobs:
         run: rustup toolchain install
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-fuzz
+          tool: cargo-fuzz@0.13.2
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fuzz every target
         env:
-          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '30' || inputs.seconds || '300' }}
+          SECONDS_PER_TARGET: ${{ github.event_name == 'schedule' && '300' || inputs.seconds || '30' }}
         run: scripts/fuzz.sh run all "$SECONDS_PER_TARGET"
       - uses: actions/upload-artifact@v4
         if: failure()

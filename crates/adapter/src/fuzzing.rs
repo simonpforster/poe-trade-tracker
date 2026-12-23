@@ -35,7 +35,7 @@ pub const SEEDED: [&str; 2] = ["Fuzz Orb", "Fuzz Ring"];
 struct Harness {
     runtime: tokio::runtime::Runtime,
     app: App,
-    _dir: tempfile::TempDir,
+    _dir: PathBuf,
 }
 
 fn harness() -> &'static Harness {
@@ -45,14 +45,10 @@ fn harness() -> &'static Harness {
             .enable_all()
             .build()
             .expect("a runtime");
-        let dir = match std::env::var_os("FUZZ_DB_DIR") {
-            Some(dir) => tempfile::tempdir_in(PathBuf::from(dir)),
-            None => tempfile::tempdir(),
-        }
-        .expect("a temporary directory");
+        let dir = database_dir();
         let app = runtime.block_on(async {
             let site = refusing_site().await;
-            let pool = connect_database(dir.path().join("fuzz.db"))
+            let pool = connect_database(dir.join("fuzz.db"))
                 .await
                 .expect("a database");
             seed(&pool).await;
@@ -71,6 +67,28 @@ fn harness() -> &'static Harness {
             _dir: dir,
         }
     })
+}
+
+/// A directory for this process's database, named by its pid. Those left by processes that
+/// are gone (a crash, a killed run) are removed first. `FUZZ_DB_DIR` picks where, for a
+/// temporary directory that is too small.
+fn database_dir() -> PathBuf {
+    const PREFIX: &str = "ptt-fuzz-";
+    let base = std::env::var_os("FUZZ_DB_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    for entry in std::fs::read_dir(&base).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let gone = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(PREFIX))
+            .and_then(|pid| pid.parse::<u32>().ok())
+            .is_some_and(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists());
+        if gone {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    let dir = base.join(format!("{PREFIX}{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a database directory");
+    dir
 }
 
 /// A site that answers every request with a 400 at once, so that registering a search never
