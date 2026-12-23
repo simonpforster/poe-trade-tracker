@@ -1,0 +1,63 @@
+//! Operational status: the trade budget, the queue and the scheduler's stretch.
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+
+use poe_trade_tracker_application::usecase::status::Status as Figures;
+
+use super::ApiState;
+use super::cache::{self, Cache};
+use super::dto::{
+    BudgetStatus, InteractiveBudget, QueueStatus, ScheduledBudget, SchedulerStatus, Status,
+};
+use super::error::{ApiError, Problem};
+
+/// Budget use, trade queue depth, the tier stretch factor and whether the trade client is held back.
+///
+/// Not a view of anything: it never feeds demand.
+#[utoipa::path(
+    get,
+    path = "/api/v1/status",
+    operation_id = "get_status",
+    tag = "status",
+    responses(
+        (status = 200, description = "The current status.", body = Status, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "Fifteen seconds, then stale while revalidating."))),
+        (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
+        (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
+        (status = 500, description = "The response could not be written.", body = Problem, content_type = "application/problem+json"),
+    )
+)]
+pub async fn get(State(state): State<ApiState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let (used, limit) = state.limits.interactive_use(state.clock.now());
+    let body = view(&state.status.status(), used, limit);
+    cache::json(&headers, StatusCode::OK, &body, Cache::Brief)
+}
+
+fn view(figures: &Figures, interactive_used: u32, interactive_limit: u32) -> Status {
+    let observed = figures.scheduler.observed;
+    Status {
+        scheduler: SchedulerStatus {
+            running: figures.scheduler.running,
+            stretch_factor: figures.scheduler.stretch_factor,
+            observed_at: observed.map(|o| o.at),
+        },
+        budget: BudgetStatus {
+            sustained_per_hour: figures.trade.sustained_per_hour,
+            interactive: InteractiveBudget {
+                limit_per_hour: interactive_limit,
+                used_last_hour: interactive_used,
+            },
+            scheduled: ScheduledBudget {
+                share_per_hour: observed.map(|o| o.share_per_hour),
+                demand_per_hour: observed.map(|o| o.demand_per_hour),
+            },
+        },
+        queue: QueueStatus {
+            interactive: figures.trade.queued_interactive,
+            background: figures.trade.queued_background,
+        },
+        paused: figures.paused_until.is_some(),
+        paused_until: figures.paused_until,
+    }
+}

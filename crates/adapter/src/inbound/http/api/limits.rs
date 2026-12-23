@@ -175,6 +175,16 @@ impl Limits {
         }
     }
 
+    /// First snapshots taken in the last hour, and the most an hour allows.
+    pub fn interactive_use(&self, now: i64) -> (u32, u32) {
+        let mut w = self.lock();
+        drop_before(&mut w.interactive, now - HOUR);
+        (
+            u32::try_from(w.interactive.len()).unwrap_or(u32::MAX),
+            self.interactive_hour,
+        )
+    }
+
     /// Whether a first snapshot may go through the interactive lane now.
     pub fn take_interactive(&self, now: i64) -> bool {
         let mut w = self.lock();
@@ -233,6 +243,17 @@ mod tests {
         assert!(l.reserve_registration(client(1), 0).is_ok());
         assert!(l.reserve_registration(client(2), 1).is_ok());
         assert!(l.reserve_registration(client(3), 2).is_err());
+    }
+
+    #[test]
+    fn interactive_use_counts_the_last_hour_only() {
+        let l = limits(1, 1, 1, 2);
+        assert_eq!(l.interactive_use(0), (0, 2));
+        assert!(l.take_interactive(10));
+        assert!(l.take_interactive(20));
+        assert!(!l.take_interactive(30));
+        assert_eq!(l.interactive_use(30), (2, 2));
+        assert_eq!(l.interactive_use(HOUR + 15), (1, 2));
     }
 
     #[test]

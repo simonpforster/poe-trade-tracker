@@ -198,6 +198,16 @@ impl RateLimiter {
             .min_by(f64::total_cmp)
     }
 
+    /// How much longer any policy is held by a 429, a restriction or a block.
+    pub(super) fn paused_for(&self, now: Instant) -> Option<Duration> {
+        self.policies
+            .values()
+            .filter_map(|p| p.paused_until)
+            .map(|until| until.saturating_duration_since(now))
+            .filter(|left| !left.is_zero())
+            .max()
+    }
+
     /// Hold the endpoint's policy for `wait` from `now`, whatever its windows say.
     pub(super) fn pause(&mut self, endpoint: Endpoint, now: Instant, wait: Duration) {
         let policy = self.policies.entry(self.key(endpoint)).or_default();
@@ -799,6 +809,16 @@ mod tests {
         learn(&mut none, SEARCH, t0, &real_headers(&[], 0, t0));
         let rate = none.sustained_per_hour(SEARCH).unwrap();
         assert!((rate - 99.8333).abs() < 0.001, "{rate}");
+    }
+
+    #[test]
+    fn paused_for_is_the_longest_hold_still_to_run() {
+        let t0 = Instant::now();
+        let mut limiter = RateLimiter::new(10);
+        assert_eq!(limiter.paused_for(t0), None);
+        limiter.pause(SEARCH, t0, secs(60));
+        assert_eq!(limiter.paused_for(t0 + secs(20)), Some(secs(40)));
+        assert_eq!(limiter.paused_for(t0 + secs(60)), None);
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod league_source;
 pub mod rate_source;
 pub mod search_repo;
 pub mod snapshot_repo;
+pub mod status;
 pub mod trade_search;
 
 /// Why a repository call failed. No SQL or driver type crosses the port.

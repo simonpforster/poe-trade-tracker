@@ -60,7 +60,8 @@ poe-queue integration is deferred by the owner (2026-12-22); the service comes f
 
 ### As built
 
-- Not implemented yet: `GET /api/v1/status`, `GET /api/v1/exports`, and the "at capacity" 503 of decision 7. Past the ceiling the scheduler only stretches every interval (decision 3); registration is never refused for capacity. The stretch factor is logged, not served.
+- Not implemented yet: `GET /api/v1/exports` and the "at capacity" 503 of decision 7. Past the ceiling the scheduler only stretches every interval (decision 3); registration is never refused for capacity.
+- `GET /api/v1/status` (API 1.1.0) serves the stretch factor as well as logging it, with: the sustained searches an hour, the interactive cap and its use in the last hour, the public share and the demand `sum(1/interval)` asked of it, the trade queue depth per lane, and whether the trade client is held off the site (a 429, a restriction or a block) and until when. The scheduler publishes its figures on each slot that prices a search, so they are as old as that slot (`observed_at`), and with the scheduler off `running` is false and the factor 1. Cached for 15 seconds, never a view. Searches by state are not served: no index covers `state`, so a count would scan the table.
 
 ### Still open
 

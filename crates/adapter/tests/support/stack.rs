@@ -16,9 +16,13 @@ use poe_trade_tracker_adapter::outbound::persistence::{
 };
 use poe_trade_tracker_application::port::clock::Clock;
 use poe_trade_tracker_application::port::search_repo::SearchRecord;
+use poe_trade_tracker_application::port::status::TradeState;
 use poe_trade_tracker_application::port::trade_search::{SearchListings, TradeError};
-use poe_trade_tracker_application::testing::{RecordingDemand, StubRateSource, StubTradeSearch};
+use poe_trade_tracker_application::testing::{
+    FixedTradeStatus, RecordingDemand, StubRateSource, StubTradeSearch,
+};
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricingService};
+use poe_trade_tracker_application::usecase::status::StatusService;
 
 pub struct Stack {
     pub pool: SqlitePool,
@@ -68,6 +72,11 @@ impl Stack {
                 leagues: self.leagues.clone(),
                 pricing,
                 demand: self.demand.clone(),
+                status: Arc::new(StatusService::new(
+                    Arc::new(FixedTradeStatus(TradeState::default())),
+                    Arc::default(),
+                    clock.clone(),
+                )),
                 clock,
             },
             config,

@@ -282,6 +282,10 @@ impl Upstream for PoeTradeClient {
     fn limit_state(&self) -> Option<limits::LimitState> {
         self.limiter().tightest(Instant::now())
     }
+
+    fn paused_for(&self) -> Option<Duration> {
+        self.limiter().paused_for(Instant::now())
+    }
 }
 
 #[async_trait]

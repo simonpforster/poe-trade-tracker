@@ -13,6 +13,7 @@ mod leagues;
 mod limits;
 mod openapi;
 mod searches;
+mod status;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +30,7 @@ use poe_trade_tracker_application::port::league_repo::LeagueRepository;
 use poe_trade_tracker_application::port::search_repo::{SearchRecord, SearchRepository};
 use poe_trade_tracker_application::port::snapshot_repo::SnapshotRepository;
 use poe_trade_tracker_application::usecase::pricing::PriceSearch;
+use poe_trade_tracker_application::usecase::status::ReadStatus;
 use poe_trade_tracker_domain::state::SearchState;
 
 use crate::config::ApiConfig;
@@ -55,6 +57,7 @@ pub struct ApiState {
     /// Prices a new search's first snapshot.
     pub pricing: Arc<dyn PriceSearch>,
     pub demand: Arc<dyn DemandRecorder>,
+    pub status: Arc<dyn ReadStatus>,
     pub clock: Arc<dyn Clock>,
     /// How long a registration waits for the first snapshot before answering `pending`.
     pub first_snapshot_wait: Duration,
@@ -69,6 +72,7 @@ pub struct ApiPorts {
     pub leagues: Arc<dyn LeagueRepository>,
     pub pricing: Arc<dyn PriceSearch>,
     pub demand: Arc<dyn DemandRecorder>,
+    pub status: Arc<dyn ReadStatus>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -81,6 +85,7 @@ impl ApiState {
             leagues: ports.leagues,
             pricing: ports.pricing,
             demand: ports.demand,
+            status: ports.status,
             clock: ports.clock,
             first_snapshot_wait: FIRST_SNAPSHOT_WAIT,
             limits: Arc::new(limits::Limits::new(config)),
@@ -115,6 +120,7 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/leagues/{realm}/{league}/searches",
             read(leagues::browse),
         )
+        .route("/api/v1/status", read(status::get))
         .route("/api/v1/openapi.json", read(openapi::serve))
         .route("/api/v1/docs", read(docs::page))
         .route("/api/v1/{*path}", any(unknown_route))

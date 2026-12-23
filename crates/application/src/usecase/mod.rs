@@ -3,6 +3,7 @@ pub mod fill;
 pub mod league_sync;
 pub mod pricing;
 pub mod scheduler;
+pub mod status;
 
 #[cfg(test)]
 mod job_tests;

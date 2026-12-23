@@ -12,6 +12,7 @@ use crate::port::clock::Clock;
 use crate::port::search_repo::{DueSearch, SearchId, SearchRepository};
 use crate::port::trade_search::{TradeError, TradePriority};
 use crate::usecase::pricing::{PriceSearch, PricingError};
+use crate::usecase::status::{Observed, SchedulerReport};
 
 /// Share of the sustained search budget the scheduled refreshes may use. The rest is
 /// the interactive lane (at most 10 percent) and headroom (15), ADR 0003.
@@ -66,15 +67,20 @@ impl Tier {
     }
 }
 
+/// Refreshes an hour the searches ask for at their tiers, before any stretch.
+#[must_use]
+pub fn demand_per_hour(scores: &[i64]) -> f64 {
+    scores
+        .iter()
+        .map(|s| 3_600.0 / f64::from(Tier::for_score(*s).interval_s()))
+        .sum()
+}
+
 /// How much every interval is stretched so that the searches' refreshes fit in
 /// `per_hour`: 1 when they do.
 #[must_use]
 pub fn stretch_factor(scores: &[i64], per_hour: f64) -> f64 {
-    let load: f64 = scores
-        .iter()
-        .map(|s| 3_600.0 / f64::from(Tier::for_score(*s).interval_s()))
-        .sum();
-    (load / per_hour.max(MIN_PER_HOUR)).max(1.0)
+    (demand_per_hour(scores) / per_hour.max(MIN_PER_HOUR)).max(1.0)
 }
 
 /// A tier's interval in seconds under `stretch`.
@@ -126,6 +132,7 @@ pub struct Scheduler {
     failures: Mutex<HashMap<SearchId, u32>>,
     /// The last stretch factor logged, as bits, so a change is logged once.
     stretch_logged: AtomicU64,
+    report: Arc<SchedulerReport>,
 }
 
 impl Scheduler {
@@ -143,7 +150,16 @@ impl Scheduler {
             clock,
             failures: Mutex::new(HashMap::new()),
             stretch_logged: AtomicU64::new(1.0_f64.to_bits()),
+            report: Arc::default(),
         }
+    }
+
+    /// Publish each slot's figures to `report`, which the status reads.
+    #[must_use]
+    pub fn with_report(mut self, report: Arc<SchedulerReport>) -> Self {
+        report.attach();
+        self.report = report;
+        self
     }
 
     /// Scheduled refreshes an hour the budget allows right now.
@@ -200,7 +216,14 @@ impl Scheduler {
 
     async fn price(&self, mut search: DueSearch) -> Result<Step, RepoError> {
         let scores = self.searches.active_scores().await?;
-        let stretch = stretch_factor(&scores, self.scheduled_per_hour());
+        let share = self.scheduled_per_hour();
+        let stretch = stretch_factor(&scores, share);
+        self.report.record(Observed {
+            stretch_factor: stretch,
+            demand_per_hour: demand_per_hour(&scores),
+            share_per_hour: share,
+            at: self.clock.now(),
+        });
         self.note_stretch(stretch);
         search.interval_s = stretched_interval_s(Tier::for_score(search.demand_score), stretch);
         let id = search.id;

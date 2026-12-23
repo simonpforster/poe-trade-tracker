@@ -39,6 +39,7 @@ use poe_trade_tracker_application::usecase::fill::{FillConfig, NoRatesFill};
 use poe_trade_tracker_application::usecase::league_sync::LeagueSync;
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricingService};
 use poe_trade_tracker_application::usecase::scheduler::Scheduler;
+use poe_trade_tracker_application::usecase::status::{ReadStatus, SchedulerReport, StatusService};
 
 /// Open the `SQLite` database (creating it if missing) and run migrations.
 ///
@@ -166,6 +167,12 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
         clock.clone(),
     ));
     let demand = Arc::new(DemandCounter::new(clock.clone()));
+    let report = Arc::new(SchedulerReport::default());
+    let status: Arc<dyn ReadStatus> = Arc::new(StatusService::new(
+        trade.clone(),
+        report.clone(),
+        clock.clone(),
+    ));
     let jobs = spawn_jobs(
         config,
         &Services {
@@ -178,6 +185,7 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
             scout,
             demand: demand.clone(),
             clock: clock.clone(),
+            report,
         },
         &stop,
     );
@@ -189,6 +197,7 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
             leagues: leagues.clone(),
             pricing: pricing.clone(),
             demand: demand.clone(),
+            status,
             clock,
         },
         &config.api,
@@ -223,6 +232,7 @@ struct Services {
     scout: Arc<Poe2ScoutClient>,
     demand: Arc<DemandCounter>,
     clock: Arc<dyn Clock>,
+    report: Arc<SchedulerReport>,
 }
 
 fn seconds(d: Duration) -> i64 {
@@ -234,12 +244,15 @@ fn spawn_jobs(config: &AppConfig, s: &Services, stop: &watch::Sender<()>) -> Vec
     let jobs = &config.jobs;
     let mut handles = Vec::new();
     if jobs.scheduler {
-        let scheduler = Arc::new(Scheduler::new(
-            s.searches.clone(),
-            s.pricing.clone(),
-            s.trade.clone(),
-            s.clock.clone(),
-        ));
+        let scheduler = Arc::new(
+            Scheduler::new(
+                s.searches.clone(),
+                s.pricing.clone(),
+                s.trade.clone(),
+                s.clock.clone(),
+            )
+            .with_report(s.report.clone()),
+        );
         handles.push(background::supervise(
             "scheduler",
             stop.subscribe(),
