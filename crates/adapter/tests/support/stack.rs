@@ -16,13 +16,21 @@ use poe_trade_tracker_adapter::outbound::persistence::{
 };
 use poe_trade_tracker_application::port::clock::Clock;
 use poe_trade_tracker_application::port::search_repo::SearchRecord;
-use poe_trade_tracker_application::port::status::TradeState;
+use poe_trade_tracker_application::port::status::{TradeState, TradeStatus};
 use poe_trade_tracker_application::port::trade_search::{SearchListings, TradeError};
-use poe_trade_tracker_application::testing::{
-    FixedTradeStatus, RecordingDemand, StubRateSource, StubTradeSearch,
-};
+use poe_trade_tracker_application::testing::{RecordingDemand, StubRateSource, StubTradeSearch};
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricingService};
-use poe_trade_tracker_application::usecase::status::StatusService;
+use poe_trade_tracker_application::usecase::status::{SchedulerReport, StatusService};
+
+/// A trade status a test can change after the app is built.
+#[derive(Default)]
+pub struct SettableTradeStatus(pub std::sync::Mutex<TradeState>);
+
+impl TradeStatus for SettableTradeStatus {
+    fn trade_status(&self) -> TradeState {
+        *self.0.lock().unwrap()
+    }
+}
 
 pub struct Stack {
     pub pool: SqlitePool,
@@ -31,6 +39,9 @@ pub struct Stack {
     pub leagues: Arc<SqliteLeagueRepository>,
     pub trade: Arc<StubTradeSearch>,
     pub demand: Arc<RecordingDemand>,
+    /// What the status reads; a test attaches a scheduler to it with `with_report`.
+    pub report: Arc<SchedulerReport>,
+    pub trade_status: Arc<SettableTradeStatus>,
     _dir: tempfile::TempDir,
 }
 
@@ -45,6 +56,8 @@ impl Stack {
             leagues: Arc::new(SqliteLeagueRepository::new(pool.clone())),
             trade: Arc::new(StubTradeSearch::answering(answers)),
             demand: Arc::new(RecordingDemand::default()),
+            report: Arc::default(),
+            trade_status: Arc::default(),
             pool,
             _dir: dir,
         }
@@ -73,8 +86,8 @@ impl Stack {
                 pricing,
                 demand: self.demand.clone(),
                 status: Arc::new(StatusService::new(
-                    Arc::new(FixedTradeStatus(TradeState::default())),
-                    Arc::default(),
+                    self.trade_status.clone(),
+                    self.report.clone(),
                     clock.clone(),
                 )),
                 clock,

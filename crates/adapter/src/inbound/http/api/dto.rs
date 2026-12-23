@@ -427,7 +427,7 @@ pub struct SchedulerStatus {
     pub observed_at: Option<i64>,
 }
 
-/// Searches an hour. Shares: interactive at most 10 percent, public scheduled 75, the rest headroom (ADR 0003).
+/// Searches an hour. Shares: interactive the fixed cap `INTERACTIVE_PER_HOUR` (more while the schedule has slack), public scheduled 75, the rest headroom (ADR 0003).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BudgetStatus {
     /// What the trade site's limits sustain with the safety margin kept free; absent until a response has shown them.
@@ -439,7 +439,14 @@ pub struct BudgetStatus {
 /// First snapshots of new searches, taken at once.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct InteractiveBudget {
+    /// The fixed cap an hour, which holds while the schedule is behind or stretched, or its state or the budget is unknown.
     pub limit_per_hour: u32,
+    /// What the lane may send an hour right now: the cap, or more while the schedule has slack
+    /// (85 percent of `sustained_per_hour`, less what the scheduler sent in the last hour).
+    /// Compare with `used_last_hour`.
+    pub allowance_per_hour: u32,
+    /// Whether the allowance is above the cap: the schedule has slack and the budget leaves room.
+    pub adaptive: bool,
     /// Taken in the last hour.
     pub used_last_hour: u32,
 }

@@ -82,6 +82,13 @@ impl Default for Windows {
     }
 }
 
+/// The interactive lane's use in the last hour against its fixed cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InteractiveUse {
+    pub used: u32,
+    pub cap: u32,
+}
+
 pub struct Limits {
     per_client_hour: u32,
     per_client_day: u32,
@@ -175,21 +182,33 @@ impl Limits {
         }
     }
 
-    /// First snapshots taken in the last hour, and the most an hour allows.
-    pub fn interactive_use(&self, now: i64) -> (u32, u32) {
+    /// First snapshots taken in the last hour and the fixed cap.
+    pub fn interactive_use(&self, now: i64) -> InteractiveUse {
         let mut w = self.lock();
         drop_before(&mut w.interactive, now - HOUR);
-        (
-            u32::try_from(w.interactive.len()).unwrap_or(u32::MAX),
-            self.interactive_hour,
-        )
+        InteractiveUse {
+            used: u32::try_from(w.interactive.len()).unwrap_or(u32::MAX),
+            cap: self.interactive_hour,
+        }
     }
 
-    /// Whether a first snapshot may go through the interactive lane now.
-    pub fn take_interactive(&self, now: i64) -> bool {
+    /// Give the place back: the first snapshot was never sent to the trade site.
+    pub fn refund_interactive(&self, now: i64) {
+        let mut w = self.lock();
+        if let Some(i) = w.interactive.iter().rposition(|t| *t == now) {
+            w.interactive.remove(i);
+        }
+    }
+
+    /// Whether a first snapshot may go through the interactive lane now. The fixed cap
+    /// always holds; `room`, when the schedule has slack, is the most the lane may send an
+    /// hour (what the scheduler leaves of the budget, with the headroom kept) and lifts
+    /// the limit if it is higher.
+    pub fn take_interactive(&self, now: i64, room: Option<u32>) -> bool {
         let mut w = self.lock();
         drop_before(&mut w.interactive, now - HOUR);
-        if w.interactive.len() >= self.interactive_hour as usize {
+        let limit = self.interactive_hour.max(room.unwrap_or(0));
+        if w.interactive.len() >= limit as usize {
             return false;
         }
         w.interactive.push_back(now);
@@ -248,12 +267,16 @@ mod tests {
     #[test]
     fn interactive_use_counts_the_last_hour_only() {
         let l = limits(1, 1, 1, 2);
-        assert_eq!(l.interactive_use(0), (0, 2));
-        assert!(l.take_interactive(10));
-        assert!(l.take_interactive(20));
-        assert!(!l.take_interactive(30));
-        assert_eq!(l.interactive_use(30), (2, 2));
-        assert_eq!(l.interactive_use(HOUR + 15), (1, 2));
+        let use_at = |l: &Limits, t| {
+            let u = l.interactive_use(t);
+            (u.used, u.cap)
+        };
+        assert_eq!(use_at(&l, 0), (0, 2));
+        assert!(l.take_interactive(10, None));
+        assert!(l.take_interactive(20, None));
+        assert!(!l.take_interactive(30, None));
+        assert_eq!(use_at(&l, 30), (2, 2));
+        assert_eq!(use_at(&l, HOUR + 15), (1, 2));
     }
 
     #[test]
@@ -309,9 +332,46 @@ mod tests {
     #[test]
     fn the_interactive_lane_has_a_cap_an_hour() {
         let l = limits(1, 1, 1, 2);
-        assert!(l.take_interactive(0));
-        assert!(l.take_interactive(10));
-        assert!(!l.take_interactive(20));
-        assert!(l.take_interactive(HOUR + 1));
+        assert!(l.take_interactive(0, None));
+        assert!(l.take_interactive(10, None));
+        assert!(!l.take_interactive(20, None));
+        assert!(l.take_interactive(HOUR + 1, None));
+    }
+
+    #[test]
+    fn a_refunded_place_can_be_taken_again() {
+        let l = limits(1, 1, 1, 1);
+        assert!(l.take_interactive(5, None));
+        assert!(!l.take_interactive(6, None));
+        l.refund_interactive(5);
+        assert!(l.take_interactive(6, None));
+    }
+
+    #[test]
+    fn room_lifts_the_cap_and_no_further() {
+        let l = limits(1, 1, 1, 2);
+        for t in 0..4 {
+            assert!(l.take_interactive(t, Some(4)), "{t}");
+        }
+        assert!(!l.take_interactive(5, Some(4)), "the room is spent");
+        assert!(!l.take_interactive(6, None), "no slack: the cap");
+    }
+
+    #[test]
+    fn room_under_the_cap_does_not_lower_it() {
+        let l = limits(1, 1, 1, 2);
+        assert!(l.take_interactive(0, Some(0)));
+        assert!(l.take_interactive(1, Some(0)));
+        assert!(!l.take_interactive(2, Some(0)));
+    }
+
+    #[test]
+    fn once_behind_the_cap_applies_to_what_a_burst_already_took() {
+        let l = limits(1, 1, 1, 2);
+        for t in 0..3 {
+            assert!(l.take_interactive(t, Some(10)));
+        }
+        assert!(!l.take_interactive(10, None), "3 taken is over a cap of 2");
+        assert!(l.take_interactive(HOUR + 2, None), "the burst aged out");
     }
 }

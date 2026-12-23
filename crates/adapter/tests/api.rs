@@ -26,6 +26,7 @@ use poe_trade_tracker_application::testing::FixedBudget;
 use poe_trade_tracker_application::testing::{FixedClock, StubRateSource, listing};
 use poe_trade_tracker_application::usecase::demand::{DemandCounter, DemandFlush};
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricedSnapshot, PricingError};
+use poe_trade_tracker_application::usecase::scheduler::{Scheduler, Step};
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::search::Search;
@@ -361,6 +362,129 @@ async fn the_interactive_cap_and_trade_failures_leave_a_pending_search() {
     let reply = failing.register_query("Three").await;
     assert_eq!(reply.status, StatusCode::CREATED);
     assert_eq!(reply.json()["state"], "pending");
+}
+
+fn sustain(api: &Api, per_hour: f64) {
+    api.trade_status.0.lock().unwrap().sustained_per_hour = Some(per_hour);
+}
+
+/// A real scheduler, publishing to the status the API reads, with the clock at `at`.
+fn scheduler_at(api: &Api, at: i64) -> Scheduler {
+    let clock = Arc::new(FixedClock::at(at));
+    let rates = StubRateSource::with(Realm::Poe2, 300.0, &[("chaos", 10.0)]);
+    Scheduler::new(
+        api.searches.clone(),
+        Arc::new(api.pricing(rates, clock.clone())),
+        Arc::new(FixedBudget::of(90.0)),
+        clock,
+    )
+    .with_report(api.report.clone())
+}
+
+/// A scheduler that has been watched for a whole hour (the status trusts its count of sends
+/// only then): one idle slot an hour and a bit ago.
+async fn scheduler_for(api: &Api) -> Scheduler {
+    scheduler_at(api, T0 - HOUR - 100).step().await;
+    scheduler_at(api, T0)
+}
+
+#[tokio::test]
+async fn the_interactive_lane_uses_what_the_scheduler_leaves_of_the_budget() {
+    let answers = (0..9).map(|_| Ok(three())).collect();
+    let api = start_with(answers, |c| c.interactive_per_hour = 2).await;
+    // 10 an hour sustained leaves 8 once 15 percent is kept free.
+    sustain(&api, 10.0);
+    // No scheduler published yet: the fixed cap.
+    let before = api.get("/api/v1/status").await.json();
+    assert_eq!(before["budget"]["interactive"]["adaptive"], false);
+    assert_eq!(before["budget"]["interactive"]["allowance_per_hour"], 2);
+
+    // Nothing is due, so the scheduler publishes an idle, unstretched slot.
+    assert_eq!(scheduler_for(&api).await.step().await, Step::Idle);
+    for n in 0..8 {
+        let item = format!("Item{n}");
+        assert_eq!(
+            api.register_query(&item).await.json()["state"],
+            "active",
+            "{item}"
+        );
+    }
+    assert_eq!(api.register_query("Nine").await.json()["state"], "pending");
+    assert_eq!(api.trade.priorities.lock().unwrap().len(), 8);
+
+    let status = api.get("/api/v1/status").await.json();
+    assert_eq!(status["budget"]["interactive"]["adaptive"], true);
+    assert_eq!(status["budget"]["interactive"]["used_last_hour"], 8);
+    assert_eq!(status["budget"]["interactive"]["allowance_per_hour"], 8);
+    assert_eq!(status["budget"]["interactive"]["limit_per_hour"], 2);
+}
+
+#[tokio::test]
+async fn the_schedulers_own_sends_come_out_of_the_interactive_allowance() {
+    let answers = (0..8).map(|_| Ok(three())).collect();
+    let api = start_with(answers, |c| c.interactive_per_hour = 2).await;
+    sustain(&api, 10.0);
+    // Half a slot overdue: the schedule is on time, and its one send is counted.
+    api.seed(Realm::Poe2, "Standard", "Old", T0 - 30).await;
+    assert!(matches!(
+        scheduler_for(&api).await.step().await,
+        Step::Priced(_)
+    ));
+    let status = api.get("/api/v1/status").await.json();
+    assert_eq!(status["budget"]["interactive"]["allowance_per_hour"], 7);
+
+    for n in 0..7 {
+        let item = format!("Item{n}");
+        assert_eq!(api.register_query(&item).await.json()["state"], "active");
+    }
+    assert_eq!(api.register_query("Eight").await.json()["state"], "pending");
+}
+
+#[tokio::test]
+async fn the_interactive_cap_holds_once_the_schedule_is_behind() {
+    let answers = (0..4).map(|_| Ok(three())).collect();
+    let api = start_with(answers, |c| c.interactive_per_hour = 1).await;
+    sustain(&api, 90.0);
+    // A search ten minutes overdue, which the scheduler prices: a backlog of many slots.
+    api.seed(Realm::Poe2, "Standard", "Old", T0 - 600).await;
+    assert!(matches!(
+        scheduler_for(&api).await.step().await,
+        Step::Priced(_)
+    ));
+    let status = api.get("/api/v1/status").await.json();
+    assert_eq!(status["budget"]["interactive"]["adaptive"], false);
+    assert_eq!(status["budget"]["interactive"]["allowance_per_hour"], 1);
+
+    assert_eq!(api.register_query("One").await.json()["state"], "active");
+    assert_eq!(api.register_query("Two").await.json()["state"], "pending");
+}
+
+#[tokio::test]
+async fn the_cap_holds_in_the_first_hour_after_a_restart() {
+    let api = start_with(vec![Ok(three())], |c| c.interactive_per_hour = 1).await;
+    sustain(&api, 90.0);
+    // The scheduler's count of its sends starts over with the process.
+    assert_eq!(scheduler_at(&api, T0).step().await, Step::Idle);
+    assert_eq!(api.register_query("One").await.json()["state"], "active");
+    assert_eq!(api.register_query("Two").await.json()["state"], "pending");
+}
+
+#[tokio::test]
+async fn a_first_snapshot_refused_before_the_site_gives_the_place_back() {
+    let api = start_with(vec![Err(TradeError::QueueFull), Ok(three())], |c| {
+        c.interactive_per_hour = 1;
+    })
+    .await;
+    assert_eq!(api.register_query("One").await.json()["state"], "pending");
+    assert_eq!(api.register_query("Two").await.json()["state"], "active");
+}
+
+#[tokio::test]
+async fn the_cap_holds_when_the_budget_is_unknown_even_with_slack() {
+    let api = start_with(vec![Ok(three())], |c| c.interactive_per_hour = 1).await;
+    assert_eq!(scheduler_for(&api).await.step().await, Step::Idle);
+    assert_eq!(api.register_query("One").await.json()["state"], "active");
+    assert_eq!(api.register_query("Two").await.json()["state"], "pending");
 }
 
 #[tokio::test]
@@ -899,6 +1023,15 @@ async fn status_reports_an_idle_service_and_the_interactive_use_without_counting
     assert!(idle["budget"]["sustained_per_hour"].is_null());
     assert!(idle["budget"]["scheduled"]["demand_per_hour"].is_null());
     assert_eq!(idle["budget"]["interactive"]["used_last_hour"], 0);
+    assert_eq!(idle["budget"]["interactive"]["adaptive"], false);
+    assert!(
+        idle["budget"]["interactive"]["allowance_per_hour"]
+            .as_u64()
+            .unwrap()
+            >= idle["budget"]["interactive"]["limit_per_hour"]
+                .as_u64()
+                .unwrap()
+    );
     assert!(
         idle["budget"]["interactive"]["limit_per_hour"]
             .as_u64()

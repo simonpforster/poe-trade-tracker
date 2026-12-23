@@ -11,7 +11,8 @@ use utoipa::IntoParams;
 use poe_trade_tracker_application::port::RepoError;
 use poe_trade_tracker_application::port::demand::ClientKey;
 use poe_trade_tracker_application::port::search_repo::{DueSearch, SearchRecord};
-use poe_trade_tracker_application::port::trade_search::TradePriority;
+use poe_trade_tracker_application::port::trade_search::{TradeError, TradePriority};
+use poe_trade_tracker_application::usecase::pricing::PricingError;
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::search::Search;
 use poe_trade_tracker_domain::state::SearchState;
@@ -68,7 +69,7 @@ impl Params for UnitParam {
 /// the schedule.
 ///
 /// With a service token the registration is exempt from every registration and wake limit
-/// (only the interactive cap for an immediate first snapshot still applies), and `client` may
+/// (only the interactive limit for an immediate first snapshot still applies: the cap, or more while the schedule has slack), and `client` may
 /// name the user it is a view for. A token that is not known is a 401, never anonymous.
 #[utoipa::path(
     post,
@@ -139,9 +140,9 @@ impl From<RepoError> for RegisterError {
 
 /// Register `search` for `client`, the one way in for the API and the pages: a tracked
 /// search is returned as it is (not counted against any limit, but a dormant one is woken); a
-/// new one is stored and, within the interactive share of the trade budget, priced before
+/// new one is stored and, within the interactive lane (a fixed cap, or more while the schedule has slack), priced before
 /// returning. The flag is whether it is new. A `service` call (a verified token) skips the
-/// registration and wake limits; the interactive cap stays.
+/// registration and wake limits; the interactive limit stays.
 ///
 /// # Errors
 ///
@@ -190,7 +191,13 @@ pub async fn register_search(
     }
 
     let mut record = registration.search;
-    if record.state == SearchState::Pending && state.limits.take_interactive(now) {
+    // Decided once per new search; reads published figures, never the database.
+    let room = if record.state == SearchState::Pending {
+        state.status.status().interactive_room(now)
+    } else {
+        None
+    };
+    if record.state == SearchState::Pending && state.limits.take_interactive(now, room) {
         let due = DueSearch {
             id: record.id,
             search: search.clone(),
@@ -212,6 +219,11 @@ pub async fn register_search(
                 }
             }
             Ok(Err(error)) => {
+                // Only a full queue is known never to have reached the site: a rate limit may
+                // be a 429 it saw, and a timeout below may still be sent later.
+                if matches!(error, PricingError::Trade(TradeError::QueueFull)) {
+                    state.limits.refund_interactive(now);
+                }
                 tracing::warn!(%error, "first snapshot failed; the search stays pending");
             }
             Err(_) => tracing::warn!("first snapshot took too long; the search stays pending"),
