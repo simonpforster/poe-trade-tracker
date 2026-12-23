@@ -876,10 +876,7 @@ async fn status_reports_an_idle_service_and_the_interactive_use_without_counting
     let api = start(vec![Ok(three())]).await;
     let first = api.get("/api/v1/status").await;
     assert_eq!(first.status, StatusCode::OK);
-    assert_eq!(
-        first.header("cache-control"),
-        "public, max-age=15, stale-while-revalidate=15"
-    );
+    assert_eq!(first.header("cache-control"), "public, max-age=15");
     let idle = first.json();
     // Jobs are off: no scheduler, nothing stretched, nothing queued or held.
     assert_eq!(idle["scheduler"]["running"], false);

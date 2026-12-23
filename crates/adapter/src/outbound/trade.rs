@@ -284,7 +284,7 @@ impl Upstream for PoeTradeClient {
     }
 
     fn paused_for(&self) -> Option<Duration> {
-        self.limiter().paused_for(Instant::now())
+        self.limiter().search_paused_for(Instant::now())
     }
 }
 

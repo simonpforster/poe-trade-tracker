@@ -19,7 +19,7 @@ pub const API_VERSION: &str = "1.1.0";
         description = "Price history of Path of Exile (PoE1 and PoE2) trade searches. \
 Public and read-only except registration. Seller names never appear.\n\n\
 Every JSON read of data carries an ETag and answers If-None-Match with 304. Closed history ranges are \
-`immutable`; other reads are cached for a minute (leagues for five, status for fifteen seconds). Errors are RFC 9457 problem JSON \
+`immutable`; other reads are cached for a minute (leagues for five, status for fifteen seconds, never stale). Errors are RFC 9457 problem JSON \
 (`application/problem+json`) whose `type` is stable: switch on it.",
     ),
     paths(

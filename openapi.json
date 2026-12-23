@@ -522,7 +522,7 @@
             ]
           },
           "share_per_hour": {
-            "description": "What the public share allows an hour.",
+            "description": "What the public share allows an hour; absent while `sustained_per_hour` is, since the\nscheduler then paces at an assumed rate.",
             "format": "double",
             "type": [
               "number",
@@ -688,7 +688,7 @@
             "$ref": "#/components/schemas/BudgetStatus"
           },
           "paused": {
-            "description": "The trade client is holding off the site: a rate limit, a restriction or a block.",
+            "description": "The trade client is holding off searches: a rate limit, a restriction or a block on the\nsearch policy. Holds on other trade endpoints (listings, league list) don't count.",
             "type": "boolean"
           },
           "paused_until": {
@@ -737,7 +737,7 @@
     }
   },
   "info": {
-    "description": "Price history of Path of Exile (PoE1 and PoE2) trade searches. Public and read-only except registration. Seller names never appear.\n\nEvery JSON read of data carries an ETag and answers If-None-Match with 304. Closed history ranges are `immutable`; other reads are cached for a minute (leagues for five, status for fifteen seconds). Errors are RFC 9457 problem JSON (`application/problem+json`) whose `type` is stable: switch on it.",
+    "description": "Price history of Path of Exile (PoE1 and PoE2) trade searches. Public and read-only except registration. Seller names never appear.\n\nEvery JSON read of data carries an ETag and answers If-None-Match with 304. Closed history ranges are `immutable`; other reads are cached for a minute (leagues for five, status for fifteen seconds, never stale). Errors are RFC 9457 problem JSON (`application/problem+json`) whose `type` is stable: switch on it.",
     "license": {
       "name": ""
     },
@@ -1521,7 +1521,7 @@
             "description": "The current status.",
             "headers": {
               "Cache-Control": {
-                "description": "Fifteen seconds, then stale while revalidating.",
+                "description": "Fifteen seconds, never served stale.",
                 "schema": {
                   "type": "string"
                 }

@@ -66,7 +66,7 @@ pub trait Upstream: Send + Sync + 'static {
     fn sustained_searches_per_hour(&self) -> Option<f64> {
         None
     }
-    /// How much longer the limiter holds requests for a 429, restriction or block.
+    /// How much longer the limiter holds searches for a 429, restriction or block.
     fn paused_for(&self) -> Option<Duration> {
         None
     }

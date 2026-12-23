@@ -22,7 +22,7 @@ use super::error::{ApiError, Problem};
     operation_id = "get_status",
     tag = "status",
     responses(
-        (status = 200, description = "The current status.", body = Status, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "Fifteen seconds, then stale while revalidating."))),
+        (status = 200, description = "The current status.", body = Status, headers(("ETag" = String, description = "A hash of the body; send it back as If-None-Match."), ("Cache-Control" = String, description = "Fifteen seconds, never served stale."))),
         (status = 304, description = "Not modified: If-None-Match matched the ETag. No body."),
         (status = 429, description = "Over the request rate limit of the CDN in front of the service, which sets Retry-After.", body = Problem, content_type = "application/problem+json"),
         (status = 500, description = "The response could not be written.", body = Problem, content_type = "application/problem+json"),
@@ -49,7 +49,11 @@ fn view(figures: &Figures, interactive_used: u32, interactive_limit: u32) -> Sta
                 used_last_hour: interactive_used,
             },
             scheduled: ScheduledBudget {
-                share_per_hour: observed.map(|o| o.share_per_hour),
+                // Until the limits are known the scheduler paces at a fallback, not a measure.
+                share_per_hour: figures
+                    .trade
+                    .sustained_per_hour
+                    .and(observed.map(|o| o.share_per_hour)),
                 demand_per_hour: observed.map(|o| o.demand_per_hour),
             },
         },

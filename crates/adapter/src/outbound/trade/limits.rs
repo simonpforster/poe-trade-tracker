@@ -8,6 +8,8 @@ use std::time::Duration;
 use reqwest::header::HeaderMap;
 use tokio::time::Instant;
 
+use poe_trade_tracker_domain::realm::Realm;
+
 use super::Endpoint;
 
 /// The longest pause taken from a response's headers, whatever they say.
@@ -198,10 +200,12 @@ impl RateLimiter {
             .min_by(f64::total_cmp)
     }
 
-    /// How much longer any policy is held by a 429, a restriction or a block.
-    pub(super) fn paused_for(&self, now: Instant) -> Option<Duration> {
-        self.policies
-            .values()
+    /// How much longer a search policy is held by a 429, a restriction or a block. Fetch and
+    /// data policies don't count: searches still run while they are held.
+    pub(super) fn search_paused_for(&self, now: Instant) -> Option<Duration> {
+        Realm::ALL
+            .into_iter()
+            .filter_map(|realm| self.policies.get(&self.key(Endpoint::Search(realm))))
             .filter_map(|p| p.paused_until)
             .map(|until| until.saturating_duration_since(now))
             .filter(|left| !left.is_zero())
@@ -368,7 +372,6 @@ pub(super) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 
 #[cfg(test)]
 mod tests {
-    use poe_trade_tracker_domain::realm::Realm;
 
     use super::*;
 
@@ -812,13 +815,16 @@ mod tests {
     }
 
     #[test]
-    fn paused_for_is_the_longest_hold_still_to_run() {
+    fn search_paused_for_is_the_hold_still_to_run_on_a_search_policy_only() {
         let t0 = Instant::now();
         let mut limiter = RateLimiter::new(10);
-        assert_eq!(limiter.paused_for(t0), None);
+        assert_eq!(limiter.search_paused_for(t0), None);
+        limiter.pause(FETCH, t0, secs(600));
+        limiter.pause(Endpoint::Data(Realm::Poe1), t0, secs(600));
+        assert_eq!(limiter.search_paused_for(t0), None, "searches still run");
         limiter.pause(SEARCH, t0, secs(60));
-        assert_eq!(limiter.paused_for(t0 + secs(20)), Some(secs(40)));
-        assert_eq!(limiter.paused_for(t0 + secs(60)), None);
+        assert_eq!(limiter.search_paused_for(t0 + secs(20)), Some(secs(40)));
+        assert_eq!(limiter.search_paused_for(t0 + secs(60)), None);
     }
 
     #[test]

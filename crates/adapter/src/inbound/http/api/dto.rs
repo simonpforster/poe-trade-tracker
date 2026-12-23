@@ -407,7 +407,8 @@ pub struct Status {
     pub budget: BudgetStatus,
     /// Requests waiting for the trade site (or running), per lane.
     pub queue: QueueStatus,
-    /// The trade client is holding off the site: a rate limit, a restriction or a block.
+    /// The trade client is holding off searches: a rate limit, a restriction or a block on the
+    /// search policy. Holds on other trade endpoints (listings, league list) don't count.
     pub paused: bool,
     /// Unix seconds the hold ends; present only while `paused`.
     pub paused_until: Option<i64>,
@@ -446,7 +447,8 @@ pub struct InteractiveBudget {
 /// Refreshes of public searches by tier.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ScheduledBudget {
-    /// What the public share allows an hour.
+    /// What the public share allows an hour; absent while `sustained_per_hour` is, since the
+    /// scheduler then paces at an assumed rate.
     pub share_per_hour: Option<f64>,
     /// What the active searches ask for at their tiers, before any stretch; compare with `share_per_hour`.
     pub demand_per_hour: Option<f64>,
