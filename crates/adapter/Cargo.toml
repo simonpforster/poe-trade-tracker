@@ -16,6 +16,10 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+# Entry points for the cargo-fuzz targets in `fuzz/`.
+fuzzing = ["poe-trade-tracker-domain/fuzzing", "dep:tower"]
+
 [dependencies]
 poe-trade-tracker-domain = { path = "../domain" }
 poe-trade-tracker-application = { path = "../application" }
@@ -36,10 +40,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
 thiserror = "2"
 utoipa = "6"
+tower = { version = "0.5", features = ["util"], optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 proptest = "1"
 flate2 = "1"
 futures-util = "0.3"

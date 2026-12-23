@@ -1,5 +1,7 @@
 pub mod background;
 pub mod config;
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 pub mod inbound;
 pub mod outbound;
 

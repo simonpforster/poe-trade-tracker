@@ -1,0 +1,1 @@
+{"result": [{"id": "x", "listing": {"price": {"amount": 1e+308, "currency": "divine"}, "account": {"name": ""}}}, {"id": "y", "listing": {"price": {"amount": -0.0, "currency": "x"}}}, {"id": "z", "listing": {"indexed": "9999-12-31T23:59:59+23:59", "price": {"amount": 5, "currency": "chaos"}}}]}

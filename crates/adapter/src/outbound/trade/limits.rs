@@ -14,6 +14,8 @@ use super::Endpoint;
 pub(super) const MAX_WAIT: Duration = Duration::from_hours(24);
 /// Default wait after a 429 without `Retry-After`.
 pub(super) const DEFAULT_RETRY: Duration = Duration::from_secs(60);
+/// The shortest pause after a 429, whatever `Retry-After` says: `0` must not mean "retry now".
+const MIN_RETRY: Duration = Duration::from_secs(1);
 /// Rules and windows read from one response; the headers are not trusted.
 const MAX_WINDOWS: usize = 32;
 const MAX_POLICY_NAME: usize = 64;
@@ -285,7 +287,12 @@ impl RateLimiter {
             }
         }
         let pause = if too_many_requests {
-            Some(retry_after(headers).or(restricted).unwrap_or(DEFAULT_RETRY))
+            Some(
+                retry_after(headers)
+                    .or(restricted)
+                    .unwrap_or(DEFAULT_RETRY)
+                    .max(MIN_RETRY),
+            )
         } else {
             restricted
         }
@@ -538,6 +545,15 @@ mod tests {
         );
         assert_eq!(limiter.delay(FETCH, t0), DEFAULT_RETRY);
         assert_eq!(limiter.delay(SEARCH, t0), Duration::ZERO, "another policy");
+    }
+
+    #[test]
+    fn a_429_never_pauses_for_less_than_a_second() {
+        let t0 = Instant::now();
+        let mut limiter = RateLimiter::new(10);
+        let pause = limiter.observe(SEARCH, t0, t0, true, &headers(&[("retry-after", "0")]));
+        assert_eq!(pause, Some(MIN_RETRY));
+        assert_eq!(limiter.delay(SEARCH, t0), MIN_RETRY);
     }
 
     #[test]

@@ -1,0 +1,11 @@
+200 0 poe2
+X-Rate-Limit-Policy: trade-search-request-limit
+X-Rate-Limit-Rules: Ip
+X-Rate-Limit-Ip: 5:10:60,15:60:120,30:300:1800
+X-Rate-Limit-Ip-State: 1:10:0,1:60:0,1:300:0
+--
+200 1000 poe2
+X-Rate-Limit-Policy: trade-search-request-limit
+X-Rate-Limit-Rules: Ip
+X-Rate-Limit-Ip: 5:10:60,15:60:120,30:300:1800
+X-Rate-Limit-Ip-State: 2:10:0,2:60:0,2:300:0

@@ -5,6 +5,8 @@ members = [
     "crates/application",
     "crates/adapter",
 ]
+# cargo-fuzz needs nightly: its own crate, own toolchain.
+exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2024"

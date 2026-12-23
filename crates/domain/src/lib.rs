@@ -1,5 +1,7 @@
 //! Business logic with no infrastructure dependencies.
 pub mod currency;
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 pub mod league;
 pub mod rates;
 pub mod realm;
