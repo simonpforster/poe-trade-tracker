@@ -423,8 +423,11 @@ pub struct HistoryPoint {
     /// Bucket start, unix seconds.
     pub t: i64,
     /// Median of the snapshots' medians; null in a gap or when nothing was listed.
+    #[schema(required = true)]
     pub median: Option<f64>,
+    #[schema(required = true)]
     pub low: Option<f64>,
+    #[schema(required = true)]
     pub high: Option<f64>,
     /// Mean listings found; 0 when none were listed.
     pub total: u32,
@@ -467,6 +470,7 @@ impl From<Unit> for UnitName {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SparkPoint {
     pub t: i64,
+    #[schema(required = true)]
     pub median: Option<f64>,
 }
 
@@ -475,6 +479,7 @@ pub struct LatestItem {
     pub id: String,
     pub state: StateName,
     pub currency: String,
+    #[schema(required = true)]
     pub latest: Option<LatestSummary>,
     /// Hourly buckets, oldest first, when `spark` was asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -515,6 +520,7 @@ pub struct ListingList {
     /// The currency of `amount`.
     pub currency: String,
     /// When the snapshot was taken; null before the first one.
+    #[schema(required = true)]
     pub taken_at: Option<i64>,
     pub listings: Vec<ListingEntry>,
 }
@@ -523,6 +529,7 @@ pub struct ListingList {
 pub struct SearchPage {
     pub items: Vec<SearchSummary>,
     /// Pass back as `cursor` for the next page; null on the last.
+    #[schema(required = true)]
     pub next_cursor: Option<String>,
 }
 
@@ -540,7 +547,9 @@ pub struct League {
     pub name: String,
     pub state: LeagueState,
     pub first_seen: i64,
+    #[schema(required = true)]
     pub ended_at: Option<i64>,
+    #[schema(required = true)]
     pub archived_at: Option<i64>,
 }
 
@@ -593,6 +602,7 @@ pub struct SchedulerStatus {
     /// `observed_at`: it is not refreshed while nothing is due.
     pub stretch_factor: f64,
     /// Unix seconds of the slot the figures under `budget.scheduled` come from; absent until one has run.
+    #[schema(required = true)]
     pub observed_at: Option<i64>,
 }
 
@@ -600,6 +610,7 @@ pub struct SchedulerStatus {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BudgetStatus {
     /// What the trade site's limits sustain with the safety margin kept free; absent until a response has shown them.
+    #[schema(required = true)]
     pub sustained_per_hour: Option<f64>,
     pub interactive: InteractiveBudget,
     pub scheduled: ScheduledBudget,
@@ -625,8 +636,10 @@ pub struct InteractiveBudget {
 pub struct ScheduledBudget {
     /// What the public share allows an hour; absent while `sustained_per_hour` is, since the
     /// scheduler then paces at an assumed rate.
+    #[schema(required = true)]
     pub share_per_hour: Option<f64>,
     /// What the active searches ask for at their tiers, before any stretch; compare with `share_per_hour`.
+    #[schema(required = true)]
     pub demand_per_hour: Option<f64>,
 }
 

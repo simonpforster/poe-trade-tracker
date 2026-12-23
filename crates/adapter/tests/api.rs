@@ -714,31 +714,42 @@ fn gem() -> Item {
     .unwrap()
 }
 
+/// Fields the API leaves out when empty, so they can't be required.
+const SKIPPED_WHEN_EMPTY: [&str; 3] = ["Search.query", "LatestItem.spark", "Problem.retry_after_s"];
+
 #[test]
-fn every_field_of_the_item_and_latest_schemas_is_required() {
+fn every_field_a_response_always_sends_is_required_in_the_spec() {
     let spec: Value = serde_json::from_str(&spec_json()).unwrap();
-    for name in [
-        "Item",
-        "ItemSummary",
-        "Latest",
-        "LatestSummary",
-        "ListingEntry",
-        "SearchSummary",
-    ] {
-        let schema = &spec["components"]["schemas"][name];
+    let schemas = spec["components"]["schemas"].as_object().unwrap();
+    let mut missing = Vec::new();
+    for (name, schema) in schemas {
+        // Request bodies may leave fields out.
+        if name.ends_with("Request")
+            || name.starts_with("RegisterBy")
+            || name.starts_with("Batch")
+            || name == "ViewItem"
+        {
+            continue;
+        }
+        let Some(properties) = schema["properties"].as_object() else {
+            continue;
+        };
         let required: Vec<&str> = schema["required"]
             .as_array()
-            .unwrap_or_else(|| panic!("{name} has no required list"))
-            .iter()
-            .map(|v| v.as_str().unwrap())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
             .collect();
-        for property in schema["properties"].as_object().unwrap().keys() {
-            assert!(
-                required.contains(&property.as_str()),
-                "{name}.{property} is not required"
-            );
+        for property in properties.keys() {
+            let field = format!("{name}.{property}");
+            if !required.contains(&property.as_str())
+                && !SKIPPED_WHEN_EMPTY.contains(&field.as_str())
+            {
+                missing.push(field);
+            }
         }
     }
+    assert!(missing.is_empty(), "not required: {missing:?}");
 }
 
 #[tokio::test]

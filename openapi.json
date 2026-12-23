@@ -232,6 +232,7 @@
           }
         },
         "required": [
+          "sustained_per_hour",
           "interactive",
           "scheduled"
         ],
@@ -324,6 +325,9 @@
         },
         "required": [
           "t",
+          "median",
+          "low",
+          "high",
           "total",
           "outcome"
         ],
@@ -649,7 +653,8 @@
         "required": [
           "id",
           "state",
-          "currency"
+          "currency",
+          "latest"
         ],
         "type": "object"
       },
@@ -769,7 +774,9 @@
           "realm",
           "name",
           "state",
-          "first_seen"
+          "first_seen",
+          "ended_at",
+          "archived_at"
         ],
         "type": "object"
       },
@@ -881,6 +888,7 @@
         "required": [
           "id",
           "currency",
+          "taken_at",
           "listings"
         ],
         "type": "object"
@@ -1050,6 +1058,10 @@
             ]
           }
         },
+        "required": [
+          "share_per_hour",
+          "demand_per_hour"
+        ],
         "type": "object"
       },
       "SchedulerStatus": {
@@ -1074,7 +1086,8 @@
         },
         "required": [
           "running",
-          "stretch_factor"
+          "stretch_factor",
+          "observed_at"
         ],
         "type": "object"
       },
@@ -1171,7 +1184,8 @@
           }
         },
         "required": [
-          "items"
+          "items",
+          "next_cursor"
         ],
         "type": "object"
       },
@@ -1266,7 +1280,8 @@
           }
         },
         "required": [
-          "t"
+          "t",
+          "median"
         ],
         "type": "object"
       },

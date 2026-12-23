@@ -39,12 +39,19 @@ pub fn cut(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-/// `text` trimmed and cut to `max` bytes, with line breaks and tabs as spaces; `None` when
-/// nothing is left or another control character remains.
+/// Invisible format characters: zero-width, bidi marks and overrides, the byte order mark.
+fn is_format(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// `text` without format characters, line breaks and tabs as spaces, trimmed and cut to `max`
+/// bytes; `None` when nothing is left or the kept text holds another control character.
 fn clean(text: &str, max: usize) -> Option<String> {
-    let text = cut(text, max.saturating_mul(4));
-    let spaced: String = text
+    // Reads a window past `max` so stripped characters don't shorten the result.
+    let spaced: String = cut(text, max.saturating_mul(4))
         .chars()
+        .filter(|&c| !is_format(c))
         .map(|c| {
             if matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}') {
                 ' '
@@ -53,12 +60,8 @@ fn clean(text: &str, max: usize) -> Option<String> {
             }
         })
         .collect();
-    let spaced = spaced.trim();
-    if spaced.is_empty() || spaced.chars().any(char::is_control) {
-        return None;
-    }
-    let cut = cut(spaced, max).trim_end();
-    (!cut.is_empty()).then(|| cut.to_string())
+    let kept = cut(spaced.trim(), max).trim_end();
+    (!kept.is_empty() && !kept.chars().any(char::is_control)).then(|| kept.to_string())
 }
 
 fn icon(url: &str) -> Option<String> {
@@ -182,6 +185,30 @@ mod tests {
         for bad in ["a\u{b}b", "a\u{c}b", "a\u{85}b", "a\u{0}b", "a\u{7f}b"] {
             assert_eq!(value(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn format_characters_are_stripped_and_controls_only_count_in_the_kept_text() {
+        let value = |text: &str| {
+            let made = Item::new(
+                None,
+                "X",
+                None,
+                None,
+                None,
+                [("P".into(), vec![text.into()])],
+            );
+            made.unwrap().properties[0].values.first().cloned()
+        };
+        assert_eq!(
+            value("a\u{202E}b\u{200B}c\u{FEFF}\u{2066}d").as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(value("\u{202E}\u{200D}"), None, "nothing left");
+        let tail = format!("{}\u{7}", "a".repeat(MAX_TEXT));
+        assert_eq!(value(&tail).as_deref(), Some("a".repeat(MAX_TEXT).as_str()));
+        let early = format!("a\u{7}{}", "a".repeat(MAX_TEXT));
+        assert_eq!(value(&early), None);
     }
 
     #[test]
