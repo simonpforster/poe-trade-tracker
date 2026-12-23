@@ -13,10 +13,11 @@ use poe_trade_tracker_domain::snapshot::{Outcome, Resolution};
 use poe_trade_tracker_domain::state::SearchState;
 
 use super::common::{
-    Cache, DAY, MAX_TILES, PageError, PagesState, Unit, chart_points, hex, page, realm_name,
+    Cache, DAY, MAX_TILES, PageError, PagesState, UnitChoice, chart_points, hex, page, realm_name,
 };
+use super::currency::Money;
 use crate::inbound::http::api::parse_id;
-use crate::inbound::http::chart::{Point, Series, Spec, TimeRange, change_pct, price, sparkline};
+use crate::inbound::http::chart::{Point, Series, Spec, TimeRange, change_pct, sparkline};
 
 const SPARK_SPAN: i64 = 7 * DAY;
 
@@ -28,8 +29,7 @@ pub struct TileView {
     pub league: String,
     pub state: &'static str,
     pub spark: String,
-    pub price: String,
-    pub unit: &'static str,
+    pub price: Option<Money>,
     /// Why there is no price, when there isn't one.
     pub note: &'static str,
     pub change: String,
@@ -46,8 +46,7 @@ impl TileView {
             league: String::new(),
             state: "",
             spark: String::new(),
-            price: String::new(),
-            unit: "",
+            price: None,
             note: "",
             change: String::new(),
             direction: "",
@@ -115,11 +114,13 @@ pub async fn build(
         .map(|entry| match entry {
             Err(id) => TileView::unknown(id),
             Ok(record) => {
-                let unit = Unit::Base.label(record.realm);
-                let points = chart_points(history.get(&record.id).unwrap_or(&empty), Unit::Base);
+                let history = history.get(&record.id).unwrap_or(&empty);
+                let unit = UnitChoice::Auto.for_series([history.as_slice()]);
+                let points = chart_points(history, unit);
                 let latest = latest.get(&record.id);
                 let spec = Spec {
-                    unit,
+                    unit: unit.label(record.realm),
+                    icon: None,
                     range,
                     width: 96,
                     height: 28,
@@ -139,11 +140,10 @@ pub async fn build(
                     league: record.league.to_string(),
                     state: record.state.as_str(),
                     spark: sparkline(&series, &spec),
-                    price: latest
-                        .filter(|l| l.outcome == Outcome::Priced)
-                        .and_then(|l| l.median)
-                        .map_or_else(String::new, price),
-                    unit,
+                    price: latest.filter(|l| l.outcome == Outcome::Priced).map(|l| {
+                        let unit = UnitChoice::Auto.for_amount(l.median, l.base_per_divine);
+                        Money::in_unit(unit, record.realm, l.median, l.base_per_divine)
+                    }),
                     note: note(record.state, latest),
                     change,
                     direction,

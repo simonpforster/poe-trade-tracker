@@ -18,6 +18,7 @@ use poe_trade_tracker_domain::state::SearchState;
 use crate::inbound::http::api::{self, ApiState};
 use crate::inbound::http::chart::{self, Point};
 
+pub(crate) use super::currency::UnitChoice;
 pub(crate) use crate::inbound::http::api::{Unit, hex};
 
 /// The most searches a tile list or a compare page shows.
@@ -172,26 +173,12 @@ impl FromRequestParts<PagesState> for Client {
 }
 
 impl Unit {
-    pub fn parse(text: Option<&str>) -> Result<Self, PageError> {
-        match text {
-            None | Some("base") => Ok(Self::Base),
-            Some("divine") => Ok(Self::Divine),
-            Some(_) => Err(PageError::BadRequest("unit is base or divine".into())),
-        }
-    }
-
-    pub fn param(self) -> &'static str {
-        match self {
-            Self::Base => "base",
-            Self::Divine => "divine",
-        }
-    }
-
+    /// The currency's name, as the trade site spells it.
     pub fn label(self, realm: Realm) -> &'static str {
         match (self, realm) {
-            (Self::Divine, _) => "div",
+            (Self::Divine, _) => "divine",
             (Self::Base, Realm::Poe1) => "chaos",
-            (Self::Base, Realm::Poe2) => "ex",
+            (Self::Base, Realm::Poe2) => "exalted",
         }
     }
 }
@@ -380,11 +367,17 @@ pub fn range_choices(current: Range, href: impl Fn(Range) -> String) -> Vec<Choi
         .collect()
 }
 
-pub fn unit_choices(current: Unit, href: impl Fn(Unit) -> String) -> Vec<Choice> {
-    [(Unit::Base, "Base"), (Unit::Divine, "Divine")]
+/// The query a range and unit switcher link carries; the default unit is left out.
+pub fn switch_query(range: Range, unit: UnitChoice) -> String {
+    let unit = unit.param().map(|u| format!("&unit={u}"));
+    format!("range={}{}", range.param(), unit.unwrap_or_default())
+}
+
+pub fn unit_choices(current: UnitChoice, href: impl Fn(UnitChoice) -> String) -> Vec<Choice> {
+    UnitChoice::ALL
         .into_iter()
-        .map(|(u, text)| Choice {
-            text,
+        .map(|u| Choice {
+            text: u.text(),
             href: href(u),
             current: u == current,
         })

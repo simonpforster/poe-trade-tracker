@@ -18,13 +18,13 @@
 {% if let Some(l) = latest %}
 <div class="card">
   <h2>Latest</h2>
-  <p><span class="price">{{ l.median }}</span> <span class="dim">{{ unit }} median of the 5 cheapest</span> · cheapest <span class="price">{{ l.cheapest }}</span> · {{ l.total }} listed · <span class="dim">{{ l.updated }}</span></p>
+  <p><span class="price">{{ m::money(l.median) }}</span> <span class="dim">median of the 5 cheapest</span> · cheapest <span class="price">{{ m::money(l.cheapest) }}</span> · {{ l.total }} listed · <span class="dim">{{ l.updated }}</span></p>
   {% if !l.note.is_empty() %}<p class="dim">{{ l.note }}</p>{% endif %}
 {% if !rows.is_empty() %}
   <table>
-    <thead><tr><th scope="col">#</th><th scope="col">Price</th><th scope="col">In {{ unit }}</th><th scope="col">Posted</th></tr></thead>
+    <thead><tr><th scope="col">#</th><th scope="col">Price</th><th scope="col">Worth</th><th scope="col">Posted</th></tr></thead>
     <tbody>
-    {% for r in rows %}<tr><td>{{ r.rank }}</td><td>{{ r.listed }} {{ r.currency }}</td><td>{{ r.converted }}</td><td class="dim">{{ r.listed_at }}</td></tr>{% endfor %}
+    {% for r in rows %}<tr><td>{{ r.rank }}</td><td>{{ m::money(r.listed) }}</td><td>{{ m::money(r.converted) }}</td><td class="dim">{{ r.listed_at }}</td></tr>{% endfor %}
     </tbody>
   </table>
 {% endif %}

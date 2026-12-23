@@ -353,11 +353,18 @@ fn axes(s: &mut String, fr: &Frame) {
             esc(&tick_label(v, axis.step))
         );
     }
-    w!(
-        s,
-        r#"<text x="2" y="9">{}</text>"#,
-        esc(&clip(spec.unit, AXIS_UNIT_MAX))
-    );
+    match spec.icon {
+        Some(icon) => w!(
+            s,
+            r#"<image href="{}" x="2" y="0" width="14" height="14" aria-hidden="true"/>"#,
+            esc(icon)
+        ),
+        None => w!(
+            s,
+            r#"<text x="2" y="9">{}</text>"#,
+            esc(&clip(spec.unit, AXIS_UNIT_MAX))
+        ),
+    }
     let base = f64::from(spec.height) - 4.0;
     for t in &time {
         w!(
@@ -523,6 +530,7 @@ mod tests {
     fn full(days: i64, supply: bool) -> Spec<'static> {
         Spec {
             unit: "ex",
+            icon: None,
             range: range(days),
             width: 720,
             height: 280,
@@ -534,6 +542,7 @@ mod tests {
     fn spark_spec() -> Spec<'static> {
         Spec {
             unit: "ex",
+            icon: None,
             range: range(7),
             width: 96,
             height: 28,
@@ -968,6 +977,20 @@ mod tests {
             ys.iter().copied().fold(f64::MAX, f64::min),
         );
         assert!((mid - 14.0).abs() < 2.0, "centre {mid}");
+    }
+
+    #[test]
+    fn an_icon_replaces_the_unit_text_on_the_axis() {
+        let spec = Spec {
+            icon: Some("https://cdn.example/a\"b.png"),
+            ..full(7, false)
+        };
+        let svg = line(&fixtures::day(), &spec);
+        assert!(
+            svg.contains(r#"<image href="https://cdn.example/a&quot;b.png""#),
+            "{svg}"
+        );
+        assert!(!svg.contains(">ex</text>"));
     }
 
     #[test]

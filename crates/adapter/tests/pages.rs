@@ -104,6 +104,17 @@ impl Site {
     /// A search in `realm`/`league` named `item`, with an hourly series over the last
     /// week and ten listings by `SELLER` in the last snapshot.
     async fn seed(&self, realm: Realm, league: &str, item: &str, base: f64) -> SearchRecord {
+        self.seed_rated(realm, league, item, base, 2.0).await
+    }
+
+    async fn seed_rated(
+        &self,
+        realm: Realm,
+        league: &str,
+        item: &str,
+        base: f64,
+        per_divine: f64,
+    ) -> SearchRecord {
         let search = Search::new(
             realm,
             League::new(league).unwrap(),
@@ -127,7 +138,7 @@ impl Site {
                         listed_at: Some(now() - 600),
                         amount: median / 2.0 + f64::from(n),
                         currency: "divine".into(),
-                        rate: Some(2.0),
+                        rate: Some(per_divine),
                     })
                     .collect()
             } else {
@@ -140,7 +151,7 @@ impl Site {
                 total: 40 + u32::try_from(h % 9).unwrap(),
                 median: Some(median),
                 cheapest: Some(median - 1.0),
-                base_per_divine: Some(2.0),
+                base_per_divine: Some(per_divine),
                 unconverted: 0,
                 listings,
             };
@@ -253,7 +264,9 @@ async fn the_script_is_served_and_the_demo_is_gone() {
 async fn tiles_come_in_the_order_asked_with_sparkline_price_and_state() {
     let site = site().await;
     let a = site.seed(Realm::Poe2, VAAL, "Divine Orb", 100.0).await;
-    let b = site.seed(Realm::Poe1, "Standard", "Chaos Orb", 5.0).await;
+    let b = site
+        .seed_rated(Realm::Poe1, "Standard", "Chaos Orb", 5.0, 20.0)
+        .await;
     let unknown = "0".repeat(32);
     let (status, headers, body) = site
         .get(&format!(
@@ -272,9 +285,10 @@ async fn tiles_come_in_the_order_asked_with_sparkline_price_and_state() {
     assert!(body.contains("c-sp"), "a sparkline");
     assert!(body.contains("st-active") && body.contains("Unknown search"));
     assert!(
-        body.contains(">chaos<") && body.contains(">ex<"),
-        "each in its own unit"
+        body.contains(r#"alt="chaos""#) && body.contains(r#"alt="divine""#),
+        "under a divine in the base currency, else in divine"
     );
+    assert!(body.contains("https://web.poecdn.com/"), "icons");
     assert!(body.contains(r#"data-act="remove""#));
     assert!(
         headers["cache-control"]
@@ -322,7 +336,10 @@ async fn the_search_page_charts_lists_without_sellers_and_counts_the_view() {
     );
     assert!(body.contains("median"), "the text alternative");
     assert!(body.contains("Divine Orb") && body.contains(VAAL));
-    assert!(body.contains("divine</td>"), "listed currency");
+    assert!(
+        body.contains(r#"alt="divine""#),
+        "listed currency as an icon"
+    );
     assert!(body.contains("Open it on the trade site"));
     assert!(body.contains(r#"id="watch-btn""#));
     assert!(
@@ -360,19 +377,43 @@ async fn the_range_and_unit_switchers_are_plain_links_that_change_the_chart() {
     let (_, _, week) = site.get(&format!("/s/{id}")).await;
     for range in ["24h", "7d", "30d", "league"] {
         assert!(
-            week.contains(&format!("/s/{id}?range={range}&#38;unit=base")),
-            "{range}"
+            week.contains(&format!("/s/{id}?range={range}\"")),
+            "{range}: the default unit has no parameter"
         );
     }
+    assert!(week.contains(&format!("/s/{id}?range=7d&#38;unit=base")));
+    assert!(week.contains(r#"aria-current="true">Auto"#));
     let (status, _, divine) = site.get(&format!("/s/{id}?range=24h&unit=divine")).await;
     assert_eq!(status, 200);
-    assert!(divine.contains("div"), "unit label");
+    assert!(divine.contains("CurrencyModValues"), "the axis icon");
     assert!(divine.contains(r#"aria-current="true">Divine"#));
     for range in ["30d", "league"] {
         assert_eq!(site.get(&format!("/s/{id}?range={range}")).await.0, 200);
     }
     assert_eq!(site.get(&format!("/s/{id}?range=1y")).await.0, 400);
     assert_eq!(site.get(&format!("/s/{id}?unit=gold")).await.0, 400);
+    assert_eq!(site.get(&format!("/s/{id}?unit=auto")).await.0, 400);
+}
+
+#[tokio::test]
+async fn the_automatic_unit_follows_the_series_and_an_override_wins() {
+    let site = site().await;
+    let cheap = site
+        .seed_rated(Realm::Poe1, "Standard", "Chaos Orb", 5.0, 200.0)
+        .await;
+    let dear = site.seed(Realm::Poe2, VAAL, "Mirror", 100.0).await;
+    let (_, _, page) = site.get(&format!("/s/{}", public_hex(&cheap))).await;
+    assert!(page.contains("CurrencyRerollRare"), "chaos axis: {page}");
+    let (_, _, page) = site
+        .get(&format!("/s/{}?unit=divine", public_hex(&cheap)))
+        .await;
+    assert!(page.contains("CurrencyModValues"), "divine on request");
+    let (_, _, page) = site.get(&format!("/s/{}", public_hex(&dear))).await;
+    assert!(page.contains("CurrencyModValues"), "divine axis");
+    let (_, _, page) = site
+        .get(&format!("/s/{}?unit=base", public_hex(&dear)))
+        .await;
+    assert!(page.contains("CurrencyAddModToRare"), "exalted on request");
 }
 
 #[tokio::test]
@@ -567,7 +608,7 @@ async fn tracking_a_link_registers_prices_once_and_redirects_to_the_page() {
     let (status, _, body) = site.get(&location).await;
     assert_eq!(status, 200);
     assert!(
-        body.contains("Mirror") && body.contains("divine</td>"),
+        body.contains("Mirror") && body.contains(r#"alt="divine""#),
         "priced at once"
     );
     no_seller(&body);
@@ -708,6 +749,10 @@ async fn every_page_carries_a_csp_that_allows_the_theme_script_by_hash() {
     let csp = headers["content-security-policy"].to_str().unwrap();
     assert!(
         csp.contains(&format!("script-src 'self' 'sha256-{hash}'")),
+        "{csp}"
+    );
+    assert!(
+        csp.contains("img-src 'self' data: https://web.poecdn.com;"),
         "{csp}"
     );
     assert!(csp.contains("frame-ancestors 'none'") && csp.contains("default-src 'self'"));
