@@ -439,7 +439,12 @@ pub struct BudgetStatus {
 /// First snapshots of new searches, taken at once.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct InteractiveBudget {
+    /// The cap an hour while the schedule is behind or stretched, or its state is unknown.
     pub limit_per_hour: u32,
+    /// The ceiling an hour while the schedule has slack; never below `limit_per_hour`.
+    pub burst_limit_per_hour: u32,
+    /// Whether the lane is adaptive now (the schedule has slack, so the ceiling applies) or capped.
+    pub adaptive: bool,
     /// Taken in the last hour.
     pub used_last_hour: u32,
 }

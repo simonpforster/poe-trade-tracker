@@ -182,7 +182,10 @@ pub async fn register_search(
     }
 
     let mut record = registration.search;
-    if record.state == SearchState::Pending && state.limits.take_interactive(now) {
+    // Decided once per new search; reads published figures, never the database.
+    let slack =
+        record.state == SearchState::Pending && state.status.status().scheduler.has_slack(now);
+    if record.state == SearchState::Pending && state.limits.take_interactive(now, slack) {
         let due = DueSearch {
             id: record.id,
             search: search.clone(),

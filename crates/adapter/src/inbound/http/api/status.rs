@@ -12,6 +12,7 @@ use super::dto::{
     BudgetStatus, InteractiveBudget, QueueStatus, ScheduledBudget, SchedulerStatus, Status,
 };
 use super::error::{ApiError, Problem};
+use super::limits::InteractiveUse;
 
 /// Budget use, trade queue depth, the tier stretch factor and whether the trade client is held back.
 ///
@@ -29,12 +30,13 @@ use super::error::{ApiError, Problem};
     )
 )]
 pub async fn get(State(state): State<ApiState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    let (used, limit) = state.limits.interactive_use(state.clock.now());
-    let body = view(&state.status.status(), used, limit);
+    let now = state.clock.now();
+    let figures = state.status.status();
+    let body = view(&figures, state.limits.interactive_use(now), now);
     cache::json(&headers, StatusCode::OK, &body, Cache::Brief)
 }
 
-fn view(figures: &Figures, interactive_used: u32, interactive_limit: u32) -> Status {
+fn view(figures: &Figures, interactive: InteractiveUse, now: i64) -> Status {
     let observed = figures.scheduler.observed;
     Status {
         scheduler: SchedulerStatus {
@@ -45,8 +47,10 @@ fn view(figures: &Figures, interactive_used: u32, interactive_limit: u32) -> Sta
         budget: BudgetStatus {
             sustained_per_hour: figures.trade.sustained_per_hour,
             interactive: InteractiveBudget {
-                limit_per_hour: interactive_limit,
-                used_last_hour: interactive_used,
+                limit_per_hour: interactive.cap,
+                burst_limit_per_hour: interactive.burst,
+                adaptive: figures.scheduler.has_slack(now),
+                used_last_hour: interactive.used,
             },
             scheduled: ScheduledBudget {
                 // Until the limits are known the scheduler paces at a fallback, not a measure.

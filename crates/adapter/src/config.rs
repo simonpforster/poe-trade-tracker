@@ -32,6 +32,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("REGISTER_PER_IP_DAY", "25"),
     ("REGISTER_GLOBAL_HOUR", "200"),
     ("INTERACTIVE_PER_HOUR", "9"),
+    ("INTERACTIVE_BURST_PER_HOUR", "20"),
     ("SERVICE_TOKENS", ""),
 ];
 
@@ -220,6 +221,8 @@ pub struct ApiConfig {
     pub register_global_hour: u32,
     /// First snapshots of new searches an hour (the interactive share).
     pub interactive_per_hour: u32,
+    /// The most first snapshots an hour while the schedule has slack; never below `interactive_per_hour`.
+    pub interactive_burst_per_hour: u32,
     /// Services trusted to report views and to register without the limits.
     pub service_tokens: Vec<ServiceToken>,
 }
@@ -525,6 +528,7 @@ fn api_config(
     let register_per_ip_day = count("REGISTER_PER_IP_DAY", problems);
     let register_global_hour = count("REGISTER_GLOBAL_HOUR", problems);
     let interactive_per_hour = count("INTERACTIVE_PER_HOUR", problems);
+    let interactive_burst_per_hour = count("INTERACTIVE_BURST_PER_HOUR", problems);
     Some(ApiConfig {
         client_ip_header: header,
         trusted_proxies,
@@ -532,6 +536,7 @@ fn api_config(
         register_per_ip_day: register_per_ip_day?,
         register_global_hour: register_global_hour?,
         interactive_per_hour: interactive_per_hour?,
+        interactive_burst_per_hour: interactive_burst_per_hour?,
         service_tokens,
     })
 }
@@ -800,6 +805,7 @@ mod tests {
         let defaults = AppConfig::default().api;
         assert_eq!(defaults.client_ip_header, None);
         assert_eq!(defaults.interactive_per_hour, 9);
+        assert_eq!(defaults.interactive_burst_per_hour, 20);
     }
 
     #[test]
@@ -810,6 +816,7 @@ mod tests {
             ("TRUSTED_PROXIES", "nope"),
             ("REGISTER_PER_IP_HOUR", "0"),
             ("INTERACTIVE_PER_HOUR", "-1"),
+            ("INTERACTIVE_BURST_PER_HOUR", "-1"),
         ] {
             let err = AppConfig::from_lookup(lookup(&[(name, bad)])).unwrap_err();
             assert!(err.to_string().contains(name), "{name}={bad}: {err}");

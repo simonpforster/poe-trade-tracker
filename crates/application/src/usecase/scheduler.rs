@@ -207,6 +207,8 @@ impl Scheduler {
             if due.is_empty() {
                 pages += 1;
                 if pages >= MAX_EMPTY_PAGES {
+                    // Idle is the most slack there is, and the status should say so.
+                    self.observe(0).await?;
                     return Ok(Step::Idle);
                 }
                 continue;
@@ -224,7 +226,8 @@ impl Scheduler {
         }
     }
 
-    async fn price(&self, mut search: DueSearch) -> Result<Step, RepoError> {
+    /// Publish this slot's figures and return the stretch factor.
+    async fn observe(&self, overdue_s: i64) -> Result<f64, RepoError> {
         let scores = self.searches.active_scores().await?;
         let share = self.scheduled_per_hour();
         let stretch = stretch_factor(&scores, share);
@@ -232,9 +235,16 @@ impl Scheduler {
             stretch_factor: stretch,
             demand_per_hour: demand_per_hour(&scores),
             share_per_hour: share,
+            overdue_s,
             at: self.clock.now(),
         });
         self.note_stretch(stretch);
+        Ok(stretch)
+    }
+
+    async fn price(&self, mut search: DueSearch) -> Result<Step, RepoError> {
+        let overdue_s = self.clock.now().saturating_sub(search.next_due).max(0);
+        let stretch = self.observe(overdue_s).await?;
         search.interval_s = stretched_interval_s(Tier::for_score(search.demand_score), stretch);
         let id = search.id;
         match self.pricing.price(&search, TradePriority::Background).await {

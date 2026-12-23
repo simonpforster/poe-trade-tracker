@@ -22,7 +22,7 @@ use poe_trade_tracker_application::testing::{
     FixedTradeStatus, RecordingDemand, StubRateSource, StubTradeSearch,
 };
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricingService};
-use poe_trade_tracker_application::usecase::status::StatusService;
+use poe_trade_tracker_application::usecase::status::{SchedulerReport, StatusService};
 
 pub struct Stack {
     pub pool: SqlitePool,
@@ -31,6 +31,8 @@ pub struct Stack {
     pub leagues: Arc<SqliteLeagueRepository>,
     pub trade: Arc<StubTradeSearch>,
     pub demand: Arc<RecordingDemand>,
+    /// What the status reads; a test attaches a scheduler to it with `with_report`.
+    pub report: Arc<SchedulerReport>,
     _dir: tempfile::TempDir,
 }
 
@@ -45,6 +47,7 @@ impl Stack {
             leagues: Arc::new(SqliteLeagueRepository::new(pool.clone())),
             trade: Arc::new(StubTradeSearch::answering(answers)),
             demand: Arc::new(RecordingDemand::default()),
+            report: Arc::default(),
             pool,
             _dir: dir,
         }
@@ -74,7 +77,7 @@ impl Stack {
                 demand: self.demand.clone(),
                 status: Arc::new(StatusService::new(
                     Arc::new(FixedTradeStatus(TradeState::default())),
-                    Arc::default(),
+                    self.report.clone(),
                     clock.clone(),
                 )),
                 clock,

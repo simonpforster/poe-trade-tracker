@@ -26,6 +26,7 @@ use poe_trade_tracker_application::testing::FixedBudget;
 use poe_trade_tracker_application::testing::{FixedClock, StubRateSource, listing};
 use poe_trade_tracker_application::usecase::demand::{DemandCounter, DemandFlush};
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricedSnapshot, PricingError};
+use poe_trade_tracker_application::usecase::scheduler::{Scheduler, Step};
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::search::Search;
@@ -361,6 +362,69 @@ async fn the_interactive_cap_and_trade_failures_leave_a_pending_search() {
     let reply = failing.register_query("Three").await;
     assert_eq!(reply.status, StatusCode::CREATED);
     assert_eq!(reply.json()["state"], "pending");
+}
+
+/// A real scheduler, publishing to the status the API reads, with the clock at `T0`.
+fn scheduler_for(api: &Api) -> Scheduler {
+    let clock = Arc::new(FixedClock::at(T0));
+    let rates = StubRateSource::with(Realm::Poe2, 300.0, &[("chaos", 10.0)]);
+    Scheduler::new(
+        api.searches.clone(),
+        Arc::new(api.pricing(rates, clock.clone())),
+        Arc::new(FixedBudget::of(90.0)),
+        clock,
+    )
+    .with_report(api.report.clone())
+}
+
+#[tokio::test]
+async fn the_interactive_lane_goes_past_its_cap_while_the_schedule_has_slack() {
+    let answers = (0..5).map(|_| Ok(three())).collect();
+    let api = start_with(answers, |c| {
+        c.interactive_per_hour = 2;
+        c.interactive_burst_per_hour = 4;
+    })
+    .await;
+    // No scheduler published yet: the fixed cap.
+    let before = api.get("/api/v1/status").await.json();
+    assert_eq!(before["budget"]["interactive"]["adaptive"], false);
+    assert_eq!(before["budget"]["interactive"]["burst_limit_per_hour"], 4);
+
+    // Nothing is due, so the scheduler publishes an idle, unstretched slot.
+    assert_eq!(scheduler_for(&api).step().await, Step::Idle);
+    for item in ["One", "Two", "Three", "Four"] {
+        assert_eq!(
+            api.register_query(item).await.json()["state"],
+            "active",
+            "{item}"
+        );
+    }
+    // The ceiling holds with slack: the fifth waits for the scheduler.
+    assert_eq!(api.register_query("Five").await.json()["state"], "pending");
+    assert_eq!(api.trade.priorities.lock().unwrap().len(), 4);
+
+    let status = api.get("/api/v1/status").await.json();
+    assert_eq!(status["budget"]["interactive"]["adaptive"], true);
+    assert_eq!(status["budget"]["interactive"]["used_last_hour"], 4);
+    assert_eq!(status["budget"]["interactive"]["limit_per_hour"], 2);
+}
+
+#[tokio::test]
+async fn the_interactive_cap_holds_once_the_schedule_is_behind() {
+    let answers = (0..4).map(|_| Ok(three())).collect();
+    let api = start_with(answers, |c| {
+        c.interactive_per_hour = 1;
+        c.interactive_burst_per_hour = 4;
+    })
+    .await;
+    // A search ten minutes overdue, which the scheduler prices: a backlog of many slots.
+    api.seed(Realm::Poe2, "Standard", "Old", T0 - 600).await;
+    assert!(matches!(scheduler_for(&api).step().await, Step::Priced(_)));
+    let status = api.get("/api/v1/status").await.json();
+    assert_eq!(status["budget"]["interactive"]["adaptive"], false);
+
+    assert_eq!(api.register_query("One").await.json()["state"], "active");
+    assert_eq!(api.register_query("Two").await.json()["state"], "pending");
 }
 
 #[tokio::test]
@@ -899,6 +963,15 @@ async fn status_reports_an_idle_service_and_the_interactive_use_without_counting
     assert!(idle["budget"]["sustained_per_hour"].is_null());
     assert!(idle["budget"]["scheduled"]["demand_per_hour"].is_null());
     assert_eq!(idle["budget"]["interactive"]["used_last_hour"], 0);
+    assert_eq!(idle["budget"]["interactive"]["adaptive"], false);
+    assert!(
+        idle["budget"]["interactive"]["burst_limit_per_hour"]
+            .as_u64()
+            .unwrap()
+            >= idle["budget"]["interactive"]["limit_per_hour"]
+                .as_u64()
+                .unwrap()
+    );
     assert!(
         idle["budget"]["interactive"]["limit_per_hour"]
             .as_u64()

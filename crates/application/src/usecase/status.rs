@@ -16,12 +16,42 @@ pub struct Observed {
     pub demand_per_hour: f64,
     /// Refreshes an hour the public share allows.
     pub share_per_hour: f64,
+    /// How long the longest overdue search had waited past its `next_due` at that slot; 0 when none was due.
+    pub overdue_s: i64,
     /// Unix seconds.
     pub at: i64,
 }
 
+/// The oldest an observation may be and still count as the schedule's state, at least
+/// this many seconds (and three slots, when slots are slower than that).
+const MIN_FRESH_S: i64 = 300;
+/// A search overdue by more than this many slots means the schedule is behind.
+const BEHIND_AFTER_SLOTS: i64 = 2;
+
+impl Observed {
+    /// The seconds between the scheduler's slots at the share it observed, rounded up.
+    fn slot_s(&self) -> i64 {
+        let secs = (3_600.0 / self.share_per_hour.max(f64::MIN_POSITIVE)).ceil();
+        std::time::Duration::try_from_secs_f64(secs)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(i64::MAX)
+    }
+
+    /// Whether the schedule has room to spare at `now`: nothing is stretched, no search
+    /// has waited more than about a slot, and the observation is recent. An old one says
+    /// nothing, since a held-off or stuck scheduler is not one with room.
+    #[must_use]
+    pub fn has_slack(&self, now: i64) -> bool {
+        let slot = self.slot_s();
+        now.saturating_sub(self.at) <= MIN_FRESH_S.max(slot.saturating_mul(3))
+            && self.stretch_factor <= 1.0
+            && self.overdue_s <= slot.saturating_mul(BEHIND_AFTER_SLOTS)
+    }
+}
+
 /// The scheduler's latest figures, shared with whoever serves the status. The scheduler
-/// writes it on each slot that prices a search; nothing else does.
+/// writes it on each slot that prices a search and on each idle one; nothing else does.
 #[derive(Default)]
 pub struct SchedulerReport {
     attached: AtomicBool,
@@ -53,6 +83,15 @@ pub struct SchedulerState {
     /// 1 when not stretched, and before the scheduler has priced anything.
     pub stretch_factor: f64,
     pub observed: Option<Observed>,
+}
+
+impl SchedulerState {
+    /// Whether the interactive lane may go past its fixed cap. With no scheduler, or one
+    /// that has not published yet, there is no slack to speak of.
+    #[must_use]
+    pub fn has_slack(&self, now: i64) -> bool {
+        self.running && self.observed.is_some_and(|o| o.has_slack(now))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -154,6 +193,7 @@ mod tests {
             stretch_factor: 1.4,
             demand_per_hour: 94.0,
             share_per_hour: 67.0,
+            overdue_s: 0,
             at: 990,
         };
         report.record(observed);
@@ -161,5 +201,50 @@ mod tests {
         assert!(status.scheduler.running);
         assert!((status.scheduler.stretch_factor - 1.4).abs() < f64::EPSILON);
         assert_eq!(status.scheduler.observed, Some(observed));
+    }
+
+    fn observed(stretch: f64, overdue_s: i64, at: i64) -> Observed {
+        Observed {
+            stretch_factor: stretch,
+            demand_per_hour: 10.0,
+            share_per_hour: 90.0, // a 40 s slot
+            overdue_s,
+            at,
+        }
+    }
+
+    fn state(running: bool, observed: Option<Observed>) -> SchedulerState {
+        SchedulerState {
+            running,
+            stretch_factor: 1.0,
+            observed,
+        }
+    }
+
+    #[test]
+    fn a_schedule_on_time_and_unstretched_has_slack() {
+        let s = state(true, Some(observed(1.0, 30, 1_000)));
+        assert!(s.has_slack(1_100));
+    }
+
+    #[test]
+    fn a_stretched_or_backlogged_schedule_has_none() {
+        assert!(!state(true, Some(observed(1.2, 0, 1_000))).has_slack(1_000));
+        assert!(!state(true, Some(observed(1.0, 81, 1_000))).has_slack(1_000));
+        assert!(state(true, Some(observed(1.0, 80, 1_000))).has_slack(1_000));
+    }
+
+    #[test]
+    fn no_scheduler_and_no_observation_mean_no_slack() {
+        assert!(!state(false, None).has_slack(0));
+        assert!(!state(true, None).has_slack(0));
+        assert!(!state(false, Some(observed(1.0, 0, 0))).has_slack(0));
+    }
+
+    #[test]
+    fn a_stale_observation_has_none() {
+        let s = state(true, Some(observed(1.0, 0, 1_000)));
+        assert!(s.has_slack(1_300));
+        assert!(!s.has_slack(1_301));
     }
 }

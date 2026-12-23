@@ -82,11 +82,20 @@ impl Default for Windows {
     }
 }
 
+/// The interactive lane's use in the last hour against its two limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InteractiveUse {
+    pub used: u32,
+    pub cap: u32,
+    pub burst: u32,
+}
+
 pub struct Limits {
     per_client_hour: u32,
     per_client_day: u32,
     global_hour: u32,
     interactive_hour: u32,
+    interactive_burst_hour: u32,
     windows: Mutex<Windows>,
 }
 
@@ -117,6 +126,9 @@ impl Limits {
             per_client_day: config.register_per_ip_day,
             global_hour: config.register_global_hour,
             interactive_hour: config.interactive_per_hour,
+            interactive_burst_hour: config
+                .interactive_burst_per_hour
+                .max(config.interactive_per_hour),
             windows: Mutex::default(),
         }
     }
@@ -175,21 +187,29 @@ impl Limits {
         }
     }
 
-    /// First snapshots taken in the last hour, and the most an hour allows.
-    pub fn interactive_use(&self, now: i64) -> (u32, u32) {
+    /// First snapshots taken in the last hour, the cap an hour, and the burst ceiling.
+    pub fn interactive_use(&self, now: i64) -> InteractiveUse {
         let mut w = self.lock();
         drop_before(&mut w.interactive, now - HOUR);
-        (
-            u32::try_from(w.interactive.len()).unwrap_or(u32::MAX),
-            self.interactive_hour,
-        )
+        InteractiveUse {
+            used: u32::try_from(w.interactive.len()).unwrap_or(u32::MAX),
+            cap: self.interactive_hour,
+            burst: self.interactive_burst_hour,
+        }
     }
 
-    /// Whether a first snapshot may go through the interactive lane now.
-    pub fn take_interactive(&self, now: i64) -> bool {
+    /// Whether a first snapshot may go through the interactive lane now. The fixed cap
+    /// holds unless the schedule has `slack`, which lifts it to the burst ceiling: the
+    /// ceiling keeps a burst from spending the 6 hour window, whatever the slack says.
+    pub fn take_interactive(&self, now: i64, slack: bool) -> bool {
         let mut w = self.lock();
         drop_before(&mut w.interactive, now - HOUR);
-        if w.interactive.len() >= self.interactive_hour as usize {
+        let limit = if slack {
+            self.interactive_burst_hour
+        } else {
+            self.interactive_hour
+        };
+        if w.interactive.len() >= limit as usize {
             return false;
         }
         w.interactive.push_back(now);
@@ -207,6 +227,7 @@ mod tests {
             per_client_day: day,
             global_hour: global,
             interactive_hour: interactive,
+            interactive_burst_hour: interactive * 2,
             windows: Mutex::default(),
         }
     }
@@ -248,12 +269,16 @@ mod tests {
     #[test]
     fn interactive_use_counts_the_last_hour_only() {
         let l = limits(1, 1, 1, 2);
-        assert_eq!(l.interactive_use(0), (0, 2));
-        assert!(l.take_interactive(10));
-        assert!(l.take_interactive(20));
-        assert!(!l.take_interactive(30));
-        assert_eq!(l.interactive_use(30), (2, 2));
-        assert_eq!(l.interactive_use(HOUR + 15), (1, 2));
+        let use_at = |l: &Limits, t| {
+            let u = l.interactive_use(t);
+            (u.used, u.cap, u.burst)
+        };
+        assert_eq!(use_at(&l, 0), (0, 2, 4));
+        assert!(l.take_interactive(10, false));
+        assert!(l.take_interactive(20, false));
+        assert!(!l.take_interactive(30, false));
+        assert_eq!(use_at(&l, 30), (2, 2, 4));
+        assert_eq!(use_at(&l, HOUR + 15), (1, 2, 4));
     }
 
     #[test]
@@ -309,9 +334,39 @@ mod tests {
     #[test]
     fn the_interactive_lane_has_a_cap_an_hour() {
         let l = limits(1, 1, 1, 2);
-        assert!(l.take_interactive(0));
-        assert!(l.take_interactive(10));
-        assert!(!l.take_interactive(20));
-        assert!(l.take_interactive(HOUR + 1));
+        assert!(l.take_interactive(0, false));
+        assert!(l.take_interactive(10, false));
+        assert!(!l.take_interactive(20, false));
+        assert!(l.take_interactive(HOUR + 1, false));
+    }
+
+    #[test]
+    fn slack_lifts_the_cap_to_the_burst_ceiling_and_no_further() {
+        let l = limits(1, 1, 1, 2); // cap 2, ceiling 4
+        for t in 0..4 {
+            assert!(l.take_interactive(t, true), "{t}");
+        }
+        assert!(!l.take_interactive(5, true), "the ceiling holds with slack");
+        assert!(!l.take_interactive(6, false));
+    }
+
+    #[test]
+    fn once_behind_the_cap_applies_to_what_a_burst_already_took() {
+        let l = limits(1, 1, 1, 2);
+        for t in 0..3 {
+            assert!(l.take_interactive(t, true));
+        }
+        assert!(!l.take_interactive(10, false), "3 taken is over a cap of 2");
+        assert!(l.take_interactive(HOUR + 2, false), "the burst aged out");
+    }
+
+    #[test]
+    fn a_ceiling_under_the_cap_is_raised_to_it() {
+        let config = ApiConfig {
+            interactive_per_hour: 9,
+            interactive_burst_per_hour: 3,
+            ..crate::config::AppConfig::default().api
+        };
+        assert_eq!(Limits::new(&config).interactive_use(0).burst, 9);
     }
 }
