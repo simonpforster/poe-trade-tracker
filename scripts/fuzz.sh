@@ -41,7 +41,7 @@ case $cmd in
         seconds=${2:-60}
         for t in $(pick "${1:-all}"); do
             mkdir -p "$work/$t"
-            cp -n corpus/"$t"/* "$work/$t"/ 2>/dev/null || true
+            cp --update=none corpus/"$t"/* "$work/$t"/ 2>/dev/null || true
             echo "== $t ($seconds s)"
             cargo fuzz run "$t" "$work/$t" -- -max_total_time="$seconds" -timeout=20 \
                 -rss_limit_mb=2048 -max_len="$(max_len "$t")" -print_final_stats=1
