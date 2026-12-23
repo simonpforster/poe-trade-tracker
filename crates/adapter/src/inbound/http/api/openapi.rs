@@ -6,12 +6,12 @@ use utoipa::openapi::OpenApi as Spec;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
-use super::{dto, error, history, leagues, searches, status, views};
+use super::{batch, dto, error, history, leagues, searches, status, views};
 
 /// The API contract version, bumped by hand when the contract changes: minor for an
 /// additive change, major for a breaking one (which also needs a new path prefix).
 /// Not the crate version: release PRs would otherwise fail the drift check.
-pub const API_VERSION: &str = "1.3.0";
+pub const API_VERSION: &str = "1.4.0";
 
 #[derive(OpenApi)]
 #[openapi(
@@ -25,6 +25,7 @@ Every JSON read of data carries an ETag and answers If-None-Match with 304. Clos
     ),
     paths(
         searches::register,
+        batch::register,
         searches::get,
         searches::listings,
         views::report,
@@ -56,6 +57,13 @@ Every JSON read of data carries an ETag and answers If-None-Match with 304. Clos
         dto::RegisterRequest,
         dto::RegisterByLink,
         dto::RegisterByQuery,
+        batch::BatchRequest,
+        batch::BatchItem,
+        batch::BatchByLink,
+        batch::BatchByQuery,
+        batch::BatchResponse,
+        batch::BatchItemResult,
+        batch::ItemResult,
         dto::ViewsRequest,
         dto::ViewItem,
         dto::ViewKind,

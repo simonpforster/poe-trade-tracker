@@ -49,6 +49,10 @@ const WAKE_WINDOW_S: i64 = 3_600;
 /// holds the write lock for long.
 pub(super) const CHUNK: usize = 200;
 
+/// Searches registered per transaction: each is an insert and a read, so a transaction of this
+/// many stays short even on a slow disk.
+const REGISTER_CHUNK: usize = 20;
+
 /// `?n, ?n+1, …` for `count` placeholders from `first`.
 fn placeholders(first: usize, count: usize) -> String {
     (first..first + count)
@@ -137,6 +141,65 @@ pub(super) fn browse_sql(sort: BrowseSort, with_cursor: bool) -> String {
     )
 }
 
+/// Searches by public id, as a full record (the ids bound).
+pub(super) fn find_many_sql(ids: usize) -> String {
+    format!(
+        "SELECT {COLUMNS} FROM searches s JOIN leagues l ON l.id = s.league_id
+         WHERE s.public_id IN ({})",
+        placeholders(1, ids)
+    )
+}
+
+/// Insert one search if it is new and read it back, inside the caller's transaction.
+async fn register_in(
+    tx: &mut sqlx::SqliteConnection,
+    search: &Search,
+    interval_s: u32,
+    now: i64,
+) -> Result<Registration, RepoError> {
+    let league = ensure(&mut *tx, search.realm(), search.league(), now)
+        .await
+        .db()?;
+    let state = if league.ended_at.is_some() {
+        SearchState::Ended
+    } else {
+        SearchState::Pending
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO searches
+             (public_id, hash, league_id, canon_version, query, label, created_at, state,
+              interval_s, next_due, last_view)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (hash) DO NOTHING",
+    )
+    .bind(search.public_id().as_slice())
+    .bind(search.hash().as_slice())
+    .bind(league.id)
+    .bind(i64::from(search.canon_version()))
+    .bind(search.canonical())
+    .bind(search.label())
+    .bind(now)
+    .bind(state.as_str())
+    .bind(i64::from(interval_s))
+    .bind(now)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .db()?;
+    let row = sqlx::query_as::<_, SearchRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM searches s JOIN leagues l ON l.id = s.league_id
+         WHERE s.hash = ?"
+    )))
+    .bind(search.hash().as_slice())
+    .fetch_one(&mut *tx)
+    .await
+    .db()?;
+    Ok(Registration {
+        search: row.record()?,
+        created: inserted.rows_affected() == 1,
+    })
+}
+
 #[derive(sqlx::FromRow)]
 struct SearchRow {
     id: i64,
@@ -207,48 +270,26 @@ impl SearchRepository for SqliteSearchRepository {
         now: i64,
     ) -> Result<Registration, RepoError> {
         let mut tx = self.pool.begin().await.db()?;
-        let league = ensure(&mut tx, search.realm(), search.league(), now)
-            .await
-            .db()?;
-        let state = if league.ended_at.is_some() {
-            SearchState::Ended
-        } else {
-            SearchState::Pending
-        };
-        let inserted = sqlx::query(
-            "INSERT INTO searches
-                 (public_id, hash, league_id, canon_version, query, label, created_at, state,
-                  interval_s, next_due, last_view)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT (hash) DO NOTHING",
-        )
-        .bind(search.public_id().as_slice())
-        .bind(search.hash().as_slice())
-        .bind(league.id)
-        .bind(i64::from(search.canon_version()))
-        .bind(search.canonical())
-        .bind(search.label())
-        .bind(now)
-        .bind(state.as_str())
-        .bind(i64::from(interval_s))
-        .bind(now)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .db()?;
-        let row = sqlx::query_as::<_, SearchRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM searches s JOIN leagues l ON l.id = s.league_id
-             WHERE s.hash = ?"
-        )))
-        .bind(search.hash().as_slice())
-        .fetch_one(&mut *tx)
-        .await
-        .db()?;
+        let registration = register_in(&mut tx, search, interval_s, now).await?;
         tx.commit().await.db()?;
-        Ok(Registration {
-            search: row.record()?,
-            created: inserted.rows_affected() == 1,
-        })
+        Ok(registration)
+    }
+
+    async fn register_many(
+        &self,
+        searches: &[Search],
+        interval_s: u32,
+        now: i64,
+    ) -> Result<Vec<Registration>, RepoError> {
+        let mut done = Vec::with_capacity(searches.len());
+        for chunk in searches.chunks(REGISTER_CHUNK) {
+            let mut tx = self.pool.begin().await.db()?;
+            for search in chunk {
+                done.push(register_in(&mut tx, search, interval_s, now).await?);
+            }
+            tx.commit().await.db()?;
+        }
+        Ok(done)
     }
 
     async fn find(
@@ -265,6 +306,25 @@ impl SearchRepository for SqliteSearchRepository {
         .db()?
         .map(|row| row.record())
         .transpose()
+    }
+
+    async fn find_many(
+        &self,
+        public_ids: &[[u8; PUBLIC_ID_BYTES]],
+    ) -> Result<HashMap<[u8; PUBLIC_ID_BYTES], SearchRecord>, RepoError> {
+        let mut found = HashMap::new();
+        for chunk in public_ids.chunks(CHUNK) {
+            let mut query =
+                sqlx::query_as::<_, SearchRow>(sqlx::AssertSqlSafe(find_many_sql(chunk.len())));
+            for id in chunk {
+                query = query.bind(id.as_slice());
+            }
+            for row in query.fetch_all(&self.pool).await.db()? {
+                let record = row.record()?;
+                found.insert(record.public_id, record);
+            }
+        }
+        Ok(found)
     }
 
     async fn next_due(&self, now: i64, limit: u32) -> Result<Vec<DueSearch>, RepoError> {

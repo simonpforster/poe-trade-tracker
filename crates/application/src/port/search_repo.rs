@@ -122,10 +122,26 @@ pub trait SearchRepository: Send + Sync {
         now: i64,
     ) -> Result<Registration, RepoError>;
 
+    /// [`register`](Self::register) for many searches, answered in the order given. Written in
+    /// small transactions, so a long list never holds the write lock for long; a failure part
+    /// way leaves the earlier ones registered, which a repeat reports as already tracked.
+    async fn register_many(
+        &self,
+        searches: &[Search],
+        interval_s: u32,
+        now: i64,
+    ) -> Result<Vec<Registration>, RepoError>;
+
     async fn find(
         &self,
         public_id: &[u8; PUBLIC_ID_BYTES],
     ) -> Result<Option<SearchRecord>, RepoError>;
+
+    /// The searches with these public ids, read in chunks; unknown ids are left out.
+    async fn find_many(
+        &self,
+        public_ids: &[[u8; PUBLIC_ID_BYTES]],
+    ) -> Result<HashMap<[u8; PUBLIC_ID_BYTES], SearchRecord>, RepoError>;
 
     /// Pending and active searches due at `now`, the longest overdue first.
     /// A stored search that can't be rebuilt is logged and left out (and moved a day

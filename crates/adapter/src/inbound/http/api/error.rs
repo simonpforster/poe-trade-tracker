@@ -177,6 +177,18 @@ impl ApiError {
         }
     }
 
+    /// The body of the response this error would be, for a problem inside a 200 answer.
+    #[must_use]
+    pub fn into_problem(self) -> Problem {
+        Problem {
+            kind: format!("/api/v1/docs#problem-{}", self.kind.name()),
+            title: self.kind.title().to_string(),
+            status: self.kind.status().as_u16(),
+            detail: self.detail,
+            retry_after_s: self.retry_after_s,
+        }
+    }
+
     #[cfg(test)]
     pub fn kind(&self) -> Kind {
         self.kind
@@ -210,13 +222,9 @@ impl From<RepoError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.kind.status();
-        let problem = Problem {
-            kind: format!("/api/v1/docs#problem-{}", self.kind.name()),
-            title: self.kind.title().to_string(),
-            status: status.as_u16(),
-            detail: self.detail,
-            retry_after_s: self.retry_after_s,
-        };
+        let retry_after_s = self.retry_after_s;
+        let kind = self.kind;
+        let problem = self.into_problem();
         let body = serde_json::to_vec(&problem).unwrap_or_default();
         let mut response = (status, body).into_response();
         let headers = response.headers_mut();
@@ -225,10 +233,10 @@ impl IntoResponse for ApiError {
             HeaderValue::from_static("application/problem+json"),
         );
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        if self.kind == Kind::Unauthorized {
+        if kind == Kind::Unauthorized {
             headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
-        if let Some(secs) = self.retry_after_s
+        if let Some(secs) = retry_after_s
             && let Ok(value) = HeaderValue::from_str(&secs.to_string())
         {
             headers.insert(header::RETRY_AFTER, value);

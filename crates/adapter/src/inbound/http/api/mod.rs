@@ -1,5 +1,6 @@
 //! REST API v1: JSON under `/api/v1`, its `OpenAPI` 3.1 spec and a docs page (ADR 0003).
 
+mod batch;
 mod cache;
 mod client;
 mod docs;
@@ -50,6 +51,8 @@ const VIEWS_BODY_LIMIT: usize = 128 * 1024;
 
 /// The registration body is a link or a query of at most 64 KiB; this leaves room for escaping.
 const REGISTER_BODY_LIMIT: usize = 256 * 1024;
+/// A batch is 200 registrations; most are links or small queries.
+const BATCH_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// The registration answers without its first snapshot after this long.
 const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_secs(15);
 
@@ -116,6 +119,12 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/searches",
             post(searches::register)
                 .layer(DefaultBodyLimit::max(REGISTER_BODY_LIMIT))
+                .fallback(only("POST")),
+        )
+        .route(
+            "/api/v1/searches/batch",
+            post(batch::register)
+                .layer(DefaultBodyLimit::max(BATCH_BODY_LIMIT))
                 .fallback(only("POST")),
         )
         .route(

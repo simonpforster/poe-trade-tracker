@@ -1,0 +1,4 @@
+POST /api/v1/searches/batch
+Authorization: Bearer fuzz-secret
+
+{"searches":[{"realm":"poe2","league":"Fuzz#Seller","query":
