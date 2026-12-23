@@ -2,15 +2,16 @@
 
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
-use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as Spec;
+use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::{Modify, OpenApi};
 
-use super::{dto, error, history, leagues, searches, status};
+use super::{dto, error, history, leagues, searches, status, views};
 
 /// The API contract version, bumped by hand when the contract changes: minor for an
 /// additive change, major for a breaking one (which also needs a new path prefix).
 /// Not the crate version: release PRs would otherwise fail the drift check.
-pub const API_VERSION: &str = "1.1.0";
+pub const API_VERSION: &str = "1.2.0";
 
 #[derive(OpenApi)]
 #[openapi(
@@ -26,6 +27,7 @@ Every JSON read of data carries an ETag and answers If-None-Match with 304. Clos
         searches::register,
         searches::get,
         searches::listings,
+        views::report,
         history::history,
         history::latest,
         leagues::list,
@@ -54,8 +56,13 @@ Every JSON read of data carries an ETag and answers If-None-Match with 304. Clos
         dto::RegisterRequest,
         dto::RegisterByLink,
         dto::RegisterByQuery,
+        dto::ViewsRequest,
+        dto::ViewItem,
+        dto::ViewKind,
+        dto::ViewsAccepted,
         error::Problem,
     )),
+    modifiers(&ServiceToken),
     tags(
         (name = "searches", description = "Register searches and read their prices."),
         (name = "leagues", description = "Leagues and the searches in them."),
@@ -63,6 +70,27 @@ Every JSON read of data carries an ETag and answers If-None-Match with 304. Clos
     )
 )]
 struct ApiDoc;
+
+/// The `serviceToken` scheme: a static secret a service sends as a bearer token.
+struct ServiceToken;
+
+impl Modify for ServiceToken {
+    fn modify(&self, openapi: &mut Spec) {
+        let components = openapi.components.get_or_insert_with(Default::default);
+        components.add_security_scheme(
+            "serviceToken",
+            SecurityScheme::Http(
+                HttpBuilder::new()
+                    .scheme(HttpAuthScheme::Bearer)
+                    .description(Some(
+                        "A static token for a trusted service such as poe-queue; the service \
+stores only its SHA-256. Not for browsers.",
+                    ))
+                    .build(),
+            ),
+        );
+    }
+}
 
 #[must_use]
 pub fn spec() -> Spec {

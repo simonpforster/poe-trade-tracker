@@ -93,7 +93,7 @@ pub async fn submit(
         Ok(search) => search,
         Err(error) => return render(StatusCode::BAD_REQUEST, view(error.to_string()), None),
     };
-    match register_search(&state, client, &search).await {
+    match register_search(&state, client, &search, false).await {
         Ok((record, _)) => {
             Ok(Redirect::to(&format!("/s/{}", hex(&record.public_id))).into_response())
         }

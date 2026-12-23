@@ -1,0 +1,4 @@
+POST /api/v1/searches
+Authorization: Bearer fuzz-secret
+
+{"realm":"poe2","league":"Fuzz League","query":{"type":"Fuzz Orb"},"client":"ffeeddccbbaa99887766554433221100"}

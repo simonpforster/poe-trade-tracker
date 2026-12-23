@@ -13,7 +13,9 @@ mod leagues;
 mod limits;
 mod openapi;
 mod searches;
+mod service;
 mod status;
+mod views;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +45,9 @@ pub(crate) use extract::parse_id;
 pub use openapi::{API_VERSION, spec_json};
 pub use searches::{RegisterError, register_search};
 
+/// A views batch is at most 500 items of about 100 bytes; this leaves room for escaping.
+const VIEWS_BODY_LIMIT: usize = 128 * 1024;
+
 /// The registration body is a link or a query of at most 64 KiB; this leaves room for escaping.
 const REGISTER_BODY_LIMIT: usize = 256 * 1024;
 /// The registration answers without its first snapshot after this long.
@@ -63,6 +68,7 @@ pub struct ApiState {
     pub first_snapshot_wait: Duration,
     pub(crate) limits: Arc<limits::Limits>,
     pub(crate) clients: Arc<client::ClientResolver>,
+    pub(crate) service_tokens: Arc<service::ServiceTokens>,
 }
 
 /// The ports the API stands on.
@@ -90,12 +96,13 @@ impl ApiState {
             first_snapshot_wait: FIRST_SNAPSHOT_WAIT,
             limits: Arc::new(limits::Limits::new(config)),
             clients: Arc::new(client::ClientResolver::new(config)),
+            service_tokens: Arc::new(service::ServiceTokens::new(config)),
         }
     }
 
     /// A view feeds demand, except that a client may only wake so many dormant searches an hour.
     pub(crate) fn count_view(&self, record: &SearchRecord, client: ClientKey) {
-        if record.state == SearchState::Dormant && !self.limits.take_wake(client, self.clock.now())
+        if record.state == SearchState::Dormant && !self.limits.take_wake(&client, self.clock.now())
         {
             return;
         }
@@ -109,6 +116,12 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/searches",
             post(searches::register)
                 .layer(DefaultBodyLimit::max(REGISTER_BODY_LIMIT))
+                .fallback(only("POST")),
+        )
+        .route(
+            "/api/v1/views",
+            post(views::report)
+                .layer(DefaultBodyLimit::max(VIEWS_BODY_LIMIT))
                 .fallback(only("POST")),
         )
         .route("/api/v1/searches/{id}", read(searches::get))

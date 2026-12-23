@@ -1,10 +1,13 @@
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
 use poe_trade_tracker_application::port::RepoError;
 use poe_trade_tracker_application::port::search_repo::{
     BrowseSort, Cursor, Demand, DueSearch, MAX_PAGE, Page, Registration, SearchId, SearchRecord,
-    SearchRepository,
+    SearchRepository, TierBand,
 };
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
@@ -42,9 +45,72 @@ pub(super) const NEXT_DUE_SQL: &str = "SELECT s.id, s.public_id, s.hash, s.query
 const MAX_WAKES_PER_HOUR: i64 = 30;
 const WAKE_WINDOW_S: i64 = 3_600;
 
+/// Searches written per statement of a batch: each commits on its own, so a big batch never
+/// holds the write lock for long.
+pub(super) const CHUNK: usize = 200;
+
+/// `?n, ?n+1, …` for `count` placeholders from `first`.
+fn placeholders(first: usize, count: usize) -> String {
+    (first..first + count)
+        .map(|n| format!("?{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Pull `next_due` forward to the last snapshot plus the tier's interval, for the given
+/// active searches. Binds `(min_score, interval)` per band, then the `ids` ids.
+pub(super) fn pull_forward_sql(bands: usize, ids: usize) -> String {
+    let mut cases = String::new();
+    for i in 1..=bands {
+        let _ = write!(
+            cases,
+            " WHEN demand_score >= ?{} THEN ?{}",
+            2 * i - 1,
+            2 * i
+        );
+    }
+    // A search with no snapshot yet, or under the lowest band, keeps its `next_due`
+    // (the NULL falls through to the COALESCE). The snapshot index answers `MAX(taken_at)`.
+    let last = "(SELECT MAX(taken_at) FROM snapshots WHERE search_id = searches.id)";
+    // A `next_due` a retry backoff set (`retry_due`) is left alone, or a failing search
+    // would be retried at every flush.
+    format!(
+        "UPDATE searches SET next_due = MIN(next_due, COALESCE(
+             {last} + CASE{cases} END, next_due))
+         WHERE id IN ({}) AND state = 'active' AND next_due <> retry_due",
+        placeholders(2 * bands + 1, ids)
+    )
+}
+
+/// Reset the dormancy clock of the given ids (`now`, then the ids).
+pub(super) fn touch_sql(ids: usize) -> String {
+    format!(
+        "UPDATE searches SET last_view = MAX(last_view, ?1) WHERE id IN ({})",
+        placeholders(2, ids)
+    )
+}
+
+/// Wake the dormant ones of the given ids for a service token: no cap, and not counted
+/// against the anonymous one (`now`, then the ids).
+pub(super) fn service_wake_sql(ids: usize) -> String {
+    format!(
+        "UPDATE searches SET state = 'active', next_due = ?1, interval_s = 86400, retry_due = 0
+         WHERE id IN ({}) AND state = 'dormant'",
+        placeholders(2, ids)
+    )
+}
+
+/// Searches by public id (the ids bound).
+pub(super) fn ids_of_sql(ids: usize) -> String {
+    format!(
+        "SELECT public_id, id FROM searches WHERE public_id IN ({})",
+        placeholders(1, ids)
+    )
+}
+
 /// Wake one dormant search (`now`, id, window start, cap) unless the cap is spent.
 pub(super) const WAKE_SQL: &str =
-    "UPDATE searches SET state = 'active', next_due = ?1, interval_s = 86400
+    "UPDATE searches SET state = 'active', next_due = ?1, interval_s = 86400, retry_due = 0
     WHERE id = ?2 AND state = 'dormant'
       AND (SELECT COUNT(*) FROM search_wakes WHERE at > ?3) < ?4";
 
@@ -218,11 +284,13 @@ impl SearchRepository for SqliteSearchRepository {
                     // it doesn't fill every pass; it stays for someone to look at.
                     bad += 1;
                     tracing::error!(search = row.id, %error, "a stored search can't be run");
-                    let moved = sqlx::query("UPDATE searches SET next_due = ? WHERE id = ?")
-                        .bind(now.saturating_add(86_400))
-                        .bind(row.id)
-                        .execute(&self.pool)
-                        .await;
+                    let moved = sqlx::query(
+                        "UPDATE searches SET next_due = ?1, retry_due = ?1 WHERE id = ?2",
+                    )
+                    .bind(now.saturating_add(86_400))
+                    .bind(row.id)
+                    .execute(&self.pool)
+                    .await;
                     if let Err(error) = moved {
                         tracing::error!(search = row.id, %error, "couldn't move a bad search aside");
                     }
@@ -338,6 +406,65 @@ impl SearchRepository for SqliteSearchRepository {
         tx.commit().await.db()
     }
 
+    async fn record_touches(&self, searches: &[SearchId], now: i64) -> Result<(), RepoError> {
+        for chunk in searches.chunks(CHUNK) {
+            let mut tx = self.pool.begin().await.db()?;
+            for sql in [touch_sql(chunk.len()), service_wake_sql(chunk.len())] {
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(now);
+                for id in chunk {
+                    query = query.bind(id.0);
+                }
+                query.execute(&mut *tx).await.db()?;
+            }
+            tx.commit().await.db()?;
+        }
+        Ok(())
+    }
+
+    async fn pull_forward(
+        &self,
+        bands: &[TierBand],
+        searches: &[SearchId],
+    ) -> Result<(), RepoError> {
+        if bands.is_empty() {
+            return Ok(());
+        }
+        for chunk in searches.chunks(CHUNK) {
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(pull_forward_sql(
+                bands.len(),
+                chunk.len(),
+            )));
+            for band in bands {
+                query = query.bind(band.min_score).bind(i64::from(band.interval_s));
+            }
+            for id in chunk {
+                query = query.bind(id.0);
+            }
+            query.execute(&self.pool).await.db()?;
+        }
+        Ok(())
+    }
+
+    async fn ids_of(
+        &self,
+        public_ids: &[[u8; PUBLIC_ID_BYTES]],
+    ) -> Result<HashMap<[u8; PUBLIC_ID_BYTES], SearchId>, RepoError> {
+        let mut found = HashMap::new();
+        for chunk in public_ids.chunks(CHUNK) {
+            let mut query =
+                sqlx::query_as::<_, (Vec<u8>, i64)>(sqlx::AssertSqlSafe(ids_of_sql(chunk.len())));
+            for id in chunk {
+                query = query.bind(id.as_slice());
+            }
+            for (public, id) in query.fetch_all(&self.pool).await.db()? {
+                if let Ok(public) = <[u8; PUBLIC_ID_BYTES]>::try_from(public) {
+                    found.insert(public, SearchId(id));
+                }
+            }
+        }
+        Ok(found)
+    }
+
     async fn active_scores(&self) -> Result<Vec<i64>, RepoError> {
         sqlx::query_scalar(ACTIVE_SCORES_SQL)
             .fetch_all(&self.pool)
@@ -347,7 +474,8 @@ impl SearchRepository for SqliteSearchRepository {
 
     async fn defer(&self, id: SearchId, next_due: i64) -> Result<(), RepoError> {
         sqlx::query(
-            "UPDATE searches SET next_due = ? WHERE id = ? AND state IN ('pending', 'active')",
+            "UPDATE searches SET next_due = ?1, retry_due = ?1
+             WHERE id = ?2 AND state IN ('pending', 'active')",
         )
         .bind(next_due)
         .bind(id.0)

@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderName, HeaderValue, Method, Request, header};
 use serde_json::json;
+use sha2::Digest as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt as _;
 
@@ -28,6 +29,8 @@ use poe_trade_tracker_domain::snapshot::Outcome;
 use poe_trade_tracker_domain::state::SearchState;
 
 const HOUR: i64 = 3_600;
+/// The service token the harness accepts: requests may carry it as a bearer token.
+const SERVICE_SECRET: &[u8] = b"fuzz-secret";
 const SELLER: &str = "FuzzSeller#0001";
 /// Searches of the seeded database: `/api/v1/searches/{id}` for these ids exist.
 pub const SEEDED: [&str; 2] = ["Fuzz Orb", "Fuzz Ring"];
@@ -59,6 +62,10 @@ fn harness() -> &'static Harness {
             config.api.register_per_ip_hour = u32::MAX;
             config.api.register_per_ip_day = u32::MAX;
             config.api.register_global_hour = u32::MAX;
+            config.api.service_tokens = vec![crate::config::ServiceToken {
+                name: "fuzz".into(),
+                hash: sha2::Sha256::digest(SERVICE_SECRET).into(),
+            }];
             build_app(pool, &config).expect("the app")
         });
         Harness {

@@ -156,7 +156,7 @@ What a public service changes:
 
 ## Not done
 
-- Authentication of any kind. The gateway is open and limited per IP (ADR 0003). A service token for poe-queue is a deferred idea (ADR 0003, future section).
+- User accounts and sessions. The gateway is open and limited per IP (ADR 0003). The one exception is a static service token for poe-queue (hashed in config, bearer header; ADR 0003, "poe-queue integration"), which exempts it from the limits and lets it report its users' views.
 - PoE1 currency exchange (`/api/trade/exchange`) tracking. Only item searches for now.
 - Alerts when a price moves.
 - Following a search from a temporary league into Standard.

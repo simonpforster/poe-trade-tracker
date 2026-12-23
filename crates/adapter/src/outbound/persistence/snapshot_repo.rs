@@ -339,7 +339,7 @@ impl SnapshotRepository for SqliteSnapshotRepository {
         // Only pending moves to the given state (and any search to expired). A search
         // that went dormant or ended while its request ran keeps that state.
         let updated = sqlx::query(
-            "UPDATE searches SET next_due = ?1,
+            "UPDATE searches SET next_due = ?1, retry_due = 0,
                  state = CASE WHEN state = 'ended' THEN 'ended'
                               WHEN ?2 = 'expired' THEN 'expired'
                               WHEN state = 'pending' THEN ?2
