@@ -13,6 +13,11 @@ pub fn encode(text: &str) -> String {
     })
 }
 
+/// The browse page of a league.
+pub fn league_href(realm: Realm, league: &str) -> String {
+    format!("/leagues/{}/{}", realm.as_str(), encode(league))
+}
+
 /// The search on the trade site, with its query in the link. `None` when that
 /// would be an unreasonably long URL.
 pub fn trade_url(realm: Realm, league: &str, canonical_query: &str) -> Option<String> {
