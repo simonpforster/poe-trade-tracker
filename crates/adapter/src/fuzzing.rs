@@ -59,6 +59,10 @@ fn harness() -> &'static Harness {
             let mut config = AppConfig::default();
             config.trade.url.clone_from(&site);
             config.poe2scout_url = site;
+            // Registrations would hit their limits after a few inputs and starve the parsers.
+            config.api.register_per_ip_hour = u32::MAX;
+            config.api.register_per_ip_day = u32::MAX;
+            config.api.register_global_hour = u32::MAX;
             build_app(pool, &config).expect("the app")
         });
         Harness {

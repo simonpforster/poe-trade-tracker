@@ -384,7 +384,7 @@ pub mod fuzzing {
 
     use std::time::{Duration, SystemTime};
 
-    use poe_trade_tracker_domain::Realm;
+    use poe_trade_tracker_domain::{CurrencyId, Realm};
 
     use super::{CategoryPage, CurrencyDto, HistoryPage, current_names, current_table, price_near};
 
@@ -415,7 +415,10 @@ pub mod fuzzing {
                     .collect();
                 if let Ok(table) = current_table(&listing, Realm::Poe2, "Standard", now) {
                     assert!(table.base_per_divine().is_finite() && table.base_per_divine() > 0.0);
-                    assert!(table.iter().all(|(_, rate)| rate.is_finite() && rate > 0.0));
+                    assert_eq!(
+                        table.rate(&CurrencyId::divine()),
+                        Some(table.base_per_divine())
+                    );
                 }
             }
             1 => {

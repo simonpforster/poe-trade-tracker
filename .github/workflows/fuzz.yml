@@ -1,10 +1,7 @@
 name: Fuzz
 
-# The cargo-fuzz targets in fuzz/ (nightly, libFuzzer), apart from ci.yml so that they never hold
-# up the Rust jobs there. A short smoke run on pull requests that touch a parser or the targets
-# (it replays the committed corpus and fuzzes each target for 30 s), and a longer run every
-# Monday. Crashing inputs are uploaded as an artefact. The same corpus replays on stable in
-# `cargo test`, which is what gates a merge.
+# Apart from ci.yml so that fuzzing never holds up the Rust jobs. The committed corpus also
+# replays on stable in `cargo test`, which is what gates a merge.
 
 on:
   pull_request:
