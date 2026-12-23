@@ -22,15 +22,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, any, get, post};
 
 use poe_trade_tracker_application::port::clock::Clock;
-use poe_trade_tracker_application::port::demand::DemandRecorder;
+use poe_trade_tracker_application::port::demand::{ClientKey, DemandRecorder};
 use poe_trade_tracker_application::port::league_repo::LeagueRepository;
-use poe_trade_tracker_application::port::search_repo::SearchRepository;
+use poe_trade_tracker_application::port::search_repo::{SearchRecord, SearchRepository};
 use poe_trade_tracker_application::port::snapshot_repo::SnapshotRepository;
 use poe_trade_tracker_application::usecase::pricing::PriceSearch;
+use poe_trade_tracker_domain::state::SearchState;
 
 use crate::config::ApiConfig;
 use error::{ApiError, Kind};
 
+pub(crate) use client::Client;
 pub(crate) use dto::{Unit, hex};
 pub(crate) use extract::parse_id;
 pub use openapi::{API_VERSION, spec_json};
@@ -81,6 +83,17 @@ impl ApiState {
             limits: Arc::new(limits::Limits::new(config)),
             clients: Arc::new(client::ClientResolver::new(config)),
         }
+    }
+}
+
+impl ApiState {
+    /// A view feeds demand, except that a client may only wake so many dormant searches an hour.
+    pub(crate) fn count_view(&self, record: &SearchRecord, client: ClientKey) {
+        if record.state == SearchState::Dormant && !self.limits.take_wake(client, self.clock.now())
+        {
+            return;
+        }
+        self.demand.record_view(record.id, client);
     }
 }
 

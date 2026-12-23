@@ -9,8 +9,8 @@ use poe_trade_tracker_application::port::snapshot_repo::StoredListing;
 use poe_trade_tracker_domain::snapshot::Outcome;
 
 use super::common::{
-    Cache, Choice, Client, PageError, PagesState, Range, Unit, Window, ago, chart_points,
-    count_view, hex, page, range_choices, realm_name, state_note, suffix_ids, unit_choices,
+    Cache, Choice, Client, PageError, PagesState, Range, Unit, Window, ago, chart_points, hex,
+    page, range_choices, realm_name, state_note, suffix_ids, unit_choices,
 };
 use super::links::trade_url;
 use crate::inbound::http::api::parse_id;
@@ -114,7 +114,7 @@ pub async fn search(
         .find(&public)
         .await?
         .ok_or(PageError::NotFound("No search has this id."))?;
-    count_view(&state, &record, client);
+    state.count_view(&record, client);
 
     let now = state.clock.now();
     let league = state.leagues.find(record.realm, &record.league).await?;
