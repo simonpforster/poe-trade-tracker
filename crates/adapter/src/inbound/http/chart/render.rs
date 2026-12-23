@@ -353,18 +353,22 @@ fn axes(s: &mut String, fr: &Frame) {
             esc(&tick_label(v, axis.step))
         );
     }
-    match spec.icon {
-        Some(icon) => w!(
+    // The name stays beside the icon, for when the image doesn't load.
+    let name_x = if let Some(icon) = spec.icon {
+        w!(
             s,
-            r#"<image href="{}" x="2" y="0" width="14" height="14" aria-hidden="true"/>"#,
+            r#"<image href="{}" referrerpolicy="no-referrer" x="2" y="-1" width="12" height="12" aria-hidden="true"/>"#,
             esc(icon)
-        ),
-        None => w!(
-            s,
-            r#"<text x="2" y="9">{}</text>"#,
-            esc(&clip(spec.unit, AXIS_UNIT_MAX))
-        ),
-    }
+        );
+        17
+    } else {
+        2
+    };
+    w!(
+        s,
+        r#"<text x="{name_x}" y="9">{}</text>"#,
+        esc(&clip(spec.unit, AXIS_UNIT_MAX))
+    );
     let base = f64::from(spec.height) - 4.0;
     for t in &time {
         w!(
@@ -592,6 +596,31 @@ mod tests {
     #[test]
     fn compare_chart_matches_golden() {
         golden("compare", &compare(&fixtures::compared(), &full(7, false)));
+    }
+
+    #[test]
+    fn charts_with_an_axis_icon_match_golden() {
+        let icon = Some("https://web.poecdn.com/image/Art/2DItems/Currency/CurrencyModValues.png");
+        let wide = Spec {
+            icon,
+            ..full(7, true)
+        };
+        golden("week-icon", &line(&fixtures::week(), &wide));
+        golden(
+            "compare-icon",
+            &compare(
+                &fixtures::compared(),
+                &Spec {
+                    supply: false,
+                    ..wide
+                },
+            ),
+        );
+        let compact = Spec {
+            icon,
+            ..Spec::compact("divine", range(7))
+        };
+        golden("week-compact-icon", &line(&fixtures::week(), &compact));
     }
 
     #[test]
@@ -990,7 +1019,7 @@ mod tests {
             svg.contains(r#"<image href="https://cdn.example/a&quot;b.png""#),
             "{svg}"
         );
-        assert!(!svg.contains(">ex</text>"));
+        assert!(svg.contains(">ex</text>"), "the name stays beside the icon");
     }
 
     #[test]

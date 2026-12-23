@@ -22,7 +22,7 @@
   {% if !l.note.is_empty() %}<p class="dim">{{ l.note }}</p>{% endif %}
 {% if !rows.is_empty() %}
   <table>
-    <thead><tr><th scope="col">#</th><th scope="col">Price</th><th scope="col">Worth</th><th scope="col">Posted</th></tr></thead>
+    <thead><tr><th scope="col">#</th><th scope="col">Price</th><th scope="col">Worth in {% if let Some(i) = worth_icon %}<img class="cur" src="{{ i }}" alt="{{ worth_name }}" width="16" height="16" referrerpolicy="no-referrer">{% else %}{{ worth_name }}{% endif %}</th><th scope="col">Posted</th></tr></thead>
     <tbody>
     {% for r in rows %}<tr><td>{{ r.rank }}</td><td>{{ m::money(r.listed) }}</td><td>{{ m::money(r.converted) }}</td><td class="dim">{{ r.listed_at }}</td></tr>{% endfor %}
     </tbody>

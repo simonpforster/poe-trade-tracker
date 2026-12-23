@@ -10,8 +10,9 @@ use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::snapshot::Outcome;
 
 use super::common::{
-    Cache, Choice, Client, PageError, PagesState, Range, UnitChoice, Window, ago, chart_points,
-    hex, page, range_choices, realm_name, state_note, suffix_ids, switch_query, unit_choices,
+    Cache, Choice, Client, PageError, PagesState, Range, Unit, UnitChoice, Window, ago,
+    chart_points, hex, page, range_choices, realm_name, state_note, suffix_ids, switch_query,
+    unit_choices,
 };
 use super::currency::{Money, icon};
 use super::links::trade_url;
@@ -51,6 +52,8 @@ struct SearchPage {
     league: String,
     state: &'static str,
     state_note: &'static str,
+    worth_name: &'static str,
+    worth_icon: Option<String>,
     ranges: Vec<Choice>,
     units: Vec<Choice>,
     wide: String,
@@ -86,15 +89,8 @@ fn latest_view(
     }
 }
 
-fn row(
-    now: i64,
-    choice: UnitChoice,
-    realm: Realm,
-    per_divine: Option<f64>,
-    l: &StoredListing,
-) -> Row {
+fn row(now: i64, unit: Unit, realm: Realm, per_divine: Option<f64>, l: &StoredListing) -> Row {
     let base = l.rate.map(|rate| l.amount * rate);
-    let unit = choice.for_amount(base, per_divine);
     Row {
         rank: l.rank,
         listed: Money::listed(realm, l.amount, &l.currency),
@@ -155,6 +151,11 @@ pub async fn search(
         ..Spec::compact(label, time)
     };
     let per_divine = latest.as_ref().and_then(|l| l.base_per_divine);
+    // The listings share the Latest line's unit, so the column doesn't switch currencies.
+    let worth = latest.as_ref().map_or(Unit::Base, |l| {
+        choice.for_amount(l.median, l.base_per_divine)
+    });
+    let worth_name = worth.label(record.realm);
     let hex_id = hex(&record.public_id);
     let link =
         |range: Range, unit: UnitChoice| format!("/s/{hex_id}?{}", switch_query(range, unit));
@@ -168,6 +169,8 @@ pub async fn search(
         league: record.league.to_string(),
         state: record.state.as_str(),
         state_note: state_note(record.state),
+        worth_name,
+        worth_icon: icon(record.realm, worth_name),
         ranges,
         units,
         wide: line(&series, &wide),
@@ -178,7 +181,7 @@ pub async fn search(
             .map(|l| latest_view(now, choice, record.realm, l)),
         rows: listings
             .iter()
-            .map(|l| row(now, choice, record.realm, per_divine, l))
+            .map(|l| row(now, worth, record.realm, per_divine, l))
             .collect(),
         trade_url: trade_url(record.realm, record.league.as_str(), &record.query),
         query,

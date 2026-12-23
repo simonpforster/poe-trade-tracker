@@ -82,6 +82,7 @@ fn note(state: SearchState, latest: Option<&LatestSnapshot>) -> &'static str {
         Some(Outcome::NoListings) => "none listed",
         Some(Outcome::NoRates) => "no rates yet",
         Some(Outcome::Expired) => "expired",
+        Some(Outcome::Priced) if latest.is_some_and(|l| l.median.is_none()) => "no price yet",
         Some(Outcome::Priced) => "",
         None if state == SearchState::Pending => "waiting for a price",
         None => "no price yet",
@@ -140,10 +141,9 @@ pub async fn build(
                     league: record.league.to_string(),
                     state: record.state.as_str(),
                     spark: sparkline(&series, &spec),
-                    price: latest.filter(|l| l.outcome == Outcome::Priced).map(|l| {
-                        let unit = UnitChoice::Auto.for_amount(l.median, l.base_per_divine);
-                        Money::in_unit(unit, record.realm, l.median, l.base_per_divine)
-                    }),
+                    price: latest
+                        .filter(|l| l.outcome == Outcome::Priced && l.median.is_some())
+                        .map(|l| Money::in_unit(unit, record.realm, l.median, l.base_per_divine)),
                     note: note(record.state, latest),
                     change,
                     direction,
