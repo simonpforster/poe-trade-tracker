@@ -415,10 +415,12 @@ pub struct Status {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SchedulerStatus {
-    /// False when no scheduler runs in this deployment: nothing refreshes by itself.
+    /// False when no scheduler is configured in this deployment: nothing refreshes by itself.
+    /// True does not prove its loop is alive; check `observed_at`.
     pub running: bool,
     /// How much every tier's interval is stretched because demand exceeds the public share;
-    /// 1 when it is not. Also 1 before the scheduler has priced a search.
+    /// 1 when it is not. Also 1 before the scheduler has priced a search. It is as old as
+    /// `observed_at`: it is not refreshed while nothing is due.
     pub stretch_factor: f64,
     /// Unix seconds of the slot the figures under `budget.scheduled` come from; absent until one has run.
     pub observed_at: Option<i64>,

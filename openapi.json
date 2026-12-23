@@ -543,11 +543,11 @@
             ]
           },
           "running": {
-            "description": "False when no scheduler runs in this deployment: nothing refreshes by itself.",
+            "description": "False when no scheduler is configured in this deployment: nothing refreshes by itself.\nTrue does not prove its loop is alive; check `observed_at`.",
             "type": "boolean"
           },
           "stretch_factor": {
-            "description": "How much every tier's interval is stretched because demand exceeds the public share;\n1 when it is not. Also 1 before the scheduler has priced a search.",
+            "description": "How much every tier's interval is stretched because demand exceeds the public share;\n1 when it is not. Also 1 before the scheduler has priced a search. It is as old as\n`observed_at`: it is not refreshed while nothing is due.",
             "format": "double",
             "type": "number"
           }
