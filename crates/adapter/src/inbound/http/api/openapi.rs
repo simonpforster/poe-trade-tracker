@@ -152,7 +152,7 @@ back as `If-None-Match`.",
                 "Cache-Control".to_string(),
                 text_header(
                     "How long the answer may be reused: a minute for recent data (then served \
-stale while it is fetched again), five for leagues, `immutable` for closed history ranges, \
+stale while it is fetched again), five for leagues and the spec, an hour for item types, `immutable` for closed history ranges, \
 `public, max-age=15` for the status, `no-store` for registration.",
                 )
                 .into(),
