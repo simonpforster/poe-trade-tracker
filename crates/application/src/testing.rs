@@ -25,7 +25,7 @@ use crate::port::league_source::{CurrentLeagues, TradeLeagues};
 use crate::port::rate_source::{RateError, RateSource};
 use crate::port::search_repo::{
     BrowseSort, Cursor, Demand, DueSearch, Page, Registration, SearchId, SearchRecord,
-    SearchRepository,
+    SearchRepository, TierBand,
 };
 use crate::port::snapshot_repo::{
     FilledSnapshot, LatestSnapshot, SearchUpdate, SnapshotId, SnapshotRepository, SnapshotToStore,
@@ -217,11 +217,16 @@ pub fn listing(id: &str, amount: f64, currency: &str, seller: &str) -> TradeList
 #[derive(Default)]
 pub struct RecordingDemand {
     pub views: Mutex<Vec<(SearchId, ClientKey)>>,
+    pub keepalives: Mutex<Vec<SearchId>>,
 }
 
 impl DemandRecorder for RecordingDemand {
     fn record_view(&self, search: SearchId, client: ClientKey) {
         lock(&self.views).push((search, client));
+    }
+
+    fn record_keepalive(&self, search: SearchId) {
+        lock(&self.keepalives).push(search);
     }
 }
 
@@ -260,6 +265,14 @@ pub struct MemSearches {
     pub hidden_pages: Mutex<usize>,
     /// What `record_demand` was given: the day and each search's count.
     pub demand: Mutex<Vec<DemandCall>>,
+    /// What `record_touches` was given, one call per entry.
+    pub touches: Mutex<Vec<Vec<SearchId>>>,
+    /// The bands and searches each `pull_forward` was given.
+    pub pulls: Mutex<Vec<(Vec<TierBand>, Vec<SearchId>)>>,
+    /// Makes `record_touches` fail.
+    pub fail_touches: Mutex<bool>,
+    /// The next `n` calls of `pull_forward` fail.
+    pub fail_pulls: Mutex<usize>,
     /// Makes `record_demand` fail.
     pub fail_demand: Mutex<bool>,
 }
@@ -338,6 +351,41 @@ impl SearchRepository for MemSearches {
             demand.iter().map(|d| (d.search.0, d.clients)).collect(),
         ));
         Ok(())
+    }
+
+    async fn record_touches(&self, searches: &[SearchId], _now: i64) -> Result<(), RepoError> {
+        if *lock(&self.fail_touches) {
+            return Err(RepoError::Database("locked".into()));
+        }
+        lock(&self.touches).push(searches.to_vec());
+        Ok(())
+    }
+
+    async fn pull_forward(
+        &self,
+        bands: &[TierBand],
+        searches: &[SearchId],
+    ) -> Result<(), RepoError> {
+        {
+            let mut failures = lock(&self.fail_pulls);
+            if *failures > 0 {
+                *failures -= 1;
+                return Err(RepoError::Database("busy".into()));
+            }
+        }
+        lock(&self.pulls).push((bands.to_vec(), searches.to_vec()));
+        Ok(())
+    }
+
+    async fn ids_of(
+        &self,
+        public_ids: &[[u8; PUBLIC_ID_BYTES]],
+    ) -> Result<std::collections::HashMap<[u8; PUBLIC_ID_BYTES], SearchId>, RepoError> {
+        Ok(lock(&self.rows)
+            .iter()
+            .map(|r| (r.search.public_id(), r.id))
+            .filter(|(public, _)| public_ids.contains(public))
+            .collect())
     }
 
     async fn active_scores(&self) -> Result<Vec<i64>, RepoError> {

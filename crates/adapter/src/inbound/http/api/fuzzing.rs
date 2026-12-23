@@ -5,9 +5,14 @@ use std::net::IpAddr;
 use poe_trade_tracker_application::port::demand::ClientKey;
 use poe_trade_tracker_application::port::search_repo::Cursor;
 
+use axum::http::{HeaderMap, HeaderValue, header};
+use sha2::{Digest, Sha256};
+
 use super::client::ClientResolver;
 use super::extract::parse_id;
-use crate::config::{ApiConfig, AppConfig, Cidr};
+use super::service::{ServiceTokens, bearer};
+use super::views::{MAX_VIEWS, parses};
+use crate::config::{ApiConfig, AppConfig, Cidr, ServiceToken};
 use crate::outbound::trade::fuzzing::header_lines;
 
 /// The client-IP header of a request from a proxy. Lines: the header's name, the trusted
@@ -84,6 +89,37 @@ pub fn cursor(data: &[u8]) {
     }
 }
 
+/// The bearer header and the views body, untrusted input of the service endpoints: the first
+/// line is the `Authorization` value, the rest is the body of `POST /api/v1/views`.
+///
+/// # Panics
+///
+/// When an invariant breaks: that is the finding.
+pub fn service_input(data: &[u8]) {
+    let (line, body) = data.split_at(data.iter().position(|b| *b == b'\n').unwrap_or(data.len()));
+    let secret = "fuzz-secret";
+    let tokens = ServiceTokens::new(&ApiConfig {
+        service_tokens: vec![ServiceToken {
+            name: "fuzz".into(),
+            hash: Sha256::digest(secret.as_bytes()).into(),
+        }],
+        ..AppConfig::default().api
+    });
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_bytes(line) {
+        headers.insert(header::AUTHORIZATION, value);
+        let asked = tokens.check(&headers);
+        let text = String::from_utf8_lossy(line);
+        // Only the right secret gets in; nothing else is read as anonymous.
+        let right = bearer(&text) == Some(secret);
+        assert_eq!(asked.as_ref().is_ok_and(Option::is_some), right);
+        assert_eq!(asked.is_err(), !right);
+    }
+    if let Some(n) = parses(body.strip_prefix(b"\n").unwrap_or(body)) {
+        assert!(n <= MAX_VIEWS);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -97,6 +133,21 @@ mod tests {
         fn any_bytes_keep_the_invariants(data in prop::collection::vec(any::<u8>(), 0..300)) {
             client_ip(&data);
             cursor(&data);
+            service_input(&data);
+        }
+
+        #[test]
+        fn views_bodies_are_read_or_refused(
+            ids in prop::collection::vec("[0-9a-fA-F]{30,34}", 0..4),
+            kind in "(view|keepalive|\\PC{0,5})",
+        ) {
+            let items: Vec<String> = ids
+                .iter()
+                .map(|id| format!(r#"{{"id":"{id}","client":"{id}","kind":"{kind}"}}"#))
+                .collect();
+            let mut data = b"Bearer fuzz-secret\n".to_vec();
+            data.extend(format!(r#"{{"views":[{}]}}"#, items.join(",")).bytes());
+            service_input(&data);
         }
 
         #[test]
@@ -108,7 +159,11 @@ mod tests {
 
     #[test]
     fn the_corpus_passes() {
-        for (target, run) in [("client_ip", client_ip as fn(&[u8])), ("cursor", cursor)] {
+        for (target, run) in [
+            ("client_ip", client_ip as fn(&[u8])),
+            ("cursor", cursor),
+            ("service_input", service_input),
+        ] {
             let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../fuzz/corpus")
                 .join(target);

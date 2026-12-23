@@ -467,6 +467,9 @@ pub struct RegisterByLink {
     /// A `pathofexile.com/trade` or `/trade2` search link.
     #[schema(example = "https://www.pathofexile.com/trade2/search/poe2/Standard/abc123")]
     pub link: String,
+    /// With a service token: the user this registration is a view for.
+    #[schema(example = "00112233445566778899aabbccddeeff")]
+    pub client: Option<String>,
 }
 
 /// Register by the query itself.
@@ -478,6 +481,9 @@ pub struct RegisterByQuery {
     /// The trade site's query object, or the request body that wraps it as `{"query": …}`.
     #[schema(value_type = Object)]
     pub query: serde_json::Value,
+    /// With a service token: the user this registration is a view for.
+    #[schema(example = "00112233445566778899aabbccddeeff")]
+    pub client: Option<String>,
 }
 
 /// Exactly one of the two forms; a body with both a link and a query is refused.
@@ -486,4 +492,58 @@ pub struct RegisterByQuery {
 pub enum RegisterRequest {
     Link(RegisterByLink),
     Query(RegisterByQuery),
+}
+
+impl RegisterRequest {
+    /// The user the caller reports this registration as a view for, if it named one.
+    #[must_use]
+    pub fn client(&self) -> Option<&str> {
+        match self {
+            Self::Link(by) => by.client.as_deref(),
+            Self::Query(by) => by.client.as_deref(),
+        }
+    }
+}
+
+/// What a view in a batch is.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewKind {
+    /// A user looked at the search: it counts as a visitor that day.
+    #[default]
+    View,
+    /// The service keeps the search alive: no visitor, no score.
+    Keepalive,
+}
+
+/// One view or keepalive of a search.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewItem {
+    /// The search: 32 lowercase hex characters.
+    #[schema(example = "00112233445566778899aabbccddeeff")]
+    pub id: String,
+    /// The user, as the service names them: 32 lowercase hex characters, the same for the
+    /// same user. Required for a `view`, ignored for a `keepalive`.
+    #[schema(example = "ffeeddccbbaa99887766554433221100")]
+    pub client: Option<String>,
+    #[serde(default)]
+    pub kind: ViewKind,
+}
+
+/// A batch of views and keepalives.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewsRequest {
+    /// At most 500 items.
+    pub views: Vec<ViewItem>,
+}
+
+/// How a batch was taken.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ViewsAccepted {
+    /// Items for searches that are tracked.
+    pub accepted: u32,
+    /// Items whose search id is not tracked.
+    pub unknown: u32,
 }

@@ -32,6 +32,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("REGISTER_PER_IP_DAY", "25"),
     ("REGISTER_GLOBAL_HOUR", "200"),
     ("INTERACTIVE_PER_HOUR", "9"),
+    ("SERVICE_TOKENS", ""),
 ];
 
 /// The most of a rate-limit window `TRADE_RATE_MARGIN` can keep free.
@@ -149,6 +150,65 @@ impl Cidr {
     }
 }
 
+/// A service that may report views for its users and register without limits: a name and
+/// the SHA-256 of its secret. The secret itself is never stored.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ServiceToken {
+    pub name: std::sync::Arc<str>,
+    pub hash: [u8; 32],
+}
+
+// The hash is enough to check a guess against offline, so it stays out of logs too.
+impl fmt::Debug for ServiceToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ServiceToken({}, <hash>)", self.name)
+    }
+}
+
+/// The most services one deployment can name.
+const MAX_SERVICE_TOKENS: usize = 16;
+const MAX_TOKEN_NAME: usize = 32;
+
+impl ServiceToken {
+    /// `name:sha256hex`; the name is 1 to 32 of `a-z`, `0-9`, `-` and `_`.
+    ///
+    /// # Errors
+    ///
+    /// Says what is wrong, without repeating the hash.
+    pub fn parse(item: &str) -> Result<Self, String> {
+        let (name, hash) = item
+            .trim()
+            .split_once(':')
+            .ok_or("must be name:sha256hex")?;
+        let name_ok = (1..=MAX_TOKEN_NAME).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+        if !name_ok {
+            return Err(format!(
+                "the name must be 1 to {MAX_TOKEN_NAME} of a-z, 0-9, - and _"
+            ));
+        }
+        let hash = decode_hash(hash).ok_or("the hash must be 64 hexadecimal characters")?;
+        Ok(Self {
+            name: name.into(),
+            hash,
+        })
+    }
+}
+
+fn decode_hash(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    for (byte, pair) in out.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
+        let digit = |c: u8| char::from(c).to_digit(16);
+        *byte = u8::try_from(digit(pair[0])? * 16 + digit(pair[1])?).ok()?;
+    }
+    Some(out)
+}
+
 /// How the REST API tells clients apart and limits registration (ADR 0003).
 #[derive(Debug, Clone)]
 pub struct ApiConfig {
@@ -160,6 +220,8 @@ pub struct ApiConfig {
     pub register_global_hour: u32,
     /// First snapshots of new searches an hour (the interactive share).
     pub interactive_per_hour: u32,
+    /// Services trusted to report views and to register without the limits.
+    pub service_tokens: Vec<ServiceToken>,
 }
 
 /// How the app talks to the trade site.
@@ -458,6 +520,7 @@ fn api_config(
         }
         n
     };
+    let service_tokens = service_tokens(get("SERVICE_TOKENS").as_deref(), problems);
     let register_per_ip_hour = count("REGISTER_PER_IP_HOUR", problems);
     let register_per_ip_day = count("REGISTER_PER_IP_DAY", problems);
     let register_global_hour = count("REGISTER_GLOBAL_HOUR", problems);
@@ -469,7 +532,36 @@ fn api_config(
         register_per_ip_day: register_per_ip_day?,
         register_global_hour: register_global_hour?,
         interactive_per_hour: interactive_per_hour?,
+        service_tokens,
     })
+}
+
+/// `SERVICE_TOKENS`: comma separated `name:sha256hex`. Problems never quote the value,
+/// which is a hash of a secret.
+fn service_tokens(list: Option<&str>, problems: &mut Vec<String>) -> Vec<ServiceToken> {
+    let mut tokens: Vec<ServiceToken> = Vec::new();
+    for (n, item) in list.into_iter().flat_map(|l| l.split(',')).enumerate() {
+        match ServiceToken::parse(item) {
+            Ok(token)
+                if tokens
+                    .iter()
+                    .any(|t| t.name == token.name || t.hash == token.hash) =>
+            {
+                problems.push(format!(
+                    "SERVICE_TOKENS entry {} repeats a name or a hash",
+                    n + 1
+                ));
+            }
+            Ok(token) => tokens.push(token),
+            Err(why) => problems.push(format!("SERVICE_TOKENS entry {}: {why}", n + 1)),
+        }
+    }
+    if tokens.len() > MAX_SERVICE_TOKENS {
+        problems.push(format!(
+            "SERVICE_TOKENS names at most {MAX_SERVICE_TOKENS} services"
+        ));
+    }
+    tokens
 }
 
 /// `250ms`, `10s` or `2m`: one number and one lowercase unit, above zero
@@ -725,6 +817,44 @@ mod tests {
         // The header alone would be trusted from anyone.
         let err = AppConfig::from_lookup(lookup(&[("CLIENT_IP_HEADER", "X-Real-IP")])).unwrap_err();
         assert!(err.to_string().contains("TRUSTED_PROXIES"));
+    }
+
+    const HASH_A: &str = "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae";
+    const HASH_B: &str = "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9";
+
+    #[test]
+    fn reads_service_tokens_as_name_and_hash() {
+        let list = format!("queue:{HASH_A}, other_1:{}", HASH_B.to_uppercase());
+        let config = AppConfig::from_lookup(lookup(&[("SERVICE_TOKENS", &list)])).unwrap();
+        let names: Vec<&str> = config.api.service_tokens.iter().map(|t| &*t.name).collect();
+        assert_eq!(names, ["queue", "other_1"]);
+        assert_eq!(config.api.service_tokens[0].hash[0], 0x2c);
+        assert_eq!(config.api.service_tokens[1].hash[31], 0xb9);
+        assert_eq!(AppConfig::default().api.service_tokens.len(), 0);
+        // Neither Debug nor the summary has a hash.
+        let shown = format!("{config:?} {}", config.summary());
+        assert!(!shown.contains(HASH_A) && !shown.contains("2c26"));
+    }
+
+    #[test]
+    fn rejects_bad_service_tokens_without_quoting_them() {
+        let short = &HASH_A[..63];
+        for bad in [
+            "queue".to_string(),
+            format!(":{HASH_A}"),
+            format!("Queue:{HASH_A}"),
+            format!("a b:{HASH_A}"),
+            format!("{}:{HASH_A}", "q".repeat(33)),
+            format!("queue:{short}"),
+            format!("queue:{}", "g".repeat(64)),
+            format!("queue:{HASH_A},queue:{HASH_B}"),
+            format!("a:{HASH_A},b:{HASH_A}"),
+            format!("queue:{HASH_A},"),
+        ] {
+            let err = AppConfig::from_lookup(lookup(&[("SERVICE_TOKENS", &bad)])).unwrap_err();
+            assert!(err.to_string().contains("SERVICE_TOKENS"), "{bad}: {err}");
+            assert!(!err.to_string().contains(&HASH_A[..16]), "{bad}: {err}");
+        }
     }
 
     #[test]

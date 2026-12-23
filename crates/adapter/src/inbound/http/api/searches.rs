@@ -22,6 +22,7 @@ use super::client::Client;
 use super::dto::{self, ListingEntry, ListingList, RegisterRequest, Unit};
 use super::error::{ApiError, Kind, Problem};
 use super::extract::{P, Q, parse_id};
+use super::service::{MaybeService, ServiceName};
 
 /// A new search is refreshed hourly until demand sets its tier (ADR 0003).
 const NEW_SEARCH_INTERVAL_S: u32 = 3_600;
@@ -52,15 +53,22 @@ pub struct UnitParam {
 
 /// Register a search from a link or a query. Idempotent.
 ///
-/// A search that is already tracked answers 200 and counts against no limit. A new one answers
-/// 201 and, within the interactive share of the trade budget, is priced before the answer, so
-/// `latest` is filled; otherwise it is `pending` and its first snapshot comes with the schedule.
+/// A search that is already tracked answers 200 and counts against no limit; if it is dormant,
+/// the registration wakes it (as a view would, so anonymous callers stay under the wake limits).
+/// A new one answers 201 and, within the interactive share of the trade budget, is priced before
+/// the answer, so `latest` is filled; otherwise it is `pending` and its first snapshot comes with
+/// the schedule.
+///
+/// With a service token the registration is exempt from every registration and wake limit
+/// (only the interactive cap for an immediate first snapshot still applies), and `client` may
+/// name the user it is a view for. A token that is not known is a 401, never anonymous.
 #[utoipa::path(
     post,
     path = "/api/v1/searches",
     operation_id = "register_search",
     tag = "searches",
     request_body = RegisterRequest,
+    security((), ("serviceToken" = [])),
     responses(
         (status = 201, description = "A new search.", body = dto::Search,
             headers(("Location" = String, description = "The search's URL"))),
@@ -68,7 +76,9 @@ pub struct UnitParam {
             headers(("Location" = String, description = "The search's URL"))),
         (status = 400, description = "Not a trade search, an id that can't be read, an account filter, an oversize or invalid query, or an invalid body.", body = Problem, content_type = "application/problem+json"),
         (status = 413, description = "The body is over 256 KiB.", body = Problem, content_type = "application/problem+json"),
-        (status = 429, description = "This client registered too many new searches.", body = Problem, content_type = "application/problem+json",
+        (status = 401, description = "The Authorization header does not carry a known service token, or `client` was sent without one.", body = Problem, content_type = "application/problem+json",
+            headers(("WWW-Authenticate" = String, description = "`Bearer`"))),
+        (status = 429, description = "This client registered too many new searches. Never for a service token.", body = Problem, content_type = "application/problem+json",
             headers(("Retry-After" = u64, description = "Seconds until a place frees"))),
         (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
     )
@@ -76,6 +86,7 @@ pub struct UnitParam {
 pub async fn register(
     State(state): State<ApiState>,
     Client(client): Client,
+    MaybeService(service): MaybeService,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
@@ -85,13 +96,18 @@ pub async fn register(
         }
         _ => ApiError::new(Kind::InvalidBody, "the body could not be read"),
     })?;
-    let search = parse_registration(&body)?;
-    let (record, created) = register_search(&state, client, &search)
+    let (search, user) = parse_registration(&body, service.as_ref())?;
+    let (record, created) = register_search(&state, client, &search, service.is_some())
         .await
         .map_err(|error| match error {
             RegisterError::RateLimited(wait) => ApiError::rate_limited(wait),
             RegisterError::Repo(error) => error.into(),
         })?;
+    if let (Some(service), Some(user)) = (&service, user) {
+        state
+            .demand
+            .record_view(record.id, ClientKey::delegated(service, user));
+    }
     let status = if created {
         StatusCode::CREATED
     } else {
@@ -114,9 +130,10 @@ impl From<RepoError> for RegisterError {
 }
 
 /// Register `search` for `client`, the one way in for the API and the pages: a tracked
-/// search is returned as it is (not counted against any limit); a new one is stored and,
-/// within the interactive share of the trade budget, priced before returning. The flag is
-/// whether it is new.
+/// search is returned as it is (not counted against any limit, but a dormant one is woken); a
+/// new one is stored and, within the interactive share of the trade budget, priced before
+/// returning. The flag is whether it is new. A `service` call (a verified token) skips the
+/// registration and wake limits; the interactive cap stays.
 ///
 /// # Errors
 ///
@@ -125,15 +142,24 @@ pub async fn register_search(
     state: &ApiState,
     client: ClientKey,
     search: &Search,
+    service: bool,
 ) -> Result<(SearchRecord, bool), RegisterError> {
     let now = state.clock.now();
     if let Some(record) = state.searches.find(&search.public_id()).await? {
+        if service {
+            // A service asking again keeps the search alive, dormant or not.
+            state.demand.record_keepalive(record.id);
+        } else if record.state == SearchState::Dormant {
+            state.count_view(&record, client);
+        }
         return Ok((record, false));
     }
-    state
-        .limits
-        .reserve_registration(client, now)
-        .map_err(RegisterError::RateLimited)?;
+    if !service {
+        state
+            .limits
+            .reserve_registration(client.clone(), now)
+            .map_err(RegisterError::RateLimited)?;
+    }
     let registration = match state
         .searches
         .register(search, NEW_SEARCH_INTERVAL_S, now)
@@ -141,13 +167,17 @@ pub async fn register_search(
     {
         Ok(r) => r,
         Err(error) => {
-            state.limits.refund_registration(client, now);
+            if !service {
+                state.limits.refund_registration(&client, now);
+            }
             return Err(error.into());
         }
     };
     if !registration.created {
         // Someone registered it between our lookup and now.
-        state.limits.refund_registration(client, now);
+        if !service {
+            state.limits.refund_registration(&client, now);
+        }
         return Ok((registration.search, false));
     }
 
@@ -198,7 +228,11 @@ async fn answer(
     Ok(response)
 }
 
-fn parse_registration(body: &[u8]) -> Result<Search, ApiError> {
+/// The search and, for a service, the user it reports the registration as a view for.
+fn parse_registration(
+    body: &[u8],
+    service: Option<&ServiceName>,
+) -> Result<(Search, Option<[u8; 16]>), ApiError> {
     let invalid = |detail: String| ApiError::new(Kind::InvalidBody, detail);
     if let Err(error) = serde_json::from_slice::<serde_json::Value>(body) {
         return Err(invalid(format!("the body is not JSON: {error}")));
@@ -209,13 +243,27 @@ fn parse_registration(body: &[u8]) -> Result<Search, ApiError> {
                 .into(),
         )
     })?;
-    match request {
-        RegisterRequest::Link(by) => Ok(Search::from_link(&by.link)?),
+    let user = match (request.client(), service) {
+        (None, _) => None,
+        (Some(_), None) => {
+            return Err(ApiError::new(
+                Kind::Unauthorized,
+                "client is for service tokens: send Authorization: Bearer <token>",
+            ));
+        }
+        (Some(client), Some(_)) => Some(
+            parse_id(client)
+                .map_err(|_| invalid("client is not 32 lowercase hex characters".into()))?,
+        ),
+    };
+    let search = match request {
+        RegisterRequest::Link(by) => Search::from_link(&by.link)?,
         RegisterRequest::Query(by) => {
             let league = League::new(&by.league).map_err(|e| invalid(e.to_string()))?;
-            Ok(Search::new(by.realm.into(), league, by.query)?)
+            Search::new(by.realm.into(), league, by.query)?
         }
-    }
+    };
+    Ok((search, user))
 }
 
 /// A search, its state and its latest price.

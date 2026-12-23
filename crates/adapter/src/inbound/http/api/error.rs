@@ -20,6 +20,7 @@ pub enum Kind {
     NumberOutOfRange,
     MissingRealmOrLeague,
     InvalidBody,
+    Unauthorized,
     InvalidSearchId,
     InvalidParameter,
     SearchNotFound,
@@ -32,7 +33,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::NotATradeLink,
         Self::UndecodableId,
         Self::InvalidQuery,
@@ -41,6 +42,7 @@ impl Kind {
         Self::NumberOutOfRange,
         Self::MissingRealmOrLeague,
         Self::InvalidBody,
+        Self::Unauthorized,
         Self::InvalidSearchId,
         Self::InvalidParameter,
         Self::SearchNotFound,
@@ -63,6 +65,7 @@ impl Kind {
             Self::NumberOutOfRange => "number-out-of-range",
             Self::MissingRealmOrLeague => "missing-realm-or-league",
             Self::InvalidBody => "invalid-body",
+            Self::Unauthorized => "unauthorized",
             Self::InvalidSearchId => "invalid-search-id",
             Self::InvalidParameter => "invalid-parameter",
             Self::SearchNotFound => "search-not-found",
@@ -81,6 +84,7 @@ impl Kind {
             Self::SearchNotFound | Self::LeagueNotFound | Self::RouteNotFound => {
                 StatusCode::NOT_FOUND
             }
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
@@ -100,6 +104,7 @@ impl Kind {
             Self::NumberOutOfRange => "A number in the query is out of range",
             Self::MissingRealmOrLeague => "A pasted query needs a realm and a league",
             Self::InvalidBody => "The request body is not valid",
+            Self::Unauthorized => "A valid service token is needed",
             Self::InvalidSearchId => "Not a search id",
             Self::InvalidParameter => "A parameter is not valid",
             Self::SearchNotFound => "No such search",
@@ -213,6 +218,9 @@ impl IntoResponse for ApiError {
             HeaderValue::from_static("application/problem+json"),
         );
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if self.kind == Kind::Unauthorized {
+            headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
         if let Some(secs) = self.retry_after_s
             && let Ok(value) = HeaderValue::from_str(&secs.to_string())
         {

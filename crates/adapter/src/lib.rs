@@ -264,6 +264,7 @@ fn spawn_jobs(config: &AppConfig, s: &Services, stop: &watch::Sender<()>) -> Vec
             s.demand.clone(),
             s.searches.clone(),
             s.clock.clone(),
+            s.trade.clone(),
         ));
         handles.push(background::supervise(
             "demand flush",

@@ -1,0 +1,4 @@
+POST /api/v1/views
+Authorization: Bearer fuzz-secret
+
+{"views":[{"id":1}]}

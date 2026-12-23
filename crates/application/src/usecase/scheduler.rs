@@ -57,13 +57,10 @@ impl Tier {
     /// dormancy, not the tier, ends refreshing.
     #[must_use]
     pub fn for_score(score: i64) -> Self {
-        match score {
-            50.. => Self::Minutes15,
-            20.. => Self::Hour1,
-            10.. => Self::Hours3,
-            8.. => Self::Hours6,
-            _ => Self::Hours24,
-        }
+        FASTER_TIERS
+            .iter()
+            .find(|(min, _)| score >= *min)
+            .map_or(Self::Hours24, |(_, tier)| *tier)
     }
 }
 
@@ -74,6 +71,24 @@ pub fn demand_per_hour(scores: &[i64]) -> f64 {
         .iter()
         .map(|s| 3_600.0 / f64::from(Tier::for_score(*s).interval_s()))
         .sum()
+}
+
+/// The tiers above the slowest, fastest first, with the lowest score that earns each.
+pub const FASTER_TIERS: [(i64, Tier); 4] = [
+    (50, Tier::Minutes15),
+    (20, Tier::Hour1),
+    (10, Tier::Hours3),
+    (8, Tier::Hours6),
+];
+
+/// Scheduled refreshes an hour the budget allows right now.
+#[must_use]
+pub fn scheduled_per_hour(budget: &dyn TradeBudget) -> f64 {
+    let sustained = budget
+        .sustained_searches_per_hour()
+        .filter(|s| s.is_finite())
+        .unwrap_or(FALLBACK_PER_HOUR);
+    (sustained * SCHEDULED_SHARE).max(MIN_PER_HOUR)
 }
 
 /// How much every interval is stretched so that the searches' refreshes fit in
@@ -165,12 +180,7 @@ impl Scheduler {
     /// Scheduled refreshes an hour the budget allows right now.
     #[must_use]
     pub fn scheduled_per_hour(&self) -> f64 {
-        let sustained = self
-            .budget
-            .sustained_searches_per_hour()
-            .filter(|s| s.is_finite())
-            .unwrap_or(FALLBACK_PER_HOUR);
-        (sustained * SCHEDULED_SHARE).max(MIN_PER_HOUR)
+        scheduled_per_hour(self.budget.as_ref())
     }
 
     /// The time between slots: one search per slot, evenly, never a burst to catch up.

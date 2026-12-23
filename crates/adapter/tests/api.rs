@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use poe_trade_tracker_adapter::config::{ApiConfig, AppConfig, Cidr};
+use poe_trade_tracker_adapter::config::{ApiConfig, AppConfig, Cidr, ServiceToken};
 use poe_trade_tracker_adapter::inbound::http::api::{API_VERSION, router, spec_json};
 use poe_trade_tracker_application::port::demand::ClientKey;
 use poe_trade_tracker_application::port::league_repo::LeagueRepository;
@@ -22,7 +22,9 @@ use poe_trade_tracker_application::port::snapshot_repo::{
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority,
 };
+use poe_trade_tracker_application::testing::FixedBudget;
 use poe_trade_tracker_application::testing::{FixedClock, StubRateSource, listing};
+use poe_trade_tracker_application::usecase::demand::{DemandCounter, DemandFlush};
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricedSnapshot, PricingError};
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
@@ -102,6 +104,15 @@ async fn build(
     tune: impl FnOnce(&mut ApiConfig),
     hang: bool,
 ) -> Api {
+    build_with(answers, tune, hang, None).await
+}
+
+async fn build_with(
+    answers: Vec<Result<SearchListings, TradeError>>,
+    tune: impl FnOnce(&mut ApiConfig),
+    hang: bool,
+    counter: Option<Arc<DemandCounter>>,
+) -> Api {
     let stack = Stack::open(answers).await;
     let clock = Arc::new(FixedClock::at(T0));
     let pricing: Arc<dyn PriceSearch> = if hang {
@@ -113,6 +124,9 @@ async fn build(
     let mut config = AppConfig::default().api;
     tune(&mut config);
     let mut state = stack.api_state(pricing, clock, &config);
+    if let Some(counter) = counter {
+        state.demand = counter;
+    }
     if hang {
         state.first_snapshot_wait = Duration::from_millis(200);
     }
@@ -1045,7 +1059,7 @@ async fn every_operation_in_the_spec_is_served() {
             );
         }
     }
-    assert_eq!(operations, 8);
+    assert_eq!(operations, 9);
 }
 
 #[test]
@@ -1197,7 +1211,443 @@ async fn the_client_header_may_be_a_list_with_ports() {
     let views = api.demand.views.lock().unwrap().clone();
     let expected = ClientKey::from_ip("203.0.113.9".parse().unwrap());
     assert_eq!(
-        views.iter().map(|v| v.1).collect::<Vec<_>>(),
-        [expected, expected]
+        views.iter().map(|v| v.1.clone()).collect::<Vec<_>>(),
+        [expected.clone(), expected]
     );
+}
+
+// --- Service tokens: views, keepalives and registration without limits ---
+
+const SECRET: &str = "queue-secret-1";
+const USER_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const USER_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn token_config(config: &mut ApiConfig) {
+    use sha2::Digest as _;
+    let hash: [u8; 32] = sha2::Sha256::digest(SECRET.as_bytes()).into();
+    config.service_tokens = vec![ServiceToken {
+        name: "queue".into(),
+        hash,
+    }];
+}
+
+impl Api {
+    async fn views(&self, auth: Option<&str>, body: &Value) -> Reply {
+        let mut request = self
+            .http
+            .post(format!("{}/api/v1/views", self.base))
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        if let Some(auth) = auth {
+            request = request.header("authorization", auth);
+        }
+        self.send(request).await
+    }
+
+    async fn post_as_service(&self, body: &Value) -> Reply {
+        self.send(
+            self.http
+                .post(format!("{}/api/v1/searches", self.base))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {SECRET}"))
+                .body(body.to_string()),
+        )
+        .await
+    }
+
+    async fn record(&self, id: SearchId) -> SearchRecord {
+        let raw: Vec<u8> = sqlx::query_scalar("SELECT public_id FROM searches WHERE id = ?")
+            .bind(id.0)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        let public = <[u8; 16]>::try_from(raw).unwrap();
+        self.searches.find(&public).await.unwrap().unwrap()
+    }
+
+    async fn make_dormant(&self, id: SearchId) {
+        sqlx::query("UPDATE searches SET state = 'dormant', last_view = ? WHERE id = ?")
+            .bind(T0 - 20 * DAY)
+            .bind(id.0)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+}
+
+fn bearer() -> String {
+    format!("Bearer {SECRET}")
+}
+
+#[tokio::test]
+async fn a_token_is_needed_for_views_and_a_bad_one_is_never_anonymous() {
+    let api = start_with(vec![], token_config).await;
+    let id = public_hex(&api.seed(Realm::Poe2, "Standard", "Orb", T0).await);
+    let body = json!({"views": [{"id": id, "client": USER_A}]});
+    let wrong = format!("Bearer {SECRET}x");
+    let cases: Vec<Option<&str>> = vec![
+        None,
+        Some(&wrong),
+        Some("Bearer"),
+        Some("Basic dXNlcjpwdw=="),
+        Some(SECRET),
+    ];
+    for auth in cases {
+        let reply = api.views(auth, &body).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{auth:?}");
+        assert_eq!(problem_type(&reply), "/api/v1/docs#problem-unauthorized");
+        assert_eq!(reply.header("www-authenticate"), "Bearer");
+    }
+    // Registering with a bad token is a 401 too, not an anonymous registration.
+    let register = api
+        .send(
+            api.http
+                .post(format!("{}/api/v1/searches", api.base))
+                .header("content-type", "application/json")
+                .header("authorization", wrong.as_str())
+                .body(
+                    json!({"realm": "poe2", "league": "Standard", "query": {"type": "X"}})
+                        .to_string(),
+                ),
+        )
+        .await;
+    assert_eq!(register.status, StatusCode::UNAUTHORIZED);
+    // And `client` without a token is refused rather than ignored.
+    let anonymous = api
+        .post(
+            &json!({"realm": "poe2", "league": "Standard", "query": {"type": "X"}, "client": USER_A})
+                .to_string(),
+        )
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert!(api.demand.views.lock().unwrap().is_empty());
+
+    // With no tokens configured, every token is unknown.
+    let none = start(vec![]).await;
+    let reply = none.views(Some(&bearer()), &body).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    // Reads need no token.
+    assert_eq!(none.get("/api/v1/leagues").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn views_are_counted_per_delegated_key_and_unknown_ids_are_reported() {
+    let api = start_with(vec![], token_config).await;
+    let known = api.seed(Realm::Poe2, "Standard", "Orb", T0).await;
+    let id = public_hex(&known);
+    let missing = "0".repeat(32);
+    let reply = api
+        .views(
+            Some(&bearer()),
+            &json!({"views": [
+                {"id": id, "client": USER_A},
+                {"id": id, "client": USER_B, "kind": "view"},
+                {"id": missing, "client": USER_A},
+                {"id": id, "kind": "keepalive"},
+            ]}),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED);
+    assert_eq!(reply.json(), json!({"accepted": 3, "unknown": 1}));
+
+    let views = api.demand.views.lock().unwrap().clone();
+    let name: Arc<str> = "queue".into();
+    let key = |user: &str| {
+        let mut raw = [0_u8; 16];
+        raw.fill(u8::from_str_radix(&user[..2], 16).unwrap());
+        ClientKey::delegated(&name, raw)
+    };
+    assert_eq!(views, [(known.id, key(USER_A)), (known.id, key(USER_B))]);
+    assert_eq!(*api.demand.keepalives.lock().unwrap(), [known.id]);
+    // A delegated key is not the IP of whoever connects.
+    assert!(
+        views
+            .iter()
+            .all(|(_, c)| *c != ClientKey::from_ip("127.0.0.1".parse().unwrap()))
+    );
+}
+
+#[tokio::test]
+async fn a_bad_views_batch_is_refused_whole() {
+    let api = start_with(vec![], token_config).await;
+    let id = public_hex(&api.seed(Realm::Poe2, "Standard", "Orb", T0).await);
+    let item = json!({"id": id, "client": USER_A});
+    let big: Vec<Value> = vec![item.clone(); 501];
+    let cases = [
+        json!({"views": [item.clone(), {"id": "nope", "client": USER_A}]}),
+        json!({"views": [item.clone(), {"id": id}]}),
+        json!({"views": [{"id": id, "client": "short"}]}),
+        json!({"views": [{"id": id, "client": USER_A, "kind": "like"}]}),
+        json!({"views": [item.clone()], "extra": true}),
+        json!({"views": big}),
+        json!([]),
+    ];
+    for body in cases {
+        let reply = api.views(Some(&bearer()), &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(problem_type(&reply), "/api/v1/docs#problem-invalid-body");
+    }
+    let limit = vec![item; 500];
+    let ok = api.views(Some(&bearer()), &json!({"views": limit})).await;
+    assert_eq!(ok.status, StatusCode::ACCEPTED);
+    assert_eq!(ok.json()["accepted"], 500);
+    // Nothing from the refused batches was counted.
+    assert_eq!(api.demand.views.lock().unwrap().len(), 500);
+    let huge = api
+        .send(
+            api.http
+                .post(format!("{}/api/v1/views", api.base))
+                .header("authorization", bearer())
+                .body("x".repeat(200 * 1024)),
+        )
+        .await;
+    assert_eq!(huge.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let get = api.get("/api/v1/views").await;
+    assert_eq!(get.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(get.header("allow"), "POST");
+}
+
+/// Real counting and flushing: what a keepalive and a delegated view do to the stored search.
+async fn start_flushing() -> (Api, DemandFlush) {
+    let clock = Arc::new(FixedClock::at(T0));
+    let counter = Arc::new(DemandCounter::new(clock.clone()));
+    let api = build_with(vec![], token_config, false, Some(counter.clone())).await;
+    let flush = DemandFlush::new(
+        counter,
+        api.searches.clone(),
+        clock,
+        Arc::new(FixedBudget::of(90.0)),
+    );
+    (api, flush)
+}
+
+#[tokio::test]
+async fn a_keepalive_moves_the_dormancy_clock_and_wakes_without_a_score() {
+    let (api, flush) = start_flushing().await;
+    let idle = api
+        .seed(Realm::Poe2, "Standard", "Idle", T0 - 30 * DAY)
+        .await;
+    let dormant = api
+        .seed(Realm::Poe2, "Standard", "Asleep", T0 - 30 * DAY)
+        .await;
+    api.make_dormant(dormant.id).await;
+    assert_eq!(api.record(idle.id).await.last_view, T0 - 30 * DAY);
+
+    let reply = api
+        .views(
+            Some(&bearer()),
+            &json!({"views": [
+                {"id": public_hex(&idle), "kind": "keepalive"},
+                {"id": public_hex(&dormant), "kind": "keepalive"},
+            ]}),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED);
+    // The read path doesn't write: nothing changed before the flush.
+    assert_eq!(api.record(dormant.id).await.state, SearchState::Dormant);
+    flush.flush().await.unwrap();
+
+    let idle = api.record(idle.id).await;
+    assert_eq!(idle.last_view, T0, "the dormancy clock moved");
+    assert_eq!(idle.demand_score, 0, "no score for a keepalive");
+    let woken = api.record(dormant.id).await;
+    assert_eq!(woken.state, SearchState::Active);
+    assert_eq!(woken.next_due, T0);
+    assert_eq!(woken.demand_score, 0);
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM search_demand")
+        .fetch_one(&api.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "no visitor was counted");
+}
+
+#[tokio::test]
+async fn delegated_views_count_once_a_day_per_user_and_wake_past_the_global_cap() {
+    let (api, flush) = start_flushing().await;
+    let search = api
+        .seed(Realm::Poe2, "Standard", "Orb", T0 - 30 * DAY)
+        .await;
+    let id = public_hex(&search);
+    // Fill the anonymous wake cap (30 an hour), so an anonymous wake would have to wait.
+    sqlx::query("INSERT INTO search_wakes (at) VALUES (?)")
+        .bind(T0 - 10)
+        .execute(&api.pool)
+        .await
+        .unwrap();
+    for _ in 1..30 {
+        sqlx::query("INSERT INTO search_wakes (at) VALUES (?)")
+            .bind(T0 - 10)
+            .execute(&api.pool)
+            .await
+            .unwrap();
+    }
+    api.make_dormant(search.id).await;
+    let views = |users: &[&str]| json!({"views": users.iter().map(|u| json!({"id": id, "client": u})).collect::<Vec<_>>()});
+    // The same user three times, and another once: two visitors.
+    let reply = api
+        .views(Some(&bearer()), &views(&[USER_A, USER_A, USER_A, USER_B]))
+        .await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED);
+    flush.flush().await.unwrap();
+    let after = api.record(search.id).await;
+    assert_eq!(after.demand_score, 2);
+    assert_eq!(
+        after.state,
+        SearchState::Active,
+        "a service wake ignores the cap"
+    );
+    // The next batch repeats a user and adds a third.
+    api.views(
+        Some(&bearer()),
+        &views(&[USER_A, "cccccccccccccccccccccccccccccccc"]),
+    )
+    .await;
+    flush.flush().await.unwrap();
+    assert_eq!(api.record(search.id).await.demand_score, 3);
+}
+
+#[tokio::test]
+async fn a_service_registers_past_every_limit_and_reports_its_user() {
+    let api = start_with(vec![], |c| {
+        token_config(c);
+        c.register_per_ip_hour = 1;
+        c.register_per_ip_day = 1;
+        c.register_global_hour = 1;
+        c.interactive_per_hour = 1;
+    })
+    .await;
+    let mut ids = Vec::new();
+    for item in ["One", "Two", "Three", "Four"] {
+        let reply = api
+            .post_as_service(&json!({
+                "realm": "poe2", "league": "Standard", "query": {"type": item}, "client": USER_A
+            }))
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        ids.push(id_of(&reply));
+    }
+    // Registering what is tracked also counts as the user's view.
+    let again = api
+        .post_as_service(&json!({
+            "realm": "poe2", "league": "Standard", "query": {"type": "One"}, "client": USER_B
+        }))
+        .await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(api.demand.views.lock().unwrap().len(), 5);
+    assert!(
+        api.demand
+            .views
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, c)| c.is_delegated())
+    );
+
+    // The interactive cap still holds: one snapshot at once, the rest pending.
+    let states: Vec<String> = {
+        let mut out = Vec::new();
+        for id in &ids {
+            out.push(
+                api.get(&format!("/api/v1/searches/{id}")).await.json()["state"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        out
+    };
+    assert!(
+        states.iter().all(|s| s == "pending"),
+        "the stub answers nothing: {states:?}"
+    );
+
+    // An anonymous caller from the same address is still limited.
+    assert_eq!(api.register_query("Five").await.status, StatusCode::CREATED);
+    assert_eq!(
+        api.register_query("Six").await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // A malformed client is a 400.
+    let bad = api
+        .post_as_service(&json!({
+            "realm": "poe2", "league": "Standard", "query": {"type": "Seven"}, "client": "x"
+        }))
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_interactive_cap_still_binds_a_service_registration() {
+    let api = start_with(vec![Ok(three())], |c| {
+        token_config(c);
+        c.interactive_per_hour = 1;
+    })
+    .await;
+    let first = api
+        .post_as_service(&json!({"realm": "poe2", "league": "Standard", "query": {"type": "A"}}))
+        .await;
+    assert_eq!(first.json()["state"], "active");
+    let second = api
+        .post_as_service(&json!({"realm": "poe2", "league": "Standard", "query": {"type": "B"}}))
+        .await;
+    assert_eq!(second.status, StatusCode::CREATED);
+    assert_eq!(second.json()["state"], "pending");
+}
+
+#[tokio::test]
+async fn registering_a_dormant_search_wakes_it_and_anonymous_wakes_stay_limited() {
+    let (api, flush) = start_flushing().await;
+    let dormant = api
+        .seed(Realm::Poe2, "Standard", "Asleep", T0 - 30 * DAY)
+        .await;
+    api.make_dormant(dormant.id).await;
+    let reply = api.register_query("Asleep").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    flush.flush().await.unwrap();
+    let woken = api.record(dormant.id).await;
+    assert_eq!(woken.state, SearchState::Active);
+    assert_eq!(woken.next_due, T0);
+    assert_eq!(woken.last_view, T0);
+
+    // Over the per-client wake limit, the registration still answers but wakes nothing.
+    let many = start_with(vec![], |_| {}).await;
+    let mut dormant_ids = Vec::new();
+    for n in 0..12 {
+        let record = many
+            .seed(Realm::Poe2, "Standard", &format!("D{n}"), T0)
+            .await;
+        many.make_dormant(record.id).await;
+        dormant_ids.push(record.id);
+    }
+    for n in 0..12 {
+        assert_eq!(
+            many.register_query(&format!("D{n}")).await.status,
+            StatusCode::OK
+        );
+    }
+    let counted: Vec<SearchId> = many
+        .demand
+        .views
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(s, _)| *s)
+        .collect();
+    assert_eq!(counted.len(), 10, "the same cap as a view");
+
+    // A service wakes without any cap.
+    let service = start_with(vec![], token_config).await;
+    for n in 0..12 {
+        let record = service
+            .seed(Realm::Poe2, "Standard", &format!("D{n}"), T0)
+            .await;
+        service.make_dormant(record.id).await;
+        let reply = service
+            .post_as_service(
+                &json!({"realm": "poe2", "league": "Standard", "query": {"type": format!("D{n}")}}),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+    assert_eq!(service.demand.keepalives.lock().unwrap().len(), 12);
 }

@@ -2,7 +2,10 @@
 
 use sqlx::SqlitePool;
 
-use super::search_repo::{ACTIVE_SCORES_SQL, NEXT_DUE_SQL, WAKE_SQL, browse_sql};
+use super::search_repo::{
+    ACTIVE_SCORES_SQL, NEXT_DUE_SQL, WAKE_SQL, browse_sql, ids_of_sql, pull_forward_sql,
+    service_wake_sql, touch_sql,
+};
 use super::snapshot_repo::{HISTORY_SQL, UNPRICED_SQL, history_many_sql, latest_sql};
 use crate::connect_database;
 use poe_trade_tracker_application::port::search_repo::BrowseSort;
@@ -40,6 +43,32 @@ async fn the_scheduler_query_uses_the_partial_index() {
         !plan.contains("USE TEMP B-TREE"),
         "the index gives the order: {plan}"
     );
+}
+
+#[tokio::test]
+async fn the_pull_forward_seeks_its_ids_and_each_last_snapshot_by_index() {
+    let (pool, _dir) = pool().await;
+    let plan = plan(&pool, &pull_forward_sql(4, 3), 11).await;
+    assert!(
+        plan.contains("SEARCH searches USING INTEGER PRIMARY KEY"),
+        "{plan}"
+    );
+    assert!(plan.contains("snapshots_search_time"), "{plan}");
+    assert!(!plan.contains("SCAN"), "no scan of any table: {plan}");
+}
+
+#[tokio::test]
+async fn touches_and_id_lookups_seek_by_key() {
+    let (pool, _dir) = pool().await;
+    for (sql, binds, index) in [
+        (touch_sql(3), 4, "INTEGER PRIMARY KEY"),
+        (service_wake_sql(3), 4, "INTEGER PRIMARY KEY"),
+        (ids_of_sql(3), 3, "public_id"),
+    ] {
+        let plan = plan(&pool, &sql, binds).await;
+        assert!(plan.contains(index), "{plan}");
+        assert!(!plan.contains("SCAN"), "{plan}");
+    }
 }
 
 #[tokio::test]

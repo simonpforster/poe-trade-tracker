@@ -4,7 +4,7 @@
 
 **Part 1 (budget policy): Decided by the owner on 2026-12-22**: option C (rank by demand), with tiers from 15 minutes to 24 hours and the per-IP limits. The numbers (thresholds, per-IP limits, shares) are **Proposed**, to be tuned against real traffic.
 
-**Part 2 (REST API v1):** the endpoints are **Proposed**, a sketch to build from. That the API publishes an OpenAPI 3.1 spec generated from the code is **Decided** (owner requirement, 2026-12-22); the tools and rules used to do it are **Proposed**. poe-queue integration (service token, pinned registrations) is deferred and appears only as a short future section.
+**Part 2 (REST API v1):** the endpoints are **Proposed**, a sketch to build from. That the API publishes an OpenAPI 3.1 spec generated from the code is **Decided** (owner requirement, 2026-12-22); the tools and rules used to do it are **Proposed**. poe-queue integration is **Decided** (owner, 2026-12-23): a static service token, delegated views and keepalives, no pins. See "poe-queue integration" under Part 1.
 
 ## Context
 
@@ -54,12 +54,20 @@ A realistic mix, for scale: 4 searches at 15 min use 16 an hour, 8 at 1 h use 8,
 
 Why (C) over the others: (A) wastes the budget on squatters and punishes late arrivals; (B) makes every chart worthless at scale. (C) matches the point of the product, which is that the searches people look at have recent data.
 
-### Future: poe-queue integration (Proposed)
+### poe-queue integration (Decided 2026-12-23, built)
 
-poe-queue integration is deferred by the owner (2026-12-22); the service comes first, and nothing below is built or designed further. The idea: poe-queue registers through the same endpoints with a **service token** (a static secret, no accounts) that marks its searches **pinned**: exempt from the per-IP limits and never dormant, drawing on a **reserved share of the budget** (suggested 25 percent, about 22 refreshes an hour, taken out of the public share) with a renewal call so abandoned entries stop costing budget. A pinned search's interval is the share divided by the number of pins (`pins / 22` hours, at least 15 minutes), so 300 pins refresh every 14 hours and a `degraded` flag would be the normal state at that scale. The `searches` table, the API and the shares above leave room for it; none of it is in v1.
+poe-queue stops calling the trade site and reads prices from this service. Its users' looks count as demand, like direct visitors'. **No pins**: demand (option C) stays the only model, so poe-queue's searches compete for the budget on the same terms as everyone's, and the tier thresholds stay the tracker's to tune. The owner's decisions:
+
+- **Auth is a static service token**, no accounts. `SERVICE_TOKENS` is a list of `name:sha256hex`; only the hash is stored, compared in constant time. A request sends `Authorization: Bearer <secret>`. A header that is not a known token (malformed, repeated, unknown) is a 401, never a silent fallback to anonymous. A token never appears in logs or `Debug`.
+- **poe-queue is not limited on searches.** A valid token is exempt from every registration and wake limit: the per-IP limits, the global registration breaker, the global wake cap and the per-client wake limit. There are no per-token caps. The budget stays safe without them: the scheduler paces one search per slot and never exceeds the trade budget, so extra searches only stretch intervals (decision 3). The one thing still shared is the interactive lane's cap for an immediate first snapshot; past it, the search is `pending` as for anyone.
+- **Delegated views.** poe-queue calls from one IP, so it reports views on behalf of its users: `POST /api/v1/views` (token required) takes up to 500 `{id, client, kind}` items. A delegated client key is `(token name, 16-byte key)`: it never equals an IP key, and counts as one distinct visitor per search per UTC day, under the same in-memory cap per search (decision 2). `POST /api/v1/searches` with a token may carry `client`, which counts the registration as that user's view.
+- **Keepalives.** `kind: "keepalive"` is for a board that wants its searches kept fresh without a visitor: it resets the dormancy clock (`last_view`) and wakes a dormant search, and adds nothing to the demand score. Like views, it is recorded in memory and written by the batched demand flush; the read path doesn't write. Both a keepalive and a delegated view wake a dormant search outside the global wake cap.
+- The token is for services, not browsers: nothing in the web UI uses it.
 
 ### As built
 
+- A `POST /searches` for a tracked **dormant** search wakes it, as decision 4 says (it is recorded like a view, so an anonymous caller stays under the per-client wake limit and the global cap; a service token is exempt from both). Before the service token work it didn't.
+- **Tier pull-forward.** The interval is stored when a snapshot is written, so new demand would wait out the old one (up to 24 h). The demand flush now also moves, for the searches whose count grew in that flush (a quiet flush does nothing), `next_due` to `min(next_due, last snapshot + the new tier's interval)` for active searches whose score earns a tier faster than 24 h, with the current stretch factor applied; it never moves a search later, and leaves a `next_due` that a retry backoff set (`retry_due`, migration 005) alone. One set-based `UPDATE` per chunk of 200 ids (`SqliteSearchRepository::pull_forward`), checked by a plan test; touches are chunked the same way, so a big batch never holds the write lock long.
 - Not implemented yet: `GET /api/v1/exports` and the "at capacity" 503 of decision 7. Past the ceiling the scheduler only stretches every interval (decision 3); registration is never refused for capacity.
 - `GET /api/v1/status` (API 1.1.0) serves the stretch factor as well as logging it, with: the sustained searches an hour, the interactive cap and its use in the last hour, the public share and the demand `sum(1/interval)` asked of it, the trade queue depth per lane, and whether the trade client is held off searches (a 429, a restriction or a block on the search policy; holds on listings or the league list don't count) and until when. The scheduler publishes its figures on each slot that prices a search, so they are as old as that slot (`observed_at`), and with the scheduler off `running` is false and the factor 1. The public share is absent until the limits are known (the scheduler paces at an assumed rate until then). Cached for 15 seconds without stale-while-revalidate, never a view. Searches by state are not served: no index covers `state`, so a count would scan the table.
 
@@ -128,7 +136,7 @@ paths:
     get: { summary: Budget use per share, queue depth, tier stretch factor, paused state (a ban or restriction) }
 ```
 
-Future, not in v1: `POST /searches/batch`, `PUT /pins` and a bearer `serviceToken` security scheme, for the poe-queue integration.
+Added for poe-queue (API 1.2.0): `POST /views` and a bearer `serviceToken` security scheme (see "poe-queue integration"); `POST /searches` takes an optional `client` with a token. Not built: `POST /searches/batch`, pins.
 
 ### The published spec
 

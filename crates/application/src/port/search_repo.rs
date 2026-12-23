@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 
 use poe_trade_tracker_domain::Realm;
@@ -97,6 +99,14 @@ pub struct Demand {
     pub clients: u32,
 }
 
+/// A demand tier as the repository needs it: scores from `min_score` up refresh every
+/// `interval_s` (stretch included).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierBand {
+    pub min_score: i64,
+    pub interval_s: u32,
+}
+
 /// The most rows a browse page returns.
 pub const MAX_PAGE: u32 = 100;
 
@@ -139,6 +149,27 @@ pub trait SearchRepository: Send + Sync {
     /// named, deletes counts older than 8 days, and wakes a dormant search that was
     /// viewed (active, due now).
     async fn record_demand(&self, day: i64, demand: &[Demand], now: i64) -> Result<(), RepoError>;
+
+    /// A service token vouched for these searches: resets their dormancy clock
+    /// (`last_view`) and wakes a dormant one, due at once at the slowest tier, outside the
+    /// global wake cap. Adds nothing to a demand score. Batches commit in chunks.
+    async fn record_touches(&self, searches: &[SearchId], now: i64) -> Result<(), RepoError>;
+
+    /// Pull these active searches' `next_due` forward to their last snapshot plus the interval
+    /// of the tier their score gives now: a search that gained demand needn't wait out its old
+    /// interval. `bands` are the tiers faster than the slowest, fastest first. Never moves
+    /// a `next_due` later, and leaves a retry backoff alone. Batches commit in chunks.
+    async fn pull_forward(
+        &self,
+        bands: &[TierBand],
+        searches: &[SearchId],
+    ) -> Result<(), RepoError>;
+
+    /// The keys of the searches with these public ids; unknown ids are left out.
+    async fn ids_of(
+        &self,
+        public_ids: &[[u8; PUBLIC_ID_BYTES]],
+    ) -> Result<HashMap<[u8; PUBLIC_ID_BYTES], SearchId>, RepoError>;
 
     /// The demand score of every pending and active search, for the scheduler's
     /// budget guard.

@@ -15,13 +15,13 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 work=${FUZZ_WORK:-$root/fuzz/target/work}
 # A prebuilt (musl) cargo-fuzz would default to a musl target, which sanitizers cannot use.
 host=$(rustc -vV | sed -n 's/^host: //p')
-targets=(trade_link canonical trade_response rate_limit_headers scout client_ip cursor http_request track_form)
+targets=(trade_link canonical trade_response rate_limit_headers scout client_ip cursor service_input http_request track_form)
 
 # The longest input worth trying for each target.
 max_len() {
     case $1 in
         trade_link | canonical | trade_response | scout) echo 70000 ;;
-        client_ip | cursor) echo 1024 ;;
+        client_ip | cursor | service_input) echo 1024 ;;
         *) echo 4096 ;;
     esac
 }

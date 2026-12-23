@@ -13,7 +13,7 @@ use poe_trade_tracker_adapter::outbound::persistence::{
 use poe_trade_tracker_application::port::RepoError;
 use poe_trade_tracker_application::port::league_repo::LeagueRepository;
 use poe_trade_tracker_application::port::search_repo::{
-    BrowseSort, Cursor, Demand, DueSearch, SearchId, SearchRepository,
+    BrowseSort, Cursor, Demand, DueSearch, SearchId, SearchRepository, TierBand,
 };
 use poe_trade_tracker_application::port::snapshot_repo::{
     ListingToStore, MAX_BATCH, SearchUpdate, SellerAccount, SnapshotRepository, SnapshotToStore,
@@ -740,6 +740,230 @@ async fn a_snapshot_does_not_wake_a_dormant_search_and_idle_scores_decay() {
     assert_eq!(score(&f).await, 0);
 }
 
+async fn priced_at(f: &Fixture, id: SearchId, at: i64, next_due: i64) {
+    let snapshot = SnapshotToStore {
+        listings: vec![],
+        ..stored(id, at, vec![])
+    };
+    let update = SearchUpdate {
+        state: SearchState::Active,
+        next_due,
+    };
+    f.snapshots.append(&snapshot, update).await.unwrap();
+}
+
+async fn set_score(f: &Fixture, id: SearchId, score: i64) {
+    sqlx::query("UPDATE searches SET demand_score = ? WHERE id = ?")
+        .bind(score)
+        .bind(id.0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn touches_reset_the_dormancy_clock_and_wake_without_a_score_or_the_cap() {
+    let f = fixture().await;
+    let idle = f
+        .searches
+        .register(&search("Idle"), 900, T0 - 99)
+        .await
+        .unwrap()
+        .search;
+    let asleep = f
+        .searches
+        .register(&search("Asleep"), 900, T0 - 99)
+        .await
+        .unwrap()
+        .search;
+    let ended = f
+        .searches
+        .register(&search("Ended"), 900, T0 - 99)
+        .await
+        .unwrap()
+        .search;
+    sqlx::query("UPDATE searches SET state = 'dormant' WHERE id IN (?, ?)")
+        .bind(asleep.id.0)
+        .bind(ended.id.0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE searches SET state = 'ended' WHERE id = ?")
+        .bind(ended.id.0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    // The anonymous cap is spent.
+    for _ in 0..30 {
+        sqlx::query("INSERT INTO search_wakes (at) VALUES (?)")
+            .bind(T0)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+    f.searches
+        .record_touches(&[idle.id, asleep.id, ended.id, SearchId(9_999)], T0)
+        .await
+        .unwrap();
+
+    let get = |id: SearchId| {
+        let f = &f;
+        async move {
+            f.searches
+                .find(&f.searches_public(id).await)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let idle = get(idle.id).await;
+    assert_eq!((idle.last_view, idle.demand_score), (T0, 0));
+    let asleep = get(asleep.id).await;
+    assert_eq!(asleep.state, SearchState::Active);
+    assert_eq!(
+        (asleep.next_due, asleep.interval_s, asleep.demand_score),
+        (T0, 86_400, 0)
+    );
+    assert_eq!(
+        get(ended.id).await.state,
+        SearchState::Ended,
+        "an ended league never wakes"
+    );
+    assert_eq!(
+        count(&f.pool, "search_wakes").await,
+        30,
+        "a service wake is not counted against the cap"
+    );
+    assert_eq!(count(&f.pool, "search_demand").await, 0);
+}
+
+impl Fixture {
+    async fn searches_public(&self, id: SearchId) -> [u8; 16] {
+        let raw: Vec<u8> = sqlx::query_scalar("SELECT public_id FROM searches WHERE id = ?")
+            .bind(id.0)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        raw.try_into().unwrap()
+    }
+
+    async fn next_due(&self, id: SearchId) -> i64 {
+        sqlx::query_scalar("SELECT next_due FROM searches WHERE id = ?")
+            .bind(id.0)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_search_that_gained_demand_is_pulled_to_its_new_tier_and_never_pushed_back() {
+    let f = fixture().await;
+    let bands = [
+        TierBand {
+            min_score: 50,
+            interval_s: 900,
+        },
+        TierBand {
+            min_score: 20,
+            interval_s: 3_600,
+        },
+        TierBand {
+            min_score: 10,
+            interval_s: 10_800,
+        },
+        TierBand {
+            min_score: 8,
+            interval_s: 21_600,
+        },
+    ];
+    let mut ids = Vec::new();
+    for item in ["hot", "warm", "cool", "cold", "soon", "fresh", "dormant"] {
+        let id = f
+            .searches
+            .register(&search(item), 3_600, T0)
+            .await
+            .unwrap()
+            .search
+            .id;
+        // Priced at T0 at the 24 h tier: next due a day on.
+        priced_at(&f, id, T0, T0 + 86_400).await;
+        ids.push(id);
+    }
+    let [hot, warm, cool, cold, soon, fresh, dormant] = ids[..] else {
+        panic!()
+    };
+    for (id, score) in [
+        (hot, 60),
+        (warm, 25),
+        (cool, 12),
+        (cold, 8),
+        (soon, 60),
+        (dormant, 60),
+    ] {
+        set_score(&f, id, score).await;
+    }
+    // `soon` is already due earlier than its tier would say: it stays.
+    sqlx::query("UPDATE searches SET next_due = ? WHERE id = ?")
+        .bind(T0 + 300)
+        .bind(soon.0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE searches SET state = 'dormant' WHERE id = ?")
+        .bind(dormant.0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    // A retry backoff set `next_due` past the interval: the pull-forward leaves it.
+    let backoff = f
+        .searches
+        .register(&search("backoff"), 3_600, T0)
+        .await
+        .unwrap()
+        .search
+        .id;
+    priced_at(&f, backoff, T0, T0 + 86_400).await;
+    set_score(&f, backoff, 60).await;
+    f.searches.defer(backoff, T0 + 90_000).await.unwrap();
+    // `fresh` has no demand; one search is still pending with no snapshot.
+    let pending = f
+        .searches
+        .register(&search("pending"), 3_600, T0 + 5)
+        .await
+        .unwrap()
+        .search
+        .id;
+    set_score(&f, pending, 60).await;
+
+    ids.extend([backoff, pending, SearchId(9_999)]);
+    f.searches.pull_forward(&bands, &ids).await.unwrap();
+    assert_eq!(f.next_due(hot).await, T0 + 900);
+    assert_eq!(f.next_due(warm).await, T0 + 3_600);
+    assert_eq!(f.next_due(cool).await, T0 + 10_800);
+    assert_eq!(f.next_due(cold).await, T0 + 21_600);
+    assert_eq!(f.next_due(soon).await, T0 + 300, "never later");
+    assert_eq!(
+        f.next_due(backoff).await,
+        T0 + 90_000,
+        "a deferred search keeps its backoff"
+    );
+    assert_eq!(f.next_due(fresh).await, T0 + 86_400, "no demand, no change");
+    assert_eq!(
+        f.next_due(dormant).await,
+        T0 + 86_400,
+        "dormant searches are not refreshed"
+    );
+    assert_eq!(f.next_due(pending).await, T0 + 5, "no snapshot, no change");
+
+    // Repeating it, or a slower tier, moves nothing.
+    f.searches.pull_forward(&bands, &ids).await.unwrap();
+    set_score(&f, hot, 8).await;
+    f.searches.pull_forward(&bands, &ids).await.unwrap();
+    assert_eq!(f.next_due(hot).await, T0 + 900);
+    f.searches.pull_forward(&[], &ids).await.unwrap();
+}
+
 fn stored(search: SearchId, at: i64, listings: Vec<ListingToStore>) -> SnapshotToStore {
     SnapshotToStore {
         search,
@@ -953,4 +1177,131 @@ async fn concurrent_registers_make_one_search() {
     }
     assert_eq!(created, 1);
     assert_eq!(count(&f.pool, "searches").await, 1);
+}
+
+/// 10k searches, each with a snapshot, in one league.
+async fn populate(f: &Fixture, n: i64) {
+    f.searches
+        .register(&search("seed"), 3_600, T0)
+        .await
+        .unwrap();
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+         INSERT INTO searches (public_id, hash, league_id, canon_version, query, label,
+                               created_at, state, interval_s, next_due, last_view, demand_score)
+         SELECT randomblob(16), randomblob(32), 1, 1, '{}', 'x', ?2, 'active', 3600, ?3, ?2, 60
+         FROM n",
+    )
+    .bind(n)
+    .bind(T0)
+    .bind(T0 + 86_400)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO snapshots (search_id, taken_at, outcome, total) SELECT id, ?, 'priced', 1 FROM searches",
+    )
+    .bind(T0)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn big_batches_commit_in_chunks_and_stay_cheap_on_a_populated_file() {
+    let f = fixture().await;
+    populate(&f, 10_000).await;
+    let ids: Vec<SearchId> = (1..=450).map(SearchId).collect();
+    let bands = [TierBand {
+        min_score: 50,
+        interval_s: 900,
+    }];
+
+    let started = std::time::Instant::now();
+    f.searches.record_touches(&ids, T0 + 5).await.unwrap();
+    f.searches.pull_forward(&bands, &ids).await.unwrap();
+    let took = started.elapsed();
+    // A generous bound: the plan tests guard the shape; this catches a scan of the table.
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    let touched: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM searches WHERE last_view = ?")
+        .bind(T0 + 5)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(touched, 450, "every chunk was written");
+    assert_eq!(f.next_due(SearchId(450)).await, T0 + 900);
+    assert_eq!(
+        f.next_due(SearchId(451)).await,
+        T0 + 86_400,
+        "others untouched"
+    );
+
+    let public: Vec<[u8; 16]> = {
+        let mut out = Vec::new();
+        for id in [1, 300, 450] {
+            out.push(f.searches_public(SearchId(id)).await);
+        }
+        out.push([0; 16]);
+        out
+    };
+    let found = f.searches.ids_of(&public).await.unwrap();
+    assert_eq!(found.len(), 3);
+    assert_eq!(found[&public[1]], SearchId(300));
+}
+
+#[tokio::test]
+async fn a_successful_snapshot_and_a_wake_clear_the_retry_marker() {
+    let f = fixture().await;
+    let a = f
+        .searches
+        .register(&search("a"), 900, T0)
+        .await
+        .unwrap()
+        .search
+        .id;
+    f.searches.defer(a, T0 + 600).await.unwrap();
+    let marker = || async {
+        sqlx::query_scalar::<_, i64>("SELECT retry_due FROM searches WHERE id = ?")
+            .bind(a.0)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(marker().await, T0 + 600);
+    priced_at(&f, a, T0 + 700, T0 + 4_300).await;
+    assert_eq!(marker().await, 0);
+    f.searches.defer(a, T0 + 5_000).await.unwrap();
+    sqlx::query("UPDATE searches SET state = 'dormant'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.searches.record_touches(&[a], T0 + 6_000).await.unwrap();
+    assert_eq!(marker().await, 0);
+}
+
+#[tokio::test]
+async fn an_unreadable_search_pushed_aside_is_not_pulled_back() {
+    let f = fixture().await;
+    populate(&f, 1).await;
+    // Its query doesn't hash to its id, so the scheduler can't run it.
+    let bad = SearchId(2);
+    let before = f.next_due(bad).await;
+    let due = f.searches.next_due(before, 10).await.unwrap();
+    assert!(
+        due.iter().all(|d| d.id != bad),
+        "unreadable, so not offered"
+    );
+    let pushed = f.next_due(bad).await;
+    assert_eq!(pushed, before + 86_400);
+
+    let bands = [TierBand {
+        min_score: 50,
+        interval_s: 900,
+    }];
+    f.searches.pull_forward(&bands, &[bad]).await.unwrap();
+    assert_eq!(
+        f.next_due(bad).await,
+        pushed,
+        "the push is a backoff, not a tier"
+    );
 }

@@ -18,7 +18,7 @@ use super::scheduler::{
 use crate::port::RepoError;
 use crate::port::clock::Clock;
 use crate::port::demand::{ClientKey, DemandRecorder};
-use crate::port::search_repo::{DueSearch, SearchId};
+use crate::port::search_repo::{DueSearch, SearchId, SearchRepository};
 use crate::port::snapshot_repo::{SnapshotId, StoredListing, UnpricedSnapshot};
 use crate::port::status::TradeState;
 use crate::port::trade_search::{TradeError, TradePriority};
@@ -302,10 +302,10 @@ async fn views_count_once_per_client_and_day_and_flush_as_growth() {
     let a = ClientKey::from_ip("192.0.2.1".parse().unwrap());
     let b = ClientKey::from_ip("192.0.2.2".parse().unwrap());
     for _ in 0..5 {
-        counter.record_view(SearchId(1), a);
+        counter.record_view(SearchId(1), a.clone());
     }
-    counter.record_view(SearchId(1), b);
-    counter.record_view(SearchId(2), a);
+    counter.record_view(SearchId(1), b.clone());
+    counter.record_view(SearchId(2), a.clone());
     let mut changes = counter.take_changes();
     assert_eq!(changes.len(), 1);
     changes[0].1.sort_by_key(|d| d.search);
@@ -316,13 +316,13 @@ async fn views_count_once_per_client_and_day_and_flush_as_growth() {
         .collect();
     assert_eq!(counts, [(1, 2), (2, 1)]);
     assert!(counter.take_changes().is_empty(), "nothing grew");
-    counter.record_view(SearchId(2), b);
+    counter.record_view(SearchId(2), b.clone());
     let again = counter.take_changes();
     assert_eq!(again[0].1.len(), 1);
     assert_eq!(again[0].1[0].clients, 2);
     // A new day starts a new count.
     clock.set(NOW + 86_400);
-    counter.record_view(SearchId(1), a);
+    counter.record_view(SearchId(1), a.clone());
     let next = counter.take_changes();
     assert_eq!(next[0].0, (NOW + 86_400).div_euclid(86_400));
     assert_eq!(next[0].1[0].clients, 1);
@@ -348,7 +348,12 @@ async fn the_flush_writes_growth_and_retries_what_failed() {
     let clock = Arc::new(FixedClock::at(NOW));
     let counter = Arc::new(DemandCounter::new(clock.clone()));
     let repo = Arc::new(MemSearches::default());
-    let flush = DemandFlush::new(counter.clone(), repo.clone(), clock.clone());
+    let flush = DemandFlush::new(
+        counter.clone(),
+        repo.clone(),
+        clock.clone(),
+        Arc::new(FixedBudget::of(90.0)),
+    );
     let day = NOW.div_euclid(86_400);
 
     counter.record_view(
@@ -363,6 +368,153 @@ async fn the_flush_writes_growth_and_retries_what_failed() {
     flush.flush().await.unwrap();
     let calls = repo.demand.lock().unwrap().clone();
     assert_eq!(calls, [(day, vec![(1, 1)]), (day, vec![])]);
+}
+
+#[test]
+fn a_delegated_view_and_a_keepalive_touch_a_search_and_an_ip_view_does_not() {
+    let demand = DemandCounter::new(Arc::new(FixedClock::at(NOW)));
+    let service: Arc<str> = Arc::from("queue");
+    let ip = ClientKey::from_ip("192.0.2.1".parse().unwrap());
+    demand.record_view(SearchId(1), ip);
+    assert_eq!(demand.take_touches().len(), 0);
+    demand.record_view(SearchId(2), ClientKey::delegated(&service, [1; 16]));
+    demand.record_keepalive(SearchId(3));
+    let mut touched: Vec<_> = demand
+        .take_touches()
+        .into_iter()
+        .map(|(_, id)| id.0)
+        .collect();
+    touched.sort_unstable();
+    assert_eq!(touched, [2, 3]);
+    assert_eq!(demand.take_touches().len(), 0, "taken once");
+    // A keepalive alone is no visitor; the delegated view is one.
+    let changes = demand.take_changes();
+    let counted: Vec<_> = changes[0]
+        .1
+        .iter()
+        .map(|d| (d.search.0, d.clients))
+        .collect();
+    assert!(counted.contains(&(1, 1)) && counted.contains(&(2, 1)));
+    assert!(!counted.iter().any(|(id, _)| *id == 3));
+    // The same user twice is one visitor; two services' users don't collide.
+    let other: Arc<str> = Arc::from("other");
+    demand.record_view(SearchId(2), ClientKey::delegated(&service, [1; 16]));
+    demand.record_view(SearchId(2), ClientKey::delegated(&other, [1; 16]));
+    assert_eq!(demand.take_changes()[0].1[0].clients, 2);
+}
+
+#[tokio::test]
+async fn the_flush_writes_touches_first_and_gives_them_back_when_writing_fails() {
+    let clock = Arc::new(FixedClock::at(NOW));
+    let counter = Arc::new(DemandCounter::new(clock.clone()));
+    let repo = Arc::new(MemSearches::default());
+    let flush = DemandFlush::new(
+        counter.clone(),
+        repo.clone(),
+        clock,
+        Arc::new(FixedBudget::of(90.0)),
+    );
+    counter.record_keepalive(SearchId(4));
+    counter.record_view(
+        SearchId(5),
+        ClientKey::from_ip("192.0.2.9".parse().unwrap()),
+    );
+    *repo.fail_touches.lock().unwrap() = true;
+    assert!(flush.flush().await.is_err());
+    // The views were still written; the touches wait.
+    let written = repo.demand.lock().unwrap().clone();
+    assert_eq!(written, [(NOW.div_euclid(86_400), vec![(5, 1)])]);
+    *repo.fail_touches.lock().unwrap() = false;
+    flush.flush().await.unwrap();
+    flush.flush().await.unwrap();
+    let touches = repo.touches.lock().unwrap().clone();
+    assert_eq!(touches, [vec![SearchId(4)]], "once, after the retry");
+}
+
+#[tokio::test]
+async fn a_failed_pull_forward_is_retried_by_the_next_flush() {
+    let clock = Arc::new(FixedClock::at(NOW));
+    let counter = Arc::new(DemandCounter::new(clock.clone()));
+    let repo = Arc::new(MemSearches::default());
+    let flush = DemandFlush::new(
+        counter.clone(),
+        repo.clone(),
+        clock,
+        Arc::new(FixedBudget::of(90.0)),
+    );
+    counter.record_view(
+        SearchId(7),
+        ClientKey::from_ip("192.0.2.9".parse().unwrap()),
+    );
+    *repo.fail_pulls.lock().unwrap() = 1;
+    flush.flush().await.unwrap();
+    assert_eq!(repo.pulls.lock().unwrap().len(), 0);
+    // Nothing new grew, yet the search is tried again.
+    flush.flush().await.unwrap();
+    let pulls = repo.pulls.lock().unwrap().clone();
+    assert_eq!(pulls.len(), 1);
+    assert_eq!(pulls[0].1, [SearchId(7)]);
+    flush.flush().await.unwrap();
+    assert_eq!(repo.pulls.lock().unwrap().len(), 1, "and then not again");
+}
+
+#[tokio::test]
+async fn ids_of_resolves_against_the_rows() {
+    let repo = MemSearches::default();
+    repo.add(search(1, 0));
+    let known = search(1, 0).search.public_id();
+    let found = repo.ids_of(&[known, [0; 16]]).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[&known], SearchId(1));
+}
+
+#[tokio::test]
+async fn the_flush_pulls_forward_with_the_tiers_stretched_by_the_load() {
+    let clock = Arc::new(FixedClock::at(NOW));
+    let counter = Arc::new(DemandCounter::new(clock.clone()));
+    let repo = Arc::new(MemSearches::default());
+    // 67.5 an hour scheduled, and eight searches at 15 minutes: 32 an hour, no stretch.
+    let flush = DemandFlush::new(
+        counter.clone(),
+        repo.clone(),
+        clock.clone(),
+        Arc::new(FixedBudget::of(90.0)),
+    );
+    for n in 0..8 {
+        repo.add(search(n, 60));
+    }
+    // Nothing grew: no pull, so a quiet flush never takes the write lock for it.
+    flush.flush().await.unwrap();
+    assert_eq!(repo.pulls.lock().unwrap().len(), 0);
+    let viewer = ClientKey::from_ip("192.0.2.1".parse().unwrap());
+    counter.record_view(SearchId(3), viewer.clone());
+    flush.flush().await.unwrap();
+    let pulls = repo.pulls.lock().unwrap().clone();
+    assert_eq!(pulls[0].1, [SearchId(3)], "only the search that grew");
+    let intervals: Vec<(i64, u32)> = pulls[0]
+        .0
+        .iter()
+        .map(|b| (b.min_score, b.interval_s))
+        .collect();
+    assert_eq!(
+        intervals,
+        [(50, 900), (20, 3_600), (10, 10_800), (8, 21_600)]
+    );
+
+    // Twice the load the budget holds: every interval doubles.
+    let busy = DemandFlush::new(
+        counter.clone(),
+        repo.clone(),
+        clock,
+        Arc::new(FixedBudget::of(30.0)),
+    );
+    counter.record_view(SearchId(4), viewer);
+    busy.flush().await.unwrap();
+    let pulls = repo.pulls.lock().unwrap().clone();
+    assert_eq!(
+        pulls[1].0[0].interval_s,
+        stretched_interval_s(Tier::Minutes15, 32.0 / 22.5)
+    );
 }
 
 fn unpriced(listings: &[(f64, &str, Option<f64>)]) -> UnpricedSnapshot {

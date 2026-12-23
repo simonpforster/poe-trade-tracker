@@ -54,7 +54,7 @@ impl PerClient {
                 };
                 self.times.remove(&oldest);
             }
-            self.order.push_back(client);
+            self.order.push_back(client.clone());
         }
         let own = self.times.entry(client).or_default();
         drop_before(own, now - self.window);
@@ -133,7 +133,7 @@ impl Limits {
     pub fn reserve_registration(&self, client: ClientKey, now: i64) -> Result<(), u64> {
         let mut w = self.lock();
         drop_before(&mut w.global, now - HOUR);
-        let own = w.per_client.of(client, now);
+        let own = w.per_client.of(client.clone(), now);
         let wait = [
             wait_for(own, self.per_client_hour, HOUR, now),
             wait_for(own, self.per_client_day, DAY, now),
@@ -151,9 +151,9 @@ impl Limits {
     }
 
     /// Whether this client's view of a dormant search may count (and wake it).
-    pub fn take_wake(&self, client: ClientKey, now: i64) -> bool {
+    pub fn take_wake(&self, client: &ClientKey, now: i64) -> bool {
         let mut w = self.lock();
-        let own = w.wakes.of(client, now);
+        let own = w.wakes.of(client.clone(), now);
         if own.len() >= WAKES_PER_CLIENT_HOUR {
             return false;
         }
@@ -162,9 +162,9 @@ impl Limits {
     }
 
     /// Give the place back: the search turned out to be tracked already.
-    pub fn refund_registration(&self, client: ClientKey, now: i64) {
+    pub fn refund_registration(&self, client: &ClientKey, now: i64) {
         let mut w = self.lock();
-        if let Some(own) = w.per_client.times.get_mut(&client)
+        if let Some(own) = w.per_client.times.get_mut(client)
             && let Some(i) = own.iter().rposition(|t| *t == now)
         {
             own.remove(i);
@@ -260,7 +260,7 @@ mod tests {
     fn a_refund_gives_the_place_back() {
         let l = limits(1, 1, 1, 9);
         assert!(l.reserve_registration(client(1), 5).is_ok());
-        l.refund_registration(client(1), 5);
+        l.refund_registration(&client(1), 5);
         assert!(l.reserve_registration(client(1), 6).is_ok());
     }
 
@@ -268,11 +268,11 @@ mod tests {
     fn a_client_wakes_ten_dormant_searches_an_hour() {
         let l = limits(1, 1, 1, 1);
         for t in 0..10 {
-            assert!(l.take_wake(client(1), t));
+            assert!(l.take_wake(&client(1), t));
         }
-        assert!(!l.take_wake(client(1), 11));
-        assert!(l.take_wake(client(2), 11));
-        assert!(l.take_wake(client(1), HOUR + 1));
+        assert!(!l.take_wake(&client(1), 11));
+        assert!(l.take_wake(&client(2), 11));
+        assert!(l.take_wake(&client(1), HOUR + 1));
     }
 
     #[test]
@@ -280,8 +280,8 @@ mod tests {
         let l = limits(1_000, 1_000, u32::MAX, 9);
         for n in 0..(3 * u32::try_from(MAX_CLIENTS).unwrap()) {
             let key = ClientKey::from_ip(std::net::Ipv4Addr::from(n).into());
-            let _ = l.reserve_registration(key, i64::from(n % 50));
-            l.take_wake(key, i64::from(n % 50));
+            let _ = l.reserve_registration(key.clone(), i64::from(n % 50));
+            l.take_wake(&key, i64::from(n % 50));
         }
         let w = l.lock();
         assert!(w.per_client.times.len() <= MAX_CLIENTS);

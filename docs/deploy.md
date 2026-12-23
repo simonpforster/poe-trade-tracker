@@ -95,6 +95,11 @@ generation and needs free disk of up to the database's size, so do it only in a 
   - **(b) Cloudflare straight to the origin.** `BIND_ADDRESS=0.0.0.0`, `TRUSTED_PROXIES` = Cloudflare's ranges
     (<https://www.cloudflare.com/ips/>, `/ips-v4`, `/ips-v6`; the example's copy is from 2026-12-22). **Keep them
     current:** a missing range makes the app see Cloudflare's address instead of the visitor's (everybody shares one limit).
+- `SERVICE_TOKENS`: trusted services such as poe-queue, as `name:sha256hex` (`printf %s "$SECRET" | sha256sum`). The
+  service sends the secret as `Authorization: Bearer <secret>`; only the hash is stored. A service is exempt from the
+  registration and wake limits, so give each its own secret and rotate by replacing the hash. A request with an
+  unknown token is a 401 (never anonymous), so a rotation needs the new hash deployed before the service switches.
+  Cloudflare must pass `Authorization` through to the origin (it does by default); don't cache `POST`.
 - Job switches and intervals: `SCHEDULER_ENABLED`, `DEMAND_FLUSH_*`, `NO_RATES_FILL_*`, `LEAGUE_SYNC_*`. All on in the example.
 
 ## 4. Cloudflare in front
