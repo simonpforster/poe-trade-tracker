@@ -74,6 +74,23 @@ pub fn json<T: Serialize>(
     Ok(respond(request, status, body, cache))
 }
 
+/// A 200 for a rendered document of any type, with the cache policy, an `ETag` and 304.
+#[must_use]
+pub fn document(
+    request: &HeaderMap,
+    body: String,
+    content_type: &'static str,
+    cache: Cache,
+) -> Response {
+    let mut response = respond(request, StatusCode::OK, body.into_bytes(), cache);
+    if response.status() == StatusCode::OK {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    }
+    response
+}
+
 /// A 200 for a body that was serialised, and its `ETag` computed, earlier: a 304 costs no
 /// work on the body.
 #[must_use]

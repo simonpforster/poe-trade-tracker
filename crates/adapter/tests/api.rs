@@ -2354,3 +2354,38 @@ async fn a_post_body_must_be_json_or_it_is_a_415_that_spends_nothing() {
     let get = api.get("/api/v1/views").await;
     assert_eq!(get.status, StatusCode::METHOD_NOT_ALLOWED);
 }
+
+#[tokio::test]
+async fn the_spec_and_the_docs_page_revalidate_with_their_etag() {
+    let api = start(vec![]).await;
+    for (path, content_type) in [
+        ("/api/v1/openapi.json", "application/json"),
+        ("/api/v1/docs", "text/html; charset=utf-8"),
+    ] {
+        let first = api.get(path).await;
+        assert_eq!(first.status, StatusCode::OK, "{path}");
+        assert_eq!(first.header("content-type"), content_type);
+        let etag = first.header("etag").to_string();
+        assert!(!etag.is_empty(), "{path} has an ETag");
+        let cache_control = first.header("cache-control").to_string();
+        assert!(cache_control.starts_with("public, max-age=300"));
+
+        let revalidate = |tag: &str| {
+            api.send(
+                api.http
+                    .get(format!("{}{path}", api.base))
+                    .header("if-none-match", tag.to_string()),
+            )
+        };
+        let same = revalidate(&etag).await;
+        assert_eq!(same.status, StatusCode::NOT_MODIFIED, "{path}");
+        assert_eq!(same.body, "");
+        assert_eq!(same.header("etag"), etag);
+        assert_eq!(same.header("cache-control"), cache_control);
+        assert_eq!(
+            revalidate("\"other\"").await.status,
+            StatusCode::OK,
+            "{path}"
+        );
+    }
+}

@@ -1,11 +1,12 @@
 //! The `OpenAPI` 3.1 document, generated from the handlers' annotations and the DTOs.
 
-use axum::http::{HeaderValue, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::HeaderMap;
+use axum::response::Response;
 use utoipa::openapi::OpenApi as Spec;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
+use super::cache::{self, Cache};
 use super::{batch, dto, error, history, item_types, leagues, searches, status, views};
 
 /// The API contract version, bumped by hand when the contract changes: minor for an
@@ -126,16 +127,6 @@ pub fn spec_json() -> String {
     text
 }
 
-pub async fn serve() -> Response {
-    let mut response = spec_json().into_response();
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=300"),
-    );
-    response
+pub async fn serve(headers: HeaderMap) -> Response {
+    cache::document(&headers, spec_json(), "application/json", Cache::Medium)
 }

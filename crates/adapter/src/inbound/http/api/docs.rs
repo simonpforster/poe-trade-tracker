@@ -2,10 +2,11 @@
 //! assets (poe-queue ADR 0004). Everything on it comes from the generated spec.
 
 use askama::Template;
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use serde_json::Value;
 
+use super::cache::{self, Cache};
 use super::error::Kind;
 use super::openapi::spec;
 
@@ -255,7 +256,7 @@ fn schemas(spec: &Value) -> Vec<SchemaView> {
         .collect()
 }
 
-pub async fn page() -> Response {
+pub async fn page(headers: HeaderMap) -> Response {
     let Ok(spec) = serde_json::to_value(spec()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -291,14 +292,7 @@ pub async fn page() -> Response {
         schemas: schemas(&spec),
     };
     match docs.render() {
-        Ok(html) => {
-            let mut response = Html(html).into_response();
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=300"),
-            );
-            response
-        }
+        Ok(html) => cache::document(&headers, html, "text/html; charset=utf-8", Cache::Medium),
         Err(error) => {
             tracing::error!(%error, "template render failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
