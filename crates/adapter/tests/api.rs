@@ -1315,7 +1315,17 @@ async fn problems_come_as_problem_json_for_every_failure() {
         .send(api.http.post(format!("{}/api/v1/leagues", api.base)))
         .await;
     assert_eq!(post.status, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(post.header("allow"), "GET");
+    assert_eq!(post.header("allow"), "GET, HEAD");
+    assert_eq!(
+        problem_type(&post),
+        "/api/v1/docs#problem-method-not-allowed"
+    );
+    assert!(
+        post.json()["detail"]
+            .as_str()
+            .unwrap()
+            .contains("GET, HEAD")
+    );
 
     // A path that isn't valid UTF-8 once decoded.
     let bytes = api.get("/api/v1/searches/%ff").await;
@@ -1541,6 +1551,10 @@ async fn a_bad_views_batch_is_refused_whole() {
     let get = api.get("/api/v1/views").await;
     assert_eq!(get.status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(get.header("allow"), "POST");
+    assert_eq!(
+        problem_type(&get),
+        "/api/v1/docs#problem-method-not-allowed"
+    );
 }
 
 /// Real counting and flushing: what a keepalive and a delegated view do to the stored search.
@@ -2385,6 +2399,34 @@ async fn the_spec_and_the_docs_page_revalidate_with_their_etag() {
         assert_eq!(
             revalidate("\"other\"").await.status,
             StatusCode::OK,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_route_names_its_methods_when_another_is_used() {
+    let api = start(vec![]).await;
+    let spec: Value = serde_json::from_str(&spec_json()).unwrap();
+    for (path, item) in spec["paths"].as_object().unwrap() {
+        let url = path
+            .replace("{id}", &"0".repeat(32))
+            .replace("{realm}", "poe2")
+            .replace("{league}", "Standard");
+        let reads = item.get("get").is_some();
+        let (method, allow) = if reads {
+            (Method::DELETE, "GET, HEAD")
+        } else {
+            (Method::GET, "POST")
+        };
+        let reply = api
+            .send(api.http.request(method, format!("{}{url}", api.base)))
+            .await;
+        assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        assert_eq!(reply.header("allow"), allow, "{path}");
+        assert_eq!(
+            problem_type(&reply),
+            "/api/v1/docs#problem-method-not-allowed",
             "{path}"
         );
     }

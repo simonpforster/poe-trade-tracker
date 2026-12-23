@@ -129,3 +129,14 @@ async fn compressed_and_plain_answers_share_a_weak_etag_and_vary_on_the_encoding
         assert_eq!(etags[0], etags[1], "{path}: one tag for both encodings");
     }
 }
+
+#[tokio::test]
+async fn a_page_and_the_health_check_name_their_methods_too() {
+    let (base, _dir) = serve_app().await;
+    let client = reqwest::Client::new();
+    for (path, allowed) in [("/", "GET"), ("/healthz", "GET"), ("/track", "POST")] {
+        let reply = client.delete(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(reply.status(), 405, "{path}");
+        assert!(header(&reply, "allow").contains(allowed), "{path}");
+    }
+}

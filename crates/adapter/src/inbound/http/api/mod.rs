@@ -187,14 +187,14 @@ where
     H: axum::handler::Handler<T, ApiState>,
     T: 'static,
 {
-    get(handler).fallback(only("GET"))
+    get(handler).fallback(only("GET, HEAD"))
 }
 
 fn only(allowed: &'static str) -> impl Fn() -> std::future::Ready<Response> + Clone {
     move || {
         let mut response = ApiError::new(
             Kind::MethodNotAllowed,
-            format!("this endpoint takes {allowed}"),
+            format!("this endpoint allows {allowed}"),
         )
         .into_response();
         response
