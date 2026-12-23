@@ -143,15 +143,15 @@ impl Rendered {
         });
         if Arc::ptr_eq(&built.list, &fetched.list) {
             built.pages.insert(key, page.clone());
-        } else if built.fetched_at < fetched.fetched_at {
+        } else if built.fetched_at <= fetched.fetched_at {
             *built = Built {
                 fetched_at: fetched.fetched_at,
                 list: fetched.list.clone(),
                 pages: HashMap::from([(key, page.clone())]),
             };
         }
-        // Otherwise the request held an older list than the cache has: it gets its own page
-        // and leaves the newer pages alone.
+        // Otherwise the request held a list older than the cache's: it gets its own page and
+        // leaves the newer pages alone. A refetch within the same second still replaces it.
         Ok(page)
     }
 }

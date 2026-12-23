@@ -2237,25 +2237,33 @@ async fn item_types_revalidate_and_a_failed_refetch_keeps_the_copy() {
         "the old copy is still served"
     );
 
-    // The same names fetched a day later: a new date, the same ETag.
+    // The same names fetched a day later change nothing, the date included.
     fetch_items_at(&api, vec![Ok(item_list())], T0 + DAY)
         .await
         .unwrap();
-    let later = send("if-none-match", etag.clone()).await;
-    assert_eq!(later.status, StatusCode::NOT_MODIFIED);
-    assert_ne!(later.header("last-modified"), modified);
+    let later = api.get("/api/v1/item-types?realm=poe2").await;
+    assert_eq!(later.header("etag"), etag);
+    assert_eq!(later.header("last-modified"), modified);
+    assert_eq!(
+        send("if-modified-since", modified.clone()).await.status,
+        StatusCode::NOT_MODIFIED
+    );
+
+    // Different names, fetched in the same second: a new body, and the date moves.
+    let mut changed = item_list();
+    changed.categories.remove(0);
+    fetch_items_at(&api, vec![Ok(changed)], T0 + 2 * DAY)
+        .await
+        .unwrap();
+    let fresh = send("if-none-match", etag).await;
+    assert_eq!(fresh.status, StatusCode::OK);
+    assert_ne!(fresh.header("last-modified"), modified);
+    assert_eq!(fresh.json()["categories"].as_array().unwrap().len(), 1);
     assert_eq!(
         send("if-modified-since", modified).await.status,
         StatusCode::OK,
         "changed since the date"
     );
-
-    let mut changed = item_list();
-    changed.categories.remove(0);
-    fetch_items(&api, vec![Ok(changed)]).await.unwrap();
-    let fresh = send("if-none-match", etag).await;
-    assert_eq!(fresh.status, StatusCode::OK);
-    assert_eq!(fresh.json()["categories"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

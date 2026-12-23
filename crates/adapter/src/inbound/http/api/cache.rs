@@ -113,7 +113,8 @@ const OBSOLETE_DATES: [&str; 2] = [
     "[weekday repr:short] [month repr:short] [day padding:space] [hour]:[minute]:[second] [year]",
 ];
 
-/// An RFC 850 date's two-digit year written out in full, as 1970 to 2069.
+/// An RFC 850 date's two-digit year written out in full, as 1970 to 2069 (a fixed window, so
+/// reading a date never depends on the clock).
 fn widen_rfc850_year(text: &str) -> Option<String> {
     let (day_month, rest) = text.rsplit_once('-')?;
     let (year, time) = rest.split_once(' ')?;
@@ -135,10 +136,13 @@ fn parse_http_date(text: &str) -> Option<i64> {
         let format = time::format_description::parse_borrowed::<2>(description).ok()?;
         time::PrimitiveDateTime::parse(text, &format).ok()
     };
-    parse(HTTP_DATE, text)
+    let date = parse(HTTP_DATE, text)
         .or_else(|| parse(OBSOLETE_DATES[1], text))
-        .or_else(|| widened.and_then(|w| parse(OBSOLETE_DATES[0], &w)))
-        .map(|t| t.assume_utc().unix_timestamp())
+        .or_else(|| widened.and_then(|w| parse(OBSOLETE_DATES[0], &w)))?;
+    // The weekday is redundant, so a date that contradicts it is damaged: not to be trusted.
+    let named = text.split([',', ' ']).next()?.to_ascii_lowercase();
+    let actual = date.weekday().to_string().to_ascii_lowercase();
+    (named == actual || named == actual[..3]).then(|| date.assume_utc().unix_timestamp())
 }
 
 fn respond(request: &HeaderMap, status: StatusCode, body: Vec<u8>, cache: Cache) -> Response {
@@ -246,6 +250,15 @@ mod tests {
             Some(784_111_777)
         );
         assert_eq!(parse_http_date("Fri, 15 Jan 2027 08:00:00 UTC"), None);
+        for bad in [
+            "Sat, 15 Jan 2027 08:00:00 GMT",
+            "Saturday, 15-Jan-27 08:00:00 GMT",
+            "Sat Jan 15 08:00:00 2027",
+            "Fri, 15 Foo 2027 08:00:00 GMT",
+            "Fri, 15 jan 2027 08:00:00 GMT",
+        ] {
+            assert_eq!(parse_http_date(bad), None, "{bad}");
+        }
         let mut request = HeaderMap::new();
         let status = |request: &HeaderMap| {
             respond_with(

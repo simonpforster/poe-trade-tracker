@@ -48,9 +48,9 @@ const MAX_BODY_BYTES: usize = 1 << 20;
 /// where a query up to 64 KiB (ADR 0001) makes a long one; the site's own
 /// limit on URLs applies beyond this.
 const MAX_QUERY_ID_LEN: usize = 32 * 1024;
-/// The item names are the one large body. No fixture of the real one exists here, so this is
-/// an estimate: a realm's list is about 1 to 1.5 MiB, and this leaves room to grow.
-const MAX_ITEMS_BYTES: usize = 5 << 20;
+/// The item names are the one large body. The real size isn't known offline (an estimate is
+/// 1 to 1.5 MiB), so this is generous: the parser's own caps bound what is kept.
+const MAX_ITEMS_BYTES: usize = 16 << 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// The fetch endpoint takes at most 10 ids.
 const FETCH_LISTINGS: usize = 10;
@@ -127,25 +127,28 @@ impl PoeTradeClient {
         endpoint: Endpoint,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, TradeError> {
-        self.send_within(endpoint, request, MAX_INLINE_WAIT).await
+        self.send_within(endpoint, request, MAX_INLINE_WAIT, &self.retry_backoffs)
+            .await
     }
 
-    /// [`Self::send`], waiting at most `max_wait` for a rate-limit window.
+    /// [`Self::send`], waiting at most `max_wait` for a rate-limit window and trying again
+    /// after each of `backoffs` when the site fails the request.
     async fn send_within(
         &self,
         endpoint: Endpoint,
         mut request: reqwest::RequestBuilder,
         max_wait: Duration,
+        backoffs: &[Duration],
     ) -> Result<reqwest::Response, TradeError> {
         let mut failures = 0;
         loop {
             let again = request.try_clone();
             match self.send_once(endpoint, request, max_wait).await {
-                Err(TradeError::Unavailable(why)) if failures < self.retry_backoffs.len() => {
+                Err(TradeError::Unavailable(why)) if failures < backoffs.len() => {
                     let Some(next) = again else {
                         return Err(TradeError::Unavailable(why));
                     };
-                    let wait = with_jitter(self.retry_backoffs[failures]);
+                    let wait = with_jitter(backoffs[failures]);
                     failures += 1;
                     tracing::info!(%why, retry_in_ms = wait.as_millis(), attempt = failures, "trade site failed; retrying");
                     tokio::time::sleep(wait).await;
@@ -291,10 +294,15 @@ impl Upstream for PoeTradeClient {
 
     async fn items(&self, realm: Realm) -> Result<Arc<ItemList>, TradeError> {
         let url = format!("{}{}", self.base_url, items_path(realm));
-        // Never waits for a window: the job has its own backoff, and the worker is better
-        // spent on searches.
+        // No waiting for a window and no retries: the job has its own backoff, and the worker
+        // is better spent on searches.
         let response = self
-            .send_within(Endpoint::Items(realm), self.http.get(&url), Duration::ZERO)
+            .send_within(
+                Endpoint::Items(realm),
+                self.http.get(&url),
+                Duration::ZERO,
+                &[],
+            )
             .await?;
         let status = response.status();
         if !status.is_success() {
@@ -305,7 +313,7 @@ impl Upstream for PoeTradeClient {
             )));
         }
         let body = body_bytes(response, MAX_ITEMS_BYTES).await?;
-        tracing::debug!(
+        tracing::info!(
             realm = realm.as_str(),
             bytes = body.len(),
             "item types downloaded"
@@ -401,9 +409,14 @@ async fn body_bytes(mut response: reqwest::Response, limit: usize) -> Result<Vec
         .map_err(|e| TradeError::Unavailable(e.to_string()))?
     {
         if body.len() + chunk.len() > limit {
-            return Err(TradeError::InvalidResponse(
-                "the response is too large".into(),
-            ));
+            tracing::error!(
+                seen_bytes = body.len() + chunk.len(),
+                limit_bytes = limit,
+                "a trade site response is over the size limit"
+            );
+            return Err(TradeError::InvalidResponse(format!(
+                "the response is over {limit} bytes"
+            )));
         }
         body.extend_from_slice(&chunk);
     }

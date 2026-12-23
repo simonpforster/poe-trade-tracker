@@ -87,6 +87,15 @@ impl ItemSync {
     pub async fn run(&self, realm: Realm) -> Result<usize, TradeError> {
         let list = self.trade.items(realm).await?;
         let entries = list.categories.iter().map(|c| c.entries.len()).sum();
+        // The same names again change nothing, `fetched_at` included: it is the
+        // `Last-Modified` of the catalogue, which only moves when the catalogue does.
+        if self
+            .catalog
+            .get(realm)
+            .is_some_and(|old| *old.list == *list)
+        {
+            return Ok(entries);
+        }
         self.catalog.put(
             realm,
             FetchedItems {

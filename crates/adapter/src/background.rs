@@ -134,6 +134,8 @@ pub async fn run_league_sync(sync: Arc<LeagueSync>, period: Duration, stop: watc
 /// The first wait after a failed fetch, doubled for each one after, up to [`ITEMS_RETRY_MAX`].
 const ITEMS_RETRY_FIRST: Duration = Duration::from_mins(1);
 const ITEMS_RETRY_MAX: Duration = Duration::from_hours(1);
+/// Failures in a row that are a warning; the next ones are errors.
+const ITEMS_WARN_FAILURES: u32 = 3;
 
 /// A realm's item names: fetched now, then every `period`; a failed fetch is tried again
 /// sooner with backoff, and the last good copy stays in the catalog meanwhile.
@@ -168,7 +170,13 @@ pub async fn run_item_types_sync(
                 if let TradeError::RateLimited { retry_after_secs } = error {
                     backoff = backoff.max(Duration::from_secs(retry_after_secs));
                 }
-                tracing::warn!(realm = realm.as_str(), %error, failures, retry_in_s = backoff.as_secs(), "item names fetch failed; keeping the last copy");
+                let retry_in_s = backoff.as_secs();
+                let realm = realm.as_str();
+                if failures <= ITEMS_WARN_FAILURES {
+                    tracing::warn!(realm, %error, failures, retry_in_s, "item names fetch failed; keeping the last copy");
+                } else {
+                    tracing::error!(realm, %error, failures, retry_in_s, "item names fetch keeps failing; serving the last copy");
+                }
                 backoff.min(period)
             }
         };
