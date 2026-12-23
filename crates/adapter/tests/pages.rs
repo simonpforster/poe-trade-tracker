@@ -21,6 +21,7 @@ use poe_trade_tracker_application::port::trade_search::{
 };
 use poe_trade_tracker_application::testing::{StubRateSource, listing};
 use poe_trade_tracker_domain::Realm;
+use poe_trade_tracker_domain::item::Item;
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::search::Search;
 use poe_trade_tracker_domain::snapshot::Outcome;
@@ -139,6 +140,17 @@ impl Site {
                         amount: median / 2.0 + f64::from(n),
                         currency: "divine".into(),
                         rate: Some(per_divine),
+                        item: (n == 0).then(|| {
+                            Item::new(
+                                Some("Grim <b>Feast"),
+                                "Vaal Grim Feast",
+                                None,
+                                None,
+                                Some("https://web.poecdn.com/g.png"),
+                                [],
+                            )
+                            .unwrap()
+                        }),
                     })
                     .collect()
             } else {
@@ -339,6 +351,12 @@ async fn the_search_page_charts_lists_without_sellers_and_counts_the_view() {
     assert!(
         body.contains(r#"alt="divine""#),
         "listed currency as an icon"
+    );
+    assert!(
+        body.contains("https://web.poecdn.com/g.png")
+            && body.contains("Grim ")
+            && !body.contains("<b>Feast"),
+        "the cheapest item's icon and name, escaped"
     );
     assert!(body.contains("Open it on the trade site"));
     assert!(body.contains(r#"id="watch-btn""#));

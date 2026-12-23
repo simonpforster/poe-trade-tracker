@@ -241,6 +241,7 @@ pub fn listing(id: &str, amount: f64, currency: &str, seller: &str) -> TradeList
         currency: currency.into(),
         indexed_at: Some(1_000),
         seller: Some(seller.into()),
+        item: None,
     }
 }
 

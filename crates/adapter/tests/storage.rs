@@ -26,6 +26,7 @@ use poe_trade_tracker_application::testing::{
 };
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricingService};
 use poe_trade_tracker_domain::Realm;
+use poe_trade_tracker_domain::item::Item;
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::search::Search;
 use poe_trade_tracker_domain::snapshot::{Outcome, Resolution};
@@ -176,7 +177,7 @@ async fn pricing_stores_a_snapshot_and_moves_the_search_on() {
     // Converted: c=10, a=4, b=600, so a, c, b.
     let id = due[0].id;
     let latest = f.snapshots.latest_many(&[id]).await.unwrap();
-    let latest = latest[&id];
+    let latest = latest[&id].clone();
     assert_eq!(
         (latest.taken_at, latest.outcome, latest.total),
         (T0 + 5, Outcome::Priced, 25)
@@ -413,6 +414,7 @@ fn listing_to_store(id: &str) -> ListingToStore {
         amount: 1.0,
         currency: "exalted".into(),
         rate: Some(1.0),
+        item: None,
     }
 }
 
@@ -1361,4 +1363,79 @@ async fn register_many_twice_changes_nothing_the_second_time() {
     );
     assert_eq!(first, again);
     assert_eq!(count(&f.pool, "searches").await, 25);
+}
+
+#[tokio::test]
+async fn a_listings_item_is_replaced_by_a_different_one_and_kept_without_one() {
+    let f = fixture().await;
+    let id = f
+        .searches
+        .register(&search("Gem"), 900, T0)
+        .await
+        .unwrap()
+        .search
+        .id;
+    // Counts the writes that touch the listings table after its first insert.
+    sqlx::query("CREATE TABLE listing_updates (n INTEGER)")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER count_updates AFTER UPDATE ON listings
+         BEGIN INSERT INTO listing_updates VALUES (1); END",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let item = |type_line: &str| Item::new(None, type_line, None, None, None, []);
+    let mut at = T0;
+    let mut store = |item: Option<Item>| {
+        at += 60;
+        let mut listing = listing_to_store("same");
+        listing.item = item;
+        let snapshot = SnapshotToStore {
+            search: id,
+            taken_at: at,
+            outcome: Outcome::Priced,
+            total: 1,
+            median: Some(1.0),
+            cheapest: Some(1.0),
+            base_per_divine: Some(300.0),
+            unconverted: 0,
+            listings: vec![listing],
+        };
+        let next = SearchUpdate {
+            state: SearchState::Active,
+            next_due: at + 900,
+        };
+        let snapshots = f.snapshots.clone();
+        async move { snapshots.append(&snapshot, next).await.unwrap() }
+    };
+    let stored = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT item FROM listings")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+    };
+    let updates = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM listing_updates")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+    };
+
+    store(item("A")).await;
+    let first = stored().await.unwrap();
+    assert!(first.contains("\"A\""));
+    store(item("A")).await;
+    assert_eq!(updates().await, 0, "the same item writes nothing");
+    store(item("B")).await;
+    assert!(stored().await.unwrap().contains("\"B\""));
+    assert_eq!(updates().await, 1);
+    store(None).await;
+    assert!(
+        stored().await.unwrap().contains("\"B\""),
+        "no item keeps the last good one"
+    );
+    assert_eq!(updates().await, 1);
 }

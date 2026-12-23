@@ -4,6 +4,7 @@ use std::fmt;
 use async_trait::async_trait;
 
 use poe_trade_tracker_domain::Realm;
+use poe_trade_tracker_domain::item::Item;
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::snapshot::{HistoryPoint, Outcome, Resolution};
 use poe_trade_tracker_domain::state::SearchState;
@@ -39,6 +40,7 @@ pub struct ListingToStore {
     /// Base currency per unit of `currency` when taken; `None` if it
     /// couldn't be converted.
     pub rate: Option<f64>,
+    pub item: Option<Item>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,7 +68,7 @@ pub struct SearchUpdate {
 }
 
 /// The newest snapshot of a search.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LatestSnapshot {
     pub id: SnapshotId,
     pub taken_at: i64,
@@ -76,6 +78,9 @@ pub struct LatestSnapshot {
     pub cheapest: Option<f64>,
     pub base_per_divine: Option<f64>,
     pub unconverted: u32,
+    /// The item of the cheapest listing (rank 1), with its properties. `None` without listings
+    /// or for a snapshot taken before items were kept.
+    pub cheapest_item: Option<Item>,
 }
 
 /// A stored listing as the public may see it: no seller.
@@ -87,6 +92,7 @@ pub struct StoredListing {
     pub amount: f64,
     pub currency: String,
     pub rate: Option<f64>,
+    pub item: Option<Item>,
 }
 
 /// A `no_rates` snapshot waiting to be priced from rate history.

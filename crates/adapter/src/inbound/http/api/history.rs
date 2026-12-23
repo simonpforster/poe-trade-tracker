@@ -262,7 +262,7 @@ pub async fn latest(
             currency: params.unit.currency(record.realm),
             latest: snapshots
                 .get(&record.id)
-                .map(|s| dto::Latest::new(s, record.realm, params.unit)),
+                .map(|s| dto::Latest::new(s, record.realm, params.unit).into()),
             spark,
         });
     }

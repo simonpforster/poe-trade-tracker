@@ -10,6 +10,8 @@ mod plan_tests;
 pub use league_repo::SqliteLeagueRepository;
 pub use search_repo::SqliteSearchRepository;
 pub use snapshot_repo::SqliteSnapshotRepository;
+#[cfg(test)]
+pub(crate) use snapshot_repo::{decode_item, encode_item};
 
 use poe_trade_tracker_application::port::RepoError;
 use poe_trade_tracker_domain::Realm;

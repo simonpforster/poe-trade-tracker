@@ -17,7 +17,7 @@ use poe_trade_tracker_application::port::search_repo::{
     DueSearch, SearchId, SearchRecord, SearchRepository,
 };
 use poe_trade_tracker_application::port::snapshot_repo::{
-    SearchUpdate, SnapshotRepository, SnapshotToStore,
+    ListingToStore, SearchUpdate, SnapshotRepository, SnapshotToStore,
 };
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority,
@@ -29,6 +29,7 @@ use poe_trade_tracker_application::usecase::items::ItemSync;
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricedSnapshot, PricingError};
 use poe_trade_tracker_application::usecase::scheduler::{Scheduler, Step};
 use poe_trade_tracker_domain::Realm;
+use poe_trade_tracker_domain::item::Item;
 use poe_trade_tracker_domain::items::{ItemCategory, ItemEntry, ItemList};
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::search::Search;
@@ -677,6 +678,204 @@ async fn listings_show_both_prices_in_rank_order_and_never_the_seller() {
             .await
             .status,
         StatusCode::NOT_FOUND
+    );
+}
+
+fn keys(value: &Value) -> Vec<&str> {
+    let mut keys: Vec<_> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+const ITEM_KEYS: [&str; 6] = [
+    "base_type",
+    "icon",
+    "name",
+    "properties",
+    "rarity",
+    "type_line",
+];
+const SUMMARY_KEYS: [&str; 5] = ["base_type", "icon", "name", "rarity", "type_line"];
+
+fn gem() -> Item {
+    Item::new(
+        None,
+        "Vaal Grim Feast",
+        Some("Grim Feast"),
+        Some("gem"),
+        Some("https://web.poecdn.com/gen/image/grim.png"),
+        [("Reservation".to_string(), vec!["35 Spirit".to_string()])],
+    )
+    .unwrap()
+}
+
+/// Fields the API leaves out when empty, so they can't be required.
+const SKIPPED_WHEN_EMPTY: [&str; 3] = ["Search.query", "LatestItem.spark", "Problem.retry_after_s"];
+
+#[test]
+fn every_field_a_response_always_sends_is_required_in_the_spec() {
+    let spec: Value = serde_json::from_str(&spec_json()).unwrap();
+    let schemas = spec["components"]["schemas"].as_object().unwrap();
+    let mut missing = Vec::new();
+    for (name, schema) in schemas {
+        // Request bodies may leave fields out.
+        if name.ends_with("Request")
+            || name.starts_with("RegisterBy")
+            || name.starts_with("Batch")
+            || name == "ViewItem"
+        {
+            continue;
+        }
+        let Some(properties) = schema["properties"].as_object() else {
+            continue;
+        };
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        for property in properties.keys() {
+            let field = format!("{name}.{property}");
+            if !required.contains(&property.as_str())
+                && !SKIPPED_WHEN_EMPTY.contains(&field.as_str())
+            {
+                missing.push(field);
+            }
+        }
+    }
+    assert!(missing.is_empty(), "not required: {missing:?}");
+}
+
+#[tokio::test]
+async fn the_cheapest_item_is_on_the_detail_and_each_listing_has_its_item() {
+    let mut cheap = listing("b", 50.0, "chaos", SELLER);
+    cheap.item = Some(gem());
+    let mut middle = listing("a", 2.0, "divine", SELLER);
+    middle.item = Item::new(Some("Unique Name"), "Ring", None, Some("unique"), None, []);
+    let api = start(vec![Ok(found(vec![
+        middle,
+        cheap,
+        listing("c", 700.0, "exalted", SELLER),
+    ]))])
+    .await;
+    let id = id_of(&api.register_query("Gem").await);
+
+    let detail = api.get(&format!("/api/v1/searches/{id}")).await.json();
+    let item = &detail["latest"]["cheapest_item"];
+    assert_eq!(keys(item), ITEM_KEYS);
+    assert_eq!(
+        item,
+        &json!({"name": null, "type_line": "Vaal Grim Feast", "base_type": "Grim Feast",
+                "rarity": "gem", "icon": "https://web.poecdn.com/gen/image/grim.png",
+                "properties": [{"name": "Reservation", "values": ["35 Spirit"]}]})
+    );
+
+    let listings = api
+        .get(&format!("/api/v1/searches/{id}/listings"))
+        .await
+        .json();
+    let rows = listings["listings"].as_array().unwrap();
+    assert_eq!(rows[0]["item"], *item, "rank 1 is the cheapest");
+    assert_eq!(keys(&rows[0]["item"]), ITEM_KEYS);
+    assert_eq!(rows[1]["item"]["name"], "Unique Name");
+    assert_eq!(rows[1]["item"]["properties"], json!([]));
+    assert_eq!(rows[1]["item"]["icon"], Value::Null);
+    assert!(
+        rows[2]["item"].is_null(),
+        "no item stays null, the key stays"
+    );
+    assert!(rows[2].as_object().unwrap().contains_key("item"));
+}
+
+#[tokio::test]
+async fn latest_and_browse_carry_the_cheapest_item_without_properties() {
+    let mut cheap = listing("b", 50.0, "chaos", SELLER);
+    cheap.item = Some(gem());
+    let api = start(vec![Ok(found(vec![cheap]))]).await;
+    let id = id_of(&api.register_query("Gem").await);
+    let old = api.seed(Realm::Poe2, "Standard", "Old", T0 - 1).await;
+    api.snapshot(old.id, T0 - 10, Outcome::Priced, Some(150.0))
+        .await;
+    let old = public_hex(&old);
+
+    let latest = api
+        .get(&format!("/api/v1/latest?ids={id},{old}"))
+        .await
+        .json();
+    let item = &latest["items"][0]["latest"]["cheapest_item"];
+    assert_eq!(keys(item), SUMMARY_KEYS);
+    assert_eq!(item["type_line"], "Vaal Grim Feast");
+    assert_eq!(
+        keys(&latest["items"][1]["latest"]),
+        keys(&latest["items"][0]["latest"])
+    );
+    assert!(
+        latest["items"][1]["latest"]["cheapest_item"].is_null(),
+        "no listings stored"
+    );
+
+    let page = api
+        .get("/api/v1/leagues/poe2/Standard/searches")
+        .await
+        .json();
+    let rows = page["items"].as_array().unwrap();
+    let ours = rows.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(keys(&ours["latest"]["cheapest_item"]), SUMMARY_KEYS);
+    let older = rows.iter().find(|r| r["id"] == old).unwrap();
+    assert!(older["latest"]["cheapest_item"].is_null());
+}
+
+#[tokio::test]
+async fn a_listing_stored_without_an_item_gets_it_from_a_later_snapshot() {
+    let api = start(vec![]).await;
+    let record = api
+        .seed(Realm::Poe2, "Standard", "Gem", T0 - 2 * HOUR)
+        .await;
+    let stored = |at: i64, item: Option<Item>| SnapshotToStore {
+        search: record.id,
+        taken_at: at,
+        outcome: Outcome::Priced,
+        total: 1,
+        median: Some(100.0),
+        cheapest: Some(100.0),
+        base_per_divine: Some(300.0),
+        unconverted: 0,
+        listings: vec![ListingToStore {
+            listing_id: "same".into(),
+            seller: None,
+            listed_at: None,
+            amount: 100.0,
+            currency: "exalted".into(),
+            rate: Some(1.0),
+            item,
+        }],
+    };
+    let next = SearchUpdate {
+        state: SearchState::Active,
+        next_due: T0,
+    };
+    api.snapshots
+        .append(&stored(T0 - 2 * HOUR, None), next)
+        .await
+        .unwrap();
+    let id = public_hex(&record);
+    let before = api.get(&format!("/api/v1/searches/{id}")).await.json();
+    assert!(before["latest"]["cheapest_item"].is_null());
+
+    api.snapshots
+        .append(&stored(T0 - HOUR, Some(gem())), next)
+        .await
+        .unwrap();
+    let after = api.get(&format!("/api/v1/searches/{id}")).await.json();
+    assert_eq!(
+        after["latest"]["cheapest_item"]["type_line"],
+        "Vaal Grim Feast"
     );
 }
 

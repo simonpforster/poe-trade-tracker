@@ -199,6 +199,7 @@ impl PricingService {
                 amount: c.listing.amount,
                 currency: c.listing.currency,
                 rate: c.rate,
+                item: c.listing.item,
             })
             .collect();
         Computed {

@@ -154,7 +154,7 @@ pub async fn browse(
         items: page
             .items
             .iter()
-            .map(|r| dto::Search::new(r, latest.get(&r.id), params.unit, false))
+            .map(|r| dto::SearchSummary::new(r, latest.get(&r.id), params.unit))
             .collect(),
         next_cursor: page.next.map(Cursor::encode),
     };

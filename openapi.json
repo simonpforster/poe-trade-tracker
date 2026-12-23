@@ -232,6 +232,7 @@
           }
         },
         "required": [
+          "sustained_per_hour",
           "interactive",
           "scheduled"
         ],
@@ -324,6 +325,9 @@
         },
         "required": [
           "t",
+          "median",
+          "low",
+          "high",
           "total",
           "outcome"
         ],
@@ -369,6 +373,76 @@
         ],
         "type": "object"
       },
+      "Item": {
+        "description": "What an item is, as far as the tracker keeps it: a fixed set of fields, nothing else from the\ntrade site. Properties are on the search detail and the listings only.",
+        "properties": {
+          "base_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "icon": {
+            "description": "An https URL on `web.poecdn.com` of at most 512 bytes (other text is cut at 128); null for any other.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "properties": {
+            "description": "At most 16, in the site's order; `[]` when there are none.",
+            "items": {
+              "$ref": "#/components/schemas/ItemProperty"
+            },
+            "type": "array"
+          },
+          "rarity": {
+            "description": "The site's frame type as a lowercase word: `normal`, `magic`, `rare`, `unique`, `gem`,\n`currency`, `divination`, `quest`, `prophecy` or `relic` today. The set is open: tolerate\nvalues you don't know.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type_line": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "type_line",
+          "base_type",
+          "rarity",
+          "icon",
+          "properties"
+        ],
+        "type": "object"
+      },
+      "ItemProperty": {
+        "description": "An item property as the site shows it, e.g. `Reservation` with `[\"35 Spirit\"]` on a gem.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "values": {
+            "description": "Display strings with the site's `{0}` placeholders filled in; at most 8.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "values"
+        ],
+        "type": "object"
+      },
       "ItemResult": {
         "description": "What became of one item.",
         "enum": [
@@ -377,6 +451,48 @@
           "invalid"
         ],
         "type": "string"
+      },
+      "ItemSummary": {
+        "description": "[`Item`] without `properties`, where they are not served: the batch `latest` and browse.",
+        "properties": {
+          "base_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "icon": {
+            "description": "As in [`Item`]: an https URL on `web.poecdn.com` of at most 512 bytes, else null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rarity": {
+            "description": "As in [`Item`]: an open set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type_line": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "type_line",
+          "base_type",
+          "rarity",
+          "icon"
+        ],
+        "type": "object"
       },
       "ItemTypeCategory": {
         "properties": {
@@ -453,6 +569,17 @@
               "null"
             ]
           },
+          "cheapest_item": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Item",
+                "description": "The cheapest listing's item, with its properties. Null when there is no listing, or the\nsnapshot was taken before items were kept."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "currency": {
             "description": "The currency of `median` and `cheapest`: `exalted` or `chaos`, or `divine` for `unit=divine`.",
             "type": "string"
@@ -483,8 +610,11 @@
         "required": [
           "taken_at",
           "outcome",
+          "median",
+          "cheapest",
           "total",
-          "currency"
+          "currency",
+          "cheapest_item"
         ],
         "type": "object"
       },
@@ -499,7 +629,7 @@
           "latest": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/Latest"
+                "$ref": "#/components/schemas/LatestSummary"
               },
               {
                 "type": "null"
@@ -523,7 +653,8 @@
         "required": [
           "id",
           "state",
-          "currency"
+          "currency",
+          "latest"
         ],
         "type": "object"
       },
@@ -547,6 +678,65 @@
         "required": [
           "items",
           "not_found"
+        ],
+        "type": "object"
+      },
+      "LatestSummary": {
+        "description": "[`Latest`] for the batch `latest` and browse: its `cheapest_item` has no properties.",
+        "properties": {
+          "cheapest": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "cheapest_item": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ItemSummary",
+                "description": "The cheapest listing's item, without properties (read them from the search or its\nlistings). Null when there is no listing, or the snapshot predates items."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "currency": {
+            "description": "The currency of `median` and `cheapest`: `exalted` or `chaos`, or `divine` for `unit=divine`.",
+            "type": "string"
+          },
+          "median": {
+            "description": "Median of the 5 cheapest instant buyout listings. Null when there is none to give.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/OutcomeName"
+          },
+          "taken_at": {
+            "description": "Unix seconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "total": {
+            "description": "Listings the trade site found.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "taken_at",
+          "outcome",
+          "median",
+          "cheapest",
+          "total",
+          "currency",
+          "cheapest_item"
         ],
         "type": "object"
       },
@@ -584,7 +774,9 @@
           "realm",
           "name",
           "state",
-          "first_seen"
+          "first_seen",
+          "ended_at",
+          "archived_at"
         ],
         "type": "object"
       },
@@ -621,6 +813,17 @@
               "null"
             ]
           },
+          "item": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Item",
+                "description": "The listed item, with properties. Null for a listing stored before items were kept."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "listed_amount": {
             "format": "double",
             "type": "number"
@@ -651,7 +854,10 @@
           "rank",
           "listed_amount",
           "listed_currency",
-          "listing_id"
+          "amount",
+          "listed_at",
+          "listing_id",
+          "item"
         ],
         "type": "object"
       },
@@ -682,6 +888,7 @@
         "required": [
           "id",
           "currency",
+          "taken_at",
           "listings"
         ],
         "type": "object"
@@ -851,6 +1058,10 @@
             ]
           }
         },
+        "required": [
+          "share_per_hour",
+          "demand_per_hour"
+        ],
         "type": "object"
       },
       "SchedulerStatus": {
@@ -875,7 +1086,8 @@
         },
         "required": [
           "running",
-          "stretch_factor"
+          "stretch_factor",
+          "observed_at"
         ],
         "type": "object"
       },
@@ -948,7 +1160,10 @@
           "league",
           "label",
           "state",
-          "refresh_interval_s"
+          "tier",
+          "refresh_interval_s",
+          "next_refresh_at",
+          "latest"
         ],
         "type": "object"
       },
@@ -956,7 +1171,7 @@
         "properties": {
           "items": {
             "items": {
-              "$ref": "#/components/schemas/Search"
+              "$ref": "#/components/schemas/SearchSummary"
             },
             "type": "array"
           },
@@ -969,7 +1184,77 @@
           }
         },
         "required": [
-          "items"
+          "items",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "SearchSummary": {
+        "description": "A [`Search`] in a list (browse): its `latest` is a [`LatestSummary`], and it has no query.",
+        "properties": {
+          "id": {
+            "example": "0123456789abcdef0123456789abcdef",
+            "type": "string"
+          },
+          "label": {
+            "description": "Made from the query, never typed by a caller.",
+            "type": "string"
+          },
+          "latest": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LatestSummary",
+                "description": "Null until the first snapshot."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "league": {
+            "type": "string"
+          },
+          "next_refresh_at": {
+            "description": "Unix seconds; null unless pending or active.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "realm": {
+            "$ref": "#/components/schemas/RealmName"
+          },
+          "refresh_interval_s": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/StateName"
+          },
+          "tier": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Tier",
+                "description": "Null unless the search is refreshed (pending or active) at one of the tiers."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "realm",
+          "league",
+          "label",
+          "state",
+          "tier",
+          "refresh_interval_s",
+          "next_refresh_at",
+          "latest"
         ],
         "type": "object"
       },
@@ -995,7 +1280,8 @@
           }
         },
         "required": [
-          "t"
+          "t",
+          "median"
         ],
         "type": "object"
       },
@@ -1159,7 +1445,7 @@
       "name": ""
     },
     "title": "poe-trade-tracker",
-    "version": "1.6.0"
+    "version": "1.7.0"
   },
   "openapi": "3.1.0",
   "paths": {

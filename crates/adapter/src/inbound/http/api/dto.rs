@@ -8,6 +8,7 @@ use poe_trade_tracker_application::port::league_repo::LeagueRecord;
 use poe_trade_tracker_application::port::search_repo::SearchRecord;
 use poe_trade_tracker_application::port::snapshot_repo::LatestSnapshot;
 use poe_trade_tracker_domain::Realm;
+use poe_trade_tracker_domain::item;
 use poe_trade_tracker_domain::snapshot::{Outcome, Resolution};
 use poe_trade_tracker_domain::state::SearchState;
 
@@ -172,24 +173,143 @@ pub struct Latest {
     pub taken_at: i64,
     pub outcome: OutcomeName,
     /// Median of the 5 cheapest instant buyout listings. Null when there is none to give.
+    #[schema(required = true)]
     pub median: Option<f64>,
+    #[schema(required = true)]
     pub cheapest: Option<f64>,
     /// Listings the trade site found.
     pub total: u32,
     /// The currency of `median` and `cheapest`: `exalted` or `chaos`, or `divine` for `unit=divine`.
     pub currency: String,
+    /// The cheapest listing's item, with its properties. Null when there is no listing, or the
+    /// snapshot was taken before items were kept.
+    #[schema(required = true)]
+    pub cheapest_item: Option<Item>,
 }
 
 impl Latest {
     #[must_use]
     pub fn new(snapshot: &LatestSnapshot, realm: Realm, unit: Unit) -> Self {
         Self {
+            cheapest_item: snapshot.cheapest_item.as_ref().map(Item::from),
             taken_at: snapshot.taken_at,
             outcome: snapshot.outcome.into(),
             median: unit.convert(snapshot.median, snapshot.base_per_divine),
             cheapest: unit.convert(snapshot.cheapest, snapshot.base_per_divine),
             total: snapshot.total,
             currency: unit.currency(realm),
+        }
+    }
+}
+
+/// What an item is, as far as the tracker keeps it: a fixed set of fields, nothing else from the
+/// trade site. Properties are on the search detail and the listings only.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Item {
+    #[schema(required = true)]
+    pub name: Option<String>,
+    pub type_line: String,
+    #[schema(required = true)]
+    pub base_type: Option<String>,
+    /// The site's frame type as a lowercase word: `normal`, `magic`, `rare`, `unique`, `gem`,
+    /// `currency`, `divination`, `quest`, `prophecy` or `relic` today. The set is open: tolerate
+    /// values you don't know.
+    #[schema(required = true)]
+    pub rarity: Option<String>,
+    /// An https URL on `web.poecdn.com` of at most 512 bytes (other text is cut at 128); null for any other.
+    #[schema(required = true)]
+    pub icon: Option<String>,
+    /// At most 16, in the site's order; `[]` when there are none.
+    pub properties: Vec<ItemProperty>,
+}
+
+/// [`Item`] without `properties`, where they are not served: the batch `latest` and browse.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ItemSummary {
+    #[schema(required = true)]
+    pub name: Option<String>,
+    pub type_line: String,
+    #[schema(required = true)]
+    pub base_type: Option<String>,
+    /// As in [`Item`]: an open set.
+    #[schema(required = true)]
+    pub rarity: Option<String>,
+    /// As in [`Item`]: an https URL on `web.poecdn.com` of at most 512 bytes, else null.
+    #[schema(required = true)]
+    pub icon: Option<String>,
+}
+
+/// An item property as the site shows it, e.g. `Reservation` with `["35 Spirit"]` on a gem.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ItemProperty {
+    pub name: String,
+    /// Display strings with the site's `{0}` placeholders filled in; at most 8.
+    pub values: Vec<String>,
+}
+
+impl From<&item::Item> for Item {
+    fn from(item: &item::Item) -> Self {
+        Self {
+            name: item.name.clone(),
+            type_line: item.type_line.clone(),
+            base_type: item.base_type.clone(),
+            rarity: item.rarity.clone(),
+            icon: item.icon.clone(),
+            properties: item
+                .properties
+                .iter()
+                .map(|p| ItemProperty {
+                    name: p.name.clone(),
+                    values: p.values.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<Item> for ItemSummary {
+    fn from(item: Item) -> Self {
+        Self {
+            name: item.name,
+            type_line: item.type_line,
+            base_type: item.base_type,
+            rarity: item.rarity,
+            icon: item.icon,
+        }
+    }
+}
+
+/// [`Latest`] for the batch `latest` and browse: its `cheapest_item` has no properties.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LatestSummary {
+    /// Unix seconds.
+    pub taken_at: i64,
+    pub outcome: OutcomeName,
+    /// Median of the 5 cheapest instant buyout listings. Null when there is none to give.
+    #[schema(required = true)]
+    pub median: Option<f64>,
+    #[schema(required = true)]
+    pub cheapest: Option<f64>,
+    /// Listings the trade site found.
+    pub total: u32,
+    /// The currency of `median` and `cheapest`: `exalted` or `chaos`, or `divine` for `unit=divine`.
+    pub currency: String,
+    /// The cheapest listing's item, without properties (read them from the search or its
+    /// listings). Null when there is no listing, or the snapshot predates items.
+    #[schema(required = true)]
+    pub cheapest_item: Option<ItemSummary>,
+}
+
+impl From<Latest> for LatestSummary {
+    fn from(latest: Latest) -> Self {
+        Self {
+            taken_at: latest.taken_at,
+            outcome: latest.outcome,
+            median: latest.median,
+            cheapest: latest.cheapest,
+            total: latest.total,
+            currency: latest.currency,
+            cheapest_item: latest.cheapest_item.map(Into::into),
         }
     }
 }
@@ -205,11 +325,14 @@ pub struct Search {
     pub label: String,
     pub state: StateName,
     /// Null unless the search is refreshed (pending or active) at one of the tiers.
+    #[schema(required = true)]
     pub tier: Option<Tier>,
     pub refresh_interval_s: u32,
     /// Unix seconds; null unless pending or active.
+    #[schema(required = true)]
     pub next_refresh_at: Option<i64>,
     /// Null until the first snapshot.
+    #[schema(required = true)]
     pub latest: Option<Latest>,
     /// The canonical query, with `include=query`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -245,6 +368,46 @@ impl Search {
     }
 }
 
+/// A [`Search`] in a list (browse): its `latest` is a [`LatestSummary`], and it has no query.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SearchSummary {
+    #[schema(example = "0123456789abcdef0123456789abcdef")]
+    pub id: String,
+    pub realm: RealmName,
+    pub league: String,
+    /// Made from the query, never typed by a caller.
+    pub label: String,
+    pub state: StateName,
+    /// Null unless the search is refreshed (pending or active) at one of the tiers.
+    #[schema(required = true)]
+    pub tier: Option<Tier>,
+    pub refresh_interval_s: u32,
+    /// Unix seconds; null unless pending or active.
+    #[schema(required = true)]
+    pub next_refresh_at: Option<i64>,
+    /// Null until the first snapshot.
+    #[schema(required = true)]
+    pub latest: Option<LatestSummary>,
+}
+
+impl SearchSummary {
+    #[must_use]
+    pub fn new(record: &SearchRecord, latest: Option<&LatestSnapshot>, unit: Unit) -> Self {
+        let search = Search::new(record, latest, unit, false);
+        Self {
+            id: search.id,
+            realm: search.realm,
+            league: search.league,
+            label: search.label,
+            state: search.state,
+            tier: search.tier,
+            refresh_interval_s: search.refresh_interval_s,
+            next_refresh_at: search.next_refresh_at,
+            latest: search.latest.map(Into::into),
+        }
+    }
+}
+
 #[must_use]
 pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -260,8 +423,11 @@ pub struct HistoryPoint {
     /// Bucket start, unix seconds.
     pub t: i64,
     /// Median of the snapshots' medians; null in a gap or when nothing was listed.
+    #[schema(required = true)]
     pub median: Option<f64>,
+    #[schema(required = true)]
     pub low: Option<f64>,
+    #[schema(required = true)]
     pub high: Option<f64>,
     /// Mean listings found; 0 when none were listed.
     pub total: u32,
@@ -304,6 +470,7 @@ impl From<Unit> for UnitName {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SparkPoint {
     pub t: i64,
+    #[schema(required = true)]
     pub median: Option<f64>,
 }
 
@@ -312,7 +479,8 @@ pub struct LatestItem {
     pub id: String,
     pub state: StateName,
     pub currency: String,
-    pub latest: Option<Latest>,
+    #[schema(required = true)]
+    pub latest: Option<LatestSummary>,
     /// Hourly buckets, oldest first, when `spark` was asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spark: Option<Vec<SparkPoint>>,
@@ -335,10 +503,15 @@ pub struct ListingEntry {
     /// As the seller listed it, e.g. `divine`.
     pub listed_currency: String,
     /// The price in the requested unit, converted with the rate frozen at capture.
+    #[schema(required = true)]
     pub amount: Option<f64>,
     /// When the site indexed the listing, unix seconds.
+    #[schema(required = true)]
     pub listed_at: Option<i64>,
     pub listing_id: String,
+    /// The listed item, with properties. Null for a listing stored before items were kept.
+    #[schema(required = true)]
+    pub item: Option<Item>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -347,14 +520,16 @@ pub struct ListingList {
     /// The currency of `amount`.
     pub currency: String,
     /// When the snapshot was taken; null before the first one.
+    #[schema(required = true)]
     pub taken_at: Option<i64>,
     pub listings: Vec<ListingEntry>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SearchPage {
-    pub items: Vec<Search>,
+    pub items: Vec<SearchSummary>,
     /// Pass back as `cursor` for the next page; null on the last.
+    #[schema(required = true)]
     pub next_cursor: Option<String>,
 }
 
@@ -372,7 +547,9 @@ pub struct League {
     pub name: String,
     pub state: LeagueState,
     pub first_seen: i64,
+    #[schema(required = true)]
     pub ended_at: Option<i64>,
+    #[schema(required = true)]
     pub archived_at: Option<i64>,
 }
 
@@ -425,6 +602,7 @@ pub struct SchedulerStatus {
     /// `observed_at`: it is not refreshed while nothing is due.
     pub stretch_factor: f64,
     /// Unix seconds of the slot the figures under `budget.scheduled` come from; absent until one has run.
+    #[schema(required = true)]
     pub observed_at: Option<i64>,
 }
 
@@ -432,6 +610,7 @@ pub struct SchedulerStatus {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BudgetStatus {
     /// What the trade site's limits sustain with the safety margin kept free; absent until a response has shown them.
+    #[schema(required = true)]
     pub sustained_per_hour: Option<f64>,
     pub interactive: InteractiveBudget,
     pub scheduled: ScheduledBudget,
@@ -457,8 +636,10 @@ pub struct InteractiveBudget {
 pub struct ScheduledBudget {
     /// What the public share allows an hour; absent while `sustained_per_hour` is, since the
     /// scheduler then paces at an assumed rate.
+    #[schema(required = true)]
     pub share_per_hour: Option<f64>,
     /// What the active searches ask for at their tiers, before any stretch; compare with `share_per_hour`.
+    #[schema(required = true)]
     pub demand_per_hour: Option<f64>,
 }
 

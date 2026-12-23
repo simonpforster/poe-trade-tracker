@@ -122,6 +122,11 @@ async fn latest_for_many_seeks_the_unique_key_per_search() {
         "{plan}"
     );
     assert!(!plan.contains("SCAN sn"), "{plan}");
+    // The cheapest item is a primary-key seek on (snapshot, rank 1), then the listing's rowid.
+    assert!(
+        !plan.contains("SCAN sl") && !plan.contains("SCAN li"),
+        "{plan}"
+    );
 }
 
 #[tokio::test]
