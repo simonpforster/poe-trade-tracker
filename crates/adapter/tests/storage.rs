@@ -1346,3 +1346,19 @@ async fn register_many_answers_in_order_and_find_many_reads_only_the_known() {
     assert_eq!(found[&existing.public_id()], done[7].search);
     assert!(f.searches.find_many(&[]).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn register_many_twice_changes_nothing_the_second_time() {
+    let f = fixture().await;
+    let list: Vec<Search> = (0..25).map(|n| search(&format!("Twice {n}"))).collect();
+    let first = f.searches.register_many(&list, 3_600, T0).await.unwrap();
+    let again = f.searches.register_many(&list, 900, T0 + 99).await.unwrap();
+    assert!(first.iter().all(|r| r.created));
+    assert!(again.iter().all(|r| !r.created));
+    let (first, again): (Vec<_>, Vec<_>) = (
+        first.into_iter().map(|r| r.search).collect(),
+        again.into_iter().map(|r| r.search).collect(),
+    );
+    assert_eq!(first, again);
+    assert_eq!(count(&f.pool, "searches").await, 25);
+}

@@ -1,6 +1,54 @@
 {
   "components": {
     "schemas": {
+      "BatchByLink": {
+        "additionalProperties": false,
+        "description": "Register by a trade site link.",
+        "properties": {
+          "link": {
+            "description": "A `pathofexile.com/trade` or `/trade2` search link.",
+            "example": "https://www.pathofexile.com/trade2/search/poe2/Standard/abc123",
+            "type": "string"
+          }
+        },
+        "required": [
+          "link"
+        ],
+        "type": "object"
+      },
+      "BatchByQuery": {
+        "additionalProperties": false,
+        "description": "Register by the query itself.",
+        "properties": {
+          "league": {
+            "type": "string"
+          },
+          "query": {
+            "description": "The trade site's query object, or the request body that wraps it as `{\"query\": …}`.",
+            "type": "object"
+          },
+          "realm": {
+            "$ref": "#/components/schemas/RealmName"
+          }
+        },
+        "required": [
+          "realm",
+          "league",
+          "query"
+        ],
+        "type": "object"
+      },
+      "BatchItem": {
+        "description": "One search to register: a link or a query. `client` is not accepted.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/BatchByLink"
+          },
+          {
+            "$ref": "#/components/schemas/BatchByQuery"
+          }
+        ]
+      },
       "BatchItemResult": {
         "description": "The answer for the item at `index` of the request. Every field is always present.",
         "properties": {
@@ -59,7 +107,7 @@
           "searches": {
             "description": "At most 200 items, each a link or a query as for `POST /searches`, but without\n`client`: a batch is no user's view.",
             "items": {
-              "$ref": "#/components/schemas/RegisterRequest"
+              "$ref": "#/components/schemas/BatchItem"
             },
             "type": "array"
           }
@@ -1397,7 +1445,7 @@
     },
     "/api/v1/searches/batch": {
       "post": {
-        "description": "Needs a service token. Safe to retry: it is idempotent by content, and `created` and\n`existing` both mean the search is tracked. A repeat inside the batch is `existing` with\nthe same id. A new search is `pending` and due now, behind anything already overdue; it\nnever takes an immediate snapshot and never uses the interactive allowance.\n\nUnlike a single registration with a token, a batch does **not** wake a dormant search: it\nis reported `existing` with `state: dormant`. Pre-registering in bulk is not interest in\nthe prices; to revive a search, send a `keepalive` to `POST /views`.\n\nThe answer is 200 whatever the items: an item that is not an object, has both a link and a\nquery, carries `client`, or is not a valid search is `invalid` with its `problem`, and\nthe others are still registered. A body that is not JSON, has no `searches` array, or has\nmore than 200 items is a 400 `invalid-body`.",
+        "description": "Needs a service token. Safe to retry: it is idempotent by content, and `created` and\n`existing` both mean the search is tracked. A repeat inside the batch is `existing` with\nthe same id. A new search is `pending` and due now, behind anything already overdue; it\nnever takes an immediate snapshot and never uses the interactive allowance.\n\nUnlike a single registration with a token, a batch does **not** wake a dormant search: it\nis reported `existing` with `state: dormant`. Pre-registering in bulk is not interest in\nthe prices; to revive a search, send a `keepalive` to `POST /views`.\n\nThe answer is 200 whatever the items: an item that is not an object, has both a link and a\nquery, carries `client`, or is not a valid search is `invalid` with its `problem`, and\nthe others are still registered. A body that is not JSON, has no `searches` array, or has\nmore than 200 items is a 400 `invalid-body`.\n\nOn a 500 the items in earlier chunks stay registered (the write is split to keep the\ndatabase lock short); retrying the whole batch is safe, and they come back `existing`.",
         "operationId": "register_searches",
         "requestBody": {
           "content": {
@@ -1418,7 +1466,15 @@
                 }
               }
             },
-            "description": "One result per item, in request order."
+            "description": "One result per item, in request order.",
+            "headers": {
+              "Cache-Control": {
+                "description": "`no-store`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1466,7 +1522,7 @@
                 }
               }
             },
-            "description": "Storage failed."
+            "description": "Storage failed. Items in earlier chunks of the batch stay registered; retry the whole batch, and they come back `existing`."
           }
         },
         "security": [

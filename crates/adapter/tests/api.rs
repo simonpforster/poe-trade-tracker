@@ -1853,6 +1853,7 @@ async fn a_batch_needs_a_known_token() {
         let reply = api.batch(auth, &body).await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{auth:?}");
         assert!(problem_type(&reply).ends_with("#problem-unauthorized"));
+        assert_eq!(reply.header("www-authenticate"), "Bearer");
     }
     let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM searches")
         .fetch_one(&api.pool)
@@ -1876,11 +1877,22 @@ async fn a_batch_reports_each_item_and_repeating_it_only_finds_them() {
         {"realm": "poe2", "league": "Standard", "query": {"type": "B"}, "client": USER_A},
         {"bogus": true},
         item("B"),
+        {"link": "https://example.com/ECHOMARK-link"},
+        {"ECHOMARK-key": 1},
+        {"realm": "poe2", "league": "ECHOMARK#league\u{0}", "query": {"type": "X"}},
+        {"realm": "poe2", "league": "Standard", "query": "ECHOMARK-query"},
+        "ECHOMARK-scalar",
     ]});
     let reply = api.batch(Some(&bearer()), &body).await;
     assert_eq!(reply.status, StatusCode::OK);
     let results = reply.json()["results"].as_array().unwrap().clone();
-    assert_eq!(results.len(), 7);
+    assert_eq!(results.len(), 12);
+    assert!(
+        !reply.body.contains("ECHOMARK"),
+        "never echoes the request: {}",
+        reply.body
+    );
+    assert_eq!(reply.header("cache-control"), "no-store");
     for (n, r) in results.iter().enumerate() {
         assert_eq!(r["index"], n);
     }
@@ -1891,14 +1903,15 @@ async fn a_batch_reports_each_item_and_repeating_it_only_finds_them() {
     assert_eq!(
         status,
         [
-            "created", "existing", "existing", "invalid", "invalid", "invalid", "created"
+            "created", "existing", "existing", "invalid", "invalid", "invalid", "created",
+            "invalid", "invalid", "invalid", "invalid", "invalid"
         ]
     );
     assert_eq!(results[0]["id"], results[1]["id"], "duplicates share an id");
     assert_eq!(results[0]["state"], "pending");
     assert_eq!(results[2]["id"], public_hex(&dormant));
     assert_eq!(results[2]["state"], "dormant");
-    for n in [3, 4, 5] {
+    for n in [3, 4, 5, 7, 8, 9, 10, 11] {
         assert!(results[n]["id"].is_null() && results[n]["state"].is_null());
         let problem = &results[n]["problem"];
         assert_eq!(problem["status"], 400);
@@ -1938,7 +1951,8 @@ async fn a_batch_reports_each_item_and_repeating_it_only_finds_them() {
     assert_eq!(
         status,
         [
-            "existing", "existing", "existing", "invalid", "invalid", "invalid", "existing"
+            "existing", "existing", "existing", "invalid", "invalid", "invalid", "existing",
+            "invalid", "invalid", "invalid", "invalid", "invalid"
         ]
     );
     let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM searches")
@@ -2042,5 +2056,33 @@ async fn a_batch_has_at_most_200_items_and_must_be_well_formed() {
         )
         .await;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(reply.header("content-type"), "application/problem+json");
     assert_eq!(problem_type(&reply), "/api/v1/docs#problem-body-too-large");
+}
+
+#[tokio::test]
+async fn overlapping_batches_agree_on_ids_and_create_each_search_once() {
+    let api = start_with(vec![], token_config).await;
+    let names: Vec<String> = (0..60).map(|n| format!("Race {n}")).collect();
+    let body = json!({"searches": names.iter().map(|n| item(n)).collect::<Vec<_>>()});
+    let auth = bearer();
+    let (a, b) = tokio::join!(api.batch(Some(&auth), &body), api.batch(Some(&auth), &body));
+    let (a, b) = (a.json(), b.json());
+    let (a, b) = (
+        a["results"].as_array().unwrap(),
+        b["results"].as_array().unwrap(),
+    );
+    let mut created = 0;
+    for (x, y) in a.iter().zip(b) {
+        assert_eq!(x["id"], y["id"]);
+        let count = [x, y].iter().filter(|r| r["result"] == "created").count();
+        assert_eq!(count, 1, "exactly one batch created {}", x["id"]);
+        created += count;
+    }
+    assert_eq!(created, 60);
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM searches")
+        .fetch_one(&api.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 60);
 }

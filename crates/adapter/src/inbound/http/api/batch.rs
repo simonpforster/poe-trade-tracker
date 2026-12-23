@@ -1,13 +1,12 @@
 //! Register many searches at once, for a service that tracks a board of them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::rejection::BytesRejection;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -15,8 +14,8 @@ use poe_trade_tracker_application::port::search_repo::SearchRecord;
 use poe_trade_tracker_domain::search::{PUBLIC_ID_BYTES, Search};
 
 use super::ApiState;
-use super::dto::StateName;
-use super::dto::{RegisterRequest, hex};
+use super::cache::{self, Cache};
+use super::dto::{RealmName, RegisterByLink, RegisterByQuery, RegisterRequest, StateName, hex};
 use super::error::{ApiError, Kind, Problem, json_position};
 use super::searches::{NEW_SEARCH_INTERVAL_S, search_of};
 use super::service::Service;
@@ -30,8 +29,53 @@ pub const MAX_SEARCHES: usize = 200;
 pub struct BatchRequest {
     /// At most 200 items, each a link or a query as for `POST /searches`, but without
     /// `client`: a batch is no user's view.
-    #[schema(value_type = Vec<RegisterRequest>)]
+    #[schema(value_type = Vec<BatchItem>)]
     pub searches: Vec<serde_json::Value>,
+}
+
+/// One search to register: a link or a query. `client` is not accepted.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum BatchItem {
+    Link(BatchByLink),
+    Query(BatchByQuery),
+}
+
+/// Register by a trade site link.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchByLink {
+    /// A `pathofexile.com/trade` or `/trade2` search link.
+    #[schema(example = "https://www.pathofexile.com/trade2/search/poe2/Standard/abc123")]
+    pub link: String,
+}
+
+/// Register by the query itself.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchByQuery {
+    pub realm: RealmName,
+    pub league: String,
+    /// The trade site's query object, or the request body that wraps it as `{"query": …}`.
+    #[schema(value_type = Object)]
+    pub query: serde_json::Value,
+}
+
+impl From<BatchItem> for RegisterRequest {
+    fn from(item: BatchItem) -> Self {
+        match item {
+            BatchItem::Link(by) => Self::Link(RegisterByLink {
+                link: by.link,
+                client: None,
+            }),
+            BatchItem::Query(by) => Self::Query(RegisterByQuery {
+                realm: by.realm,
+                league: by.league,
+                query: by.query,
+                client: None,
+            }),
+        }
+    }
 }
 
 /// What became of one item.
@@ -89,6 +133,9 @@ pub struct BatchResponse {
 /// query, carries `client`, or is not a valid search is `invalid` with its `problem`, and
 /// the others are still registered. A body that is not JSON, has no `searches` array, or has
 /// more than 200 items is a 400 `invalid-body`.
+///
+/// On a 500 the items in earlier chunks stay registered (the write is split to keep the
+/// database lock short); retrying the whole batch is safe, and they come back `existing`.
 #[utoipa::path(
     post,
     path = "/api/v1/searches/batch",
@@ -97,17 +144,19 @@ pub struct BatchResponse {
     request_body = BatchRequest,
     security(("serviceToken" = [])),
     responses(
-        (status = 200, description = "One result per item, in request order.", body = BatchResponse),
+        (status = 200, description = "One result per item, in request order.", body = BatchResponse,
+            headers(("Cache-Control" = String, description = "`no-store`"))),
         (status = 400, description = "`invalid-body`: not JSON, no `searches` array, or more than 200 items.", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "No token, or one that is not known.", body = Problem, content_type = "application/problem+json",
             headers(("WWW-Authenticate" = String, description = "`Bearer`"))),
         (status = 413, description = "The body is over 2 MiB (`body-too-large`).", body = Problem, content_type = "application/problem+json"),
-        (status = 500, description = "Storage failed.", body = Problem, content_type = "application/problem+json"),
+        (status = 500, description = "Storage failed. Items in earlier chunks of the batch stay registered; retry the whole batch, and they come back `existing`.", body = Problem, content_type = "application/problem+json"),
     )
 )]
 pub async fn register(
     State(state): State<ApiState>,
     Service(_service): Service,
+    headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
     let body = body.map_err(|rejection| match rejection.status() {
@@ -118,7 +167,12 @@ pub async fn register(
     })?;
     let items = parse(&body)?;
     let results = run(&state, items).await?;
-    Ok((StatusCode::OK, Json(BatchResponse { results })).into_response())
+    cache::json(
+        &headers,
+        StatusCode::OK,
+        &BatchResponse { results },
+        Cache::Never,
+    )
 }
 
 /// The batch's items, each a search or the reason it is none.
@@ -143,13 +197,13 @@ fn parse(body: &[u8]) -> Result<Vec<Result<Search, ApiError>>, ApiError> {
 
 fn parse_item(value: serde_json::Value) -> Result<Search, ApiError> {
     let invalid = |detail: &str| ApiError::new(Kind::InvalidBody, detail);
-    let request: RegisterRequest = serde_json::from_value(value).map_err(|_| {
-        invalid("send either {\"link\": …} or {\"realm\": …, \"league\": …, \"query\": …}, and nothing else")
-    })?;
-    if request.client().is_some() {
+    if value.get("client").is_some() {
         return Err(invalid("client is not taken in a batch"));
     }
-    search_of(request)
+    let item: BatchItem = serde_json::from_value(value).map_err(|_| {
+        invalid("send either {\"link\": …} or {\"realm\": …, \"league\": …, \"query\": …}, and nothing else")
+    })?;
+    search_of(item.into())
 }
 
 async fn run(
@@ -158,12 +212,11 @@ async fn run(
 ) -> Result<Vec<BatchItemResult>, ApiError> {
     let now = state.clock.now();
     let mut unique: Vec<&Search> = Vec::new();
-    let mut seen: HashMap<[u8; PUBLIC_ID_BYTES], usize> = HashMap::new();
+    let mut seen = HashSet::new();
     for search in items.iter().flatten() {
-        seen.entry(search.public_id()).or_insert_with(|| {
+        if seen.insert(search.public_id()) {
             unique.push(search);
-            unique.len() - 1
-        });
+        }
     }
     let public: Vec<_> = unique.iter().map(|s| s.public_id()).collect();
     let mut records: HashMap<[u8; PUBLIC_ID_BYTES], SearchRecord> =
@@ -173,7 +226,7 @@ async fn run(
         .filter(|s| !records.contains_key(&s.public_id()))
         .map(|s| (*s).clone())
         .collect();
-    let mut created = std::collections::HashSet::new();
+    let mut created = HashSet::new();
     if !missing.is_empty() {
         let done = state
             .searches
@@ -188,7 +241,7 @@ async fn run(
         }
     }
 
-    let mut reported = std::collections::HashSet::new();
+    let mut reported = HashSet::new();
     Ok(items
         .into_iter()
         .enumerate()
