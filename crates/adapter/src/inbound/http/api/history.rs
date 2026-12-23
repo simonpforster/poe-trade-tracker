@@ -8,7 +8,7 @@ use axum::response::Response;
 use serde::Deserialize;
 use utoipa::IntoParams;
 
-use poe_trade_tracker_application::port::search_repo::SearchId;
+use poe_trade_tracker_application::port::search_repo::{SearchId, SearchRecord};
 use poe_trade_tracker_application::port::snapshot_repo::MAX_BATCH;
 use poe_trade_tracker_domain::snapshot::Resolution;
 
@@ -76,29 +76,7 @@ pub async fn history(
     let resolution = Resolution::from(params.resolution.unwrap_or(ResolutionName::Hour1));
     let size = resolution.seconds();
     let now = state.clock.now();
-
-    let to = params
-        .to
-        .unwrap_or_else(|| (now.div_euclid(size) + 1) * size);
-    let from = params
-        .from
-        .unwrap_or_else(|| to.saturating_sub(DEFAULT_POINTS * size));
-    if from.rem_euclid(size) != 0 || to.rem_euclid(size) != 0 {
-        return Err(ApiError::param(format!(
-            "from and to must be multiples of the bucket size, {size} seconds"
-        )));
-    }
-    if from >= to {
-        return Err(ApiError::param("from must be before to"));
-    }
-    if to
-        .checked_sub(from)
-        .is_none_or(|span| span / size > MAX_POINTS)
-    {
-        return Err(ApiError::param(format!(
-            "at most {MAX_POINTS} buckets a request; ask for a coarser resolution or a shorter range"
-        )));
-    }
+    let (from, to) = bucket_range(&params, size, now)?;
 
     let points = state
         .snapshots
@@ -133,15 +111,59 @@ pub async fn history(
     cache::json(&headers, StatusCode::OK, &body, cache)
 }
 
-async fn archived(
-    state: &ApiState,
-    record: &poe_trade_tracker_application::port::search_repo::SearchRecord,
-) -> Result<bool, ApiError> {
+/// The range asked for, checked, or the default one ending with the current bucket.
+fn bucket_range(params: &HistoryParams, size: i64, now: i64) -> Result<(i64, i64), ApiError> {
+    let to = params
+        .to
+        .unwrap_or_else(|| (now.div_euclid(size) + 1) * size);
+    let from = params
+        .from
+        .unwrap_or_else(|| to.saturating_sub(DEFAULT_POINTS * size));
+    if from.rem_euclid(size) != 0 || to.rem_euclid(size) != 0 {
+        return Err(ApiError::param(format!(
+            "from and to must be multiples of the bucket size, {size} seconds"
+        )));
+    }
+    if from >= to {
+        return Err(ApiError::param("from must be before to"));
+    }
+    if to
+        .checked_sub(from)
+        .is_none_or(|span| span / size > MAX_POINTS)
+    {
+        return Err(ApiError::param(format!(
+            "at most {MAX_POINTS} buckets a request; ask for a coarser resolution or a shorter range"
+        )));
+    }
+    Ok((from, to))
+}
+
+async fn archived(state: &ApiState, record: &SearchRecord) -> Result<bool, ApiError> {
     Ok(state
         .leagues
         .find(record.realm, &record.league)
         .await?
         .is_some_and(|l| l.archived_at.is_some()))
+}
+
+/// The distinct ids of a comma separated list, each checked.
+fn listed_ids(text: &str) -> Result<Vec<&str>, ApiError> {
+    // Stop splitting at the first one over the cap: the text can be long.
+    let mut listed: Vec<&str> = text.split(',').take(MAX_BATCH + 1).collect();
+    if listed.len() > MAX_BATCH {
+        return Err(ApiError::param(format!(
+            "at most {MAX_BATCH} ids a request"
+        )));
+    }
+    let mut seen = HashSet::new();
+    listed.retain(|id| seen.insert(id.trim()));
+    let mut ids = Vec::with_capacity(listed.len());
+    for id in listed {
+        let id = id.trim();
+        parse_id(id)?;
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -178,21 +200,7 @@ pub async fn latest(
     headers: HeaderMap,
     Q(params): Q<LatestParams>,
 ) -> Result<Response, ApiError> {
-    // Stop splitting at the first one over the cap: the text can be long.
-    let mut listed: Vec<&str> = params.ids.split(',').take(MAX_BATCH + 1).collect();
-    if listed.len() > MAX_BATCH {
-        return Err(ApiError::param(format!(
-            "at most {MAX_BATCH} ids a request"
-        )));
-    }
-    let mut seen = HashSet::new();
-    listed.retain(|id| seen.insert(id.trim()));
-    let mut ids = Vec::with_capacity(listed.len());
-    for id in listed {
-        let id = id.trim();
-        parse_id(id)?;
-        ids.push(id);
-    }
+    let ids = listed_ids(&params.ids)?;
     if params.spark.is_some_and(|n| n > MAX_SPARK) {
         return Err(ApiError::param(format!("spark is at most {MAX_SPARK}")));
     }

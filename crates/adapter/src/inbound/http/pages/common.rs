@@ -1,10 +1,9 @@
 //! What every page handler shares: the state, errors, caching, ids, units and ranges.
 
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use askama::Template;
-use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
@@ -12,18 +11,18 @@ use axum::response::{Html, IntoResponse, Response};
 use poe_trade_tracker_application::port::RepoError;
 use poe_trade_tracker_application::port::demand::ClientKey;
 use poe_trade_tracker_application::port::league_repo::LeagueRecord;
-use poe_trade_tracker_application::port::search_repo::SearchRecord;
 use poe_trade_tracker_domain::Realm;
-use poe_trade_tracker_domain::search::PUBLIC_ID_BYTES;
 use poe_trade_tracker_domain::snapshot::{HistoryPoint, Outcome, Resolution};
 use poe_trade_tracker_domain::state::SearchState;
 
-use crate::inbound::http::api::ApiState;
+use crate::inbound::http::api::{self, ApiState};
 use crate::inbound::http::chart::{self, Point};
+
+pub(crate) use crate::inbound::http::api::{Unit, hex};
 
 /// The most searches a tile list or a compare page shows.
 pub const MAX_TILES: usize = 24;
-const DAY: i64 = 86_400;
+pub const DAY: i64 = 86_400;
 
 /// What the pages read from and register through: the API's state, so that both share
 /// one registration limit, one interactive budget and one way to tell clients apart.
@@ -113,7 +112,7 @@ pub enum Cache {
 }
 
 impl Cache {
-    fn value(self) -> &'static str {
+    fn header(self) -> &'static str {
         match self {
             Self::Shell => "public, max-age=300, stale-while-revalidate=3600",
             Self::Short => "public, max-age=60, stale-while-revalidate=300",
@@ -130,10 +129,7 @@ pub fn respond(
     cache: Cache,
 ) -> Response {
     let tag = format!("W/\"{:x}\"", chart::fnv(&body));
-    let fresh = request
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|t| t.trim() == tag));
+    let fresh = api::etag_matches(request, &tag);
     let mut response = if fresh {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
@@ -142,7 +138,7 @@ pub fn respond(
     let headers = response.headers_mut();
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(cache.value()),
+        HeaderValue::from_static(cache.header()),
     );
     if let Ok(tag) = HeaderValue::from_str(&tag) {
         headers.insert(header::ETAG, tag);
@@ -163,63 +159,16 @@ pub fn page<T: Template>(
     ))
 }
 
-/// The caller as the API counts them: the CDN's client-IP header from a trusted proxy,
-/// else the peer.
+/// The caller as the API counts them; resolved by the API's extractor on its own state.
 pub struct Client(pub ClientKey);
 
 impl FromRequestParts<PagesState> for Client {
     type Rejection = Infallible;
 
-    fn from_request_parts(
-        parts: &mut Parts,
-        state: &PagesState,
-    ) -> impl Future<Output = Result<Self, Infallible>> + Send {
-        let peer = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip());
-        std::future::ready(Ok(Self(state.clients.resolve(&parts.headers, peer))))
+    async fn from_request_parts(parts: &mut Parts, state: &PagesState) -> Result<Self, Infallible> {
+        let api::Client(key) = api::Client::from_request_parts(parts, &state.api).await?;
+        Ok(Self(key))
     }
-}
-
-/// A view of a search's page or listings feeds demand, except that a client may only wake
-/// so many dormant searches an hour.
-pub fn count_view(state: &PagesState, record: &SearchRecord, client: ClientKey) {
-    if record.state == SearchState::Dormant && !state.limits.take_wake(client, state.clock.now()) {
-        return;
-    }
-    state.demand.record_view(record.id, client);
-}
-
-pub fn hex(id: &[u8; PUBLIC_ID_BYTES]) -> String {
-    use std::fmt::Write as _;
-    id.iter().fold(String::new(), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
-}
-
-/// 32 lowercase hex characters.
-pub fn parse_id(text: &str) -> Option<[u8; PUBLIC_ID_BYTES]> {
-    if text.len() != PUBLIC_ID_BYTES * 2 {
-        return None;
-    }
-    let mut id = [0u8; PUBLIC_ID_BYTES];
-    for (byte, pair) in id.iter_mut().zip(text.as_bytes().chunks(2)) {
-        let digit = |b: u8| match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            _ => None,
-        };
-        *byte = digit(pair[0])? << 4 | digit(pair[1])?;
-    }
-    Some(id)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Unit {
-    Base,
-    Divine,
 }
 
 impl Unit {
@@ -243,16 +192,6 @@ impl Unit {
             (Self::Divine, _) => "div",
             (Self::Base, Realm::Poe1) => "chaos",
             (Self::Base, Realm::Poe2) => "ex",
-        }
-    }
-
-    /// A base-currency price in this unit, with the divine rate frozen with it.
-    pub fn value(self, base: Option<f64>, per_divine: Option<f64>) -> Option<f64> {
-        match self {
-            Self::Base => base,
-            Self::Divine => base
-                .zip(per_divine.filter(|r| *r > 0.0))
-                .map(|(price, rate)| price / rate),
         }
     }
 }
@@ -367,7 +306,7 @@ pub fn chart_points(history: &[HistoryPoint], unit: Unit) -> Vec<Point> {
     history
         .iter()
         .map(|h| {
-            let convert = |v: Option<f64>| unit.value(v, h.base_per_divine);
+            let convert = |v: Option<f64>| unit.convert(v, h.base_per_divine);
             Point {
                 t: h.t,
                 median: convert(h.median),

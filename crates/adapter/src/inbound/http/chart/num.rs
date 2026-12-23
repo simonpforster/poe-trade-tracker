@@ -89,11 +89,11 @@ fn decimals(step: f64) -> usize {
     d
 }
 
-/// A short stable id for a text (FNV-1a).
+/// A short stable hash (FNV-1a): the same across builds, unlike `DefaultHasher`.
 #[must_use]
-pub fn fnv(s: &str) -> u64 {
-    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+pub fn fnv(bytes: impl AsRef<[u8]>) -> u64 {
+    bytes.as_ref().iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 

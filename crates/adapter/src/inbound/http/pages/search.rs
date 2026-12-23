@@ -9,11 +9,11 @@ use poe_trade_tracker_application::port::snapshot_repo::StoredListing;
 use poe_trade_tracker_domain::snapshot::Outcome;
 
 use super::common::{
-    Cache, Choice, Client, PageError, PagesState, Range, Unit, Window, ago, chart_points,
-    count_view, hex, page, parse_id, range_choices, realm_name, state_note, suffix_ids,
-    unit_choices,
+    Cache, Choice, Client, PageError, PagesState, Range, Unit, Window, ago, chart_points, hex,
+    page, range_choices, realm_name, state_note, suffix_ids, unit_choices,
 };
 use super::links::trade_url;
+use crate::inbound::http::api::parse_id;
 use crate::inbound::http::chart::{Series, Spec, describe, line, price};
 
 /// A query longer than this is not shown inline.
@@ -68,7 +68,7 @@ fn latest_view(
     latest: &poe_trade_tracker_application::port::snapshot_repo::LatestSnapshot,
 ) -> Latest {
     let show = |v: Option<f64>| {
-        unit.value(v, latest.base_per_divine)
+        unit.convert(v, latest.base_per_divine)
             .map_or_else(|| "–".to_owned(), price)
     };
     let note = match latest.outcome {
@@ -88,7 +88,7 @@ fn latest_view(
 
 fn row(now: i64, unit: Unit, per_divine: Option<f64>, l: &StoredListing) -> Row {
     let converted = unit
-        .value(l.rate.map(|rate| l.amount * rate), per_divine)
+        .convert(l.rate.map(|rate| l.amount * rate), per_divine)
         .map_or_else(|| "–".to_owned(), price);
     Row {
         rank: l.rank,
@@ -108,13 +108,13 @@ pub async fn search(
 ) -> Result<Response, PageError> {
     let range = Range::parse(params.range.as_deref())?;
     let unit = Unit::parse(params.unit.as_deref())?;
-    let public = parse_id(&id).ok_or(PageError::NotFound("No search has this id."))?;
+    let public = parse_id(&id).map_err(|_| PageError::NotFound("No search has this id."))?;
     let record = state
         .searches
         .find(&public)
         .await?
         .ok_or(PageError::NotFound("No search has this id."))?;
-    count_view(&state, &record, client);
+    state.count_view(&record, client);
 
     let now = state.clock.now();
     let league = state.leagues.find(record.realm, &record.league).await?;

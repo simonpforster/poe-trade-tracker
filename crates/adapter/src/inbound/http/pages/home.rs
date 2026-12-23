@@ -6,9 +6,8 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
 
-use poe_trade_tracker_domain::Realm;
-
 use super::common::{Cache, PageError, PagesState, page, realm_name};
+use super::links::league_href;
 use super::track::FormView;
 
 /// League links on the home page.
@@ -52,13 +51,5 @@ pub async fn home(
             form: FormView::default(),
         },
         Cache::Shell,
-    )
-}
-
-pub fn league_href(realm: Realm, league: &str) -> String {
-    format!(
-        "/leagues/{}/{}",
-        realm.as_str(),
-        super::links::encode(league)
     )
 }

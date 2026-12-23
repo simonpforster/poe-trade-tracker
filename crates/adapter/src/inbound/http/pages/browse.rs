@@ -10,7 +10,7 @@ use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
 
 use super::common::{Cache, PageError, PagesState, page, realm_name};
-use super::links::encode;
+use super::links::league_href;
 use super::tiles::{TileView, build};
 
 const PAGE_SIZE: u32 = 12;
@@ -42,14 +42,10 @@ pub async fn browse(
     Path((realm, league)): Path<(String, String)>,
     Query(params): Query<Params>,
 ) -> Result<Response, PageError> {
-    let not_found = PageError::NotFound("No such league.");
-    let realm = Realm::parse(&realm).ok_or(PageError::NotFound("No such league."))?;
-    let league = League::new(&league).map_err(|_| not_found)?;
-    let record = state
-        .leagues
-        .find(realm, &league)
-        .await?
-        .ok_or(PageError::NotFound("No such league."))?;
+    const NO_LEAGUE: PageError = PageError::NotFound("No such league.");
+    let realm = Realm::parse(&realm).ok_or(NO_LEAGUE)?;
+    let league = League::new(&league).map_err(|_| NO_LEAGUE)?;
+    let record = state.leagues.find(realm, &league).await?.ok_or(NO_LEAGUE)?;
     let sort = match params.sort.as_deref() {
         None | Some("popular") => BrowseSort::Popular,
         Some("recent") => BrowseSort::Recent,
@@ -72,7 +68,7 @@ pub async fn browse(
     let entries: Vec<_> = found.items.into_iter().map(Ok).collect();
     let tiles = build(&state, &entries).await?;
 
-    let base = format!("/leagues/{}/{}", realm.as_str(), encode(league.as_str()));
+    let base = league_href(realm, league.as_str());
     let sort_param = if sort == BrowseSort::Popular {
         "popular"
     } else {

@@ -1,0 +1,1 @@
+{% macro choices(label, items) %}<div class="choices" role="group" aria-label="{{ label }}">{% for c in items %}<a href="{{ c.href }}"{% if c.current %} aria-current="true"{% endif %}>{{ c.text }}</a>{% endfor %}</div>{% endmacro %}

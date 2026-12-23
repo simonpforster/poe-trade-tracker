@@ -1,8 +1,8 @@
 //! Server-rendered SVG charts from plain price series.
 //!
-//! Pure: no I/O and no clock, so the storage and API layers can feed it later
-//! by mapping their rows to [`Point`]. Colours come from the CSS tokens in
-//! `templates/base.html` (classes `c-*`), so light and dark mode need no work here.
+//! Pure: no I/O and no clock; callers map their rows to [`Point`]. Colours come from
+//! the CSS tokens in `templates/base.html` (classes `c-*`), so light and dark mode need no
+//! work here.
 
 mod change;
 #[cfg(test)]

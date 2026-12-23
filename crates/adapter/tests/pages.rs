@@ -1,22 +1,15 @@
 //! The pages over HTTP: a real server and `SQLite` file, data seeded through the repositories.
 
 use std::io::Write;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde_json::json;
-use tokio::net::TcpListener;
 
 use poe_trade_tracker_adapter::config::{ApiConfig, AppConfig};
-use poe_trade_tracker_adapter::connect_database;
-use poe_trade_tracker_adapter::inbound::http::api::{ApiPorts, ApiState};
 use poe_trade_tracker_adapter::inbound::http::{pages::PagesState, router};
-use poe_trade_tracker_adapter::outbound::persistence::{
-    SqliteLeagueRepository, SqliteSearchRepository, SqliteSnapshotRepository,
-};
 use poe_trade_tracker_application::port::clock::SystemClock;
 use poe_trade_tracker_application::port::league_repo::LeagueRepository;
 use poe_trade_tracker_application::port::search_repo::{SearchRecord, SearchRepository};
@@ -26,10 +19,7 @@ use poe_trade_tracker_application::port::snapshot_repo::{
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority,
 };
-use poe_trade_tracker_application::testing::{
-    RecordingDemand, StubRateSource, StubTradeSearch, listing,
-};
-use poe_trade_tracker_application::usecase::pricing::PricingService;
+use poe_trade_tracker_application::testing::{StubRateSource, listing};
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::search::Search;
@@ -42,15 +32,22 @@ const BUDGET: usize = 14 * 1024;
 const RAW_CEILING: usize = 60 * 1024;
 const VAAL: &str = "Fate of the Vaal";
 
+#[path = "support/stack.rs"]
+mod stack;
+use stack::{Stack, public_hex};
+
 struct Site {
     base: String,
-    searches: Arc<SqliteSearchRepository>,
-    snapshots: Arc<SqliteSnapshotRepository>,
-    leagues: Arc<SqliteLeagueRepository>,
-    demand: Arc<RecordingDemand>,
-    trade: Arc<StubTradeSearch>,
     http: reqwest::Client,
-    _dir: tempfile::TempDir,
+    stack: Stack,
+}
+
+impl std::ops::Deref for Site {
+    type Target = Stack;
+
+    fn deref(&self) -> &Stack {
+        &self.stack
+    }
 }
 
 fn now() -> i64 {
@@ -72,50 +69,20 @@ async fn site_with(
     answers: Vec<Result<SearchListings, TradeError>>,
     tune: impl FnOnce(&mut ApiConfig),
 ) -> Site {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = connect_database(dir.path().join("pages.db")).await.unwrap();
-    let searches = Arc::new(SqliteSearchRepository::new(pool.clone()));
-    let snapshots = Arc::new(SqliteSnapshotRepository::new(pool.clone()));
-    let leagues = Arc::new(SqliteLeagueRepository::new(pool.clone()));
-    let demand = Arc::new(RecordingDemand::default());
-    let trade = Arc::new(StubTradeSearch::answering(answers));
+    let stack = Stack::open(answers).await;
     let clock = Arc::new(SystemClock);
-    let pricing = Arc::new(PricingService::new(
-        trade.clone(),
-        Arc::new(StubRateSource::with(Realm::Poe2, 300.0, &[])),
-        snapshots.clone(),
-        clock.clone(),
-    ));
+    let pricing = stack.pricing(StubRateSource::with(Realm::Poe2, 300.0, &[]), clock.clone());
     let mut config = AppConfig::default().api;
     tune(&mut config);
-    let api = ApiState::new(
-        ApiPorts {
-            searches: searches.clone(),
-            snapshots: snapshots.clone(),
-            leagues: leagues.clone(),
-            pricing,
-            demand: demand.clone(),
-            clock,
-        },
-        &config,
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = router(pool, api.clone(), PagesState::new(api))
-        .into_make_service_with_connect_info::<SocketAddr>();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let api = stack.api_state(Arc::new(pricing), clock, &config);
+    let app = router(stack.pool.clone(), api.clone(), PagesState::new(api));
     Site {
-        base,
-        searches,
-        snapshots,
-        leagues,
-        demand,
-        trade,
+        base: stack::serve(app).await,
         http: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap(),
-        _dir: dir,
+        stack,
     }
 }
 
@@ -191,14 +158,6 @@ impl Site {
     }
 }
 
-fn hex(record: &SearchRecord) -> String {
-    use std::fmt::Write as _;
-    record.public_id.iter().fold(String::new(), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
-}
-
 fn gzipped(body: &str) -> usize {
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
     gz.write_all(body.as_bytes()).unwrap();
@@ -239,11 +198,28 @@ async fn the_home_shell_is_small_cacheable_and_works_without_script() {
     let again = site
         .http
         .get(format!("{}/", site.base))
-        .header("if-none-match", etag)
+        .header("if-none-match", &etag)
         .send()
         .await
         .unwrap();
     assert_eq!(again.status(), 304);
+
+    let listed = site
+        .http
+        .get(format!("{}/", site.base))
+        .header("if-none-match", format!(r#""other", {etag}, "another""#))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), 304, "a list with the weak ETag in it");
+    let star = site
+        .http
+        .get(format!("{}/", site.base))
+        .header("if-none-match", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(star.status(), 304);
 }
 
 #[tokio::test]
@@ -282,15 +258,15 @@ async fn tiles_come_in_the_order_asked_with_sparkline_price_and_state() {
     let (status, headers, body) = site
         .get(&format!(
             "/fragments/tiles?ids={},{unknown},{}",
-            hex(&b),
-            hex(&a)
+            public_hex(&b),
+            public_hex(&a)
         ))
         .await;
     assert_eq!(status, 200);
     let (pb, pu, pa) = (
-        body.find(&hex(&b)).unwrap(),
+        body.find(&public_hex(&b)).unwrap(),
         body.find(&unknown).unwrap(),
-        body.rfind(&hex(&a)).unwrap(),
+        body.rfind(&public_hex(&a)).unwrap(),
     );
     assert!(pb < pu && pu < pa, "order of the request");
     assert!(body.contains("c-sp"), "a sparkline");
@@ -338,7 +314,7 @@ async fn tiles_reject_bad_and_too_many_ids() {
 async fn the_search_page_charts_lists_without_sellers_and_counts_the_view() {
     let site = site().await;
     let record = site.seed(Realm::Poe2, VAAL, "Divine Orb", 100.0).await;
-    let (status, headers, body) = site.get(&format!("/s/{}", hex(&record))).await;
+    let (status, headers, body) = site.get(&format!("/s/{}", public_hex(&record))).await;
     assert_eq!(status, 200, "{body}");
     assert!(
         body.contains(r#"<svg class="c-ch""#) && body.contains("c-sm"),
@@ -380,7 +356,7 @@ async fn the_search_page_charts_lists_without_sellers_and_counts_the_view() {
 async fn the_range_and_unit_switchers_are_plain_links_that_change_the_chart() {
     let site = site().await;
     let record = site.seed(Realm::Poe2, VAAL, "Divine Orb", 100.0).await;
-    let id = hex(&record);
+    let id = public_hex(&record);
     let (_, _, week) = site.get(&format!("/s/{id}")).await;
     for range in ["24h", "7d", "30d", "league"] {
         assert!(
@@ -415,7 +391,7 @@ async fn user_derived_text_is_escaped_on_every_page() {
     let nasty = r"<img src=x onerror=alert(1)>";
     let a = site.seed(Realm::Poe2, VAAL, nasty, 100.0).await;
     let b = site.seed(Realm::Poe2, VAAL, "Other", 90.0).await;
-    let (ia, ib) = (hex(&a), hex(&b));
+    let (ia, ib) = (public_hex(&a), public_hex(&b));
     for path in [
         format!("/s/{ia}"),
         format!("/fragments/tiles?ids={ia}"),
@@ -438,7 +414,7 @@ async fn compare_draws_two_to_five_searches_and_says_why_not_otherwise() {
     let site = site().await;
     let a = site.seed(Realm::Poe2, VAAL, "Divine Orb", 100.0).await;
     let b = site.seed(Realm::Poe2, VAAL, "Chaos Orb", 20.0).await;
-    let (ia, ib) = (hex(&a), hex(&b));
+    let (ia, ib) = (public_hex(&a), public_hex(&b));
     let (status, headers, body) = site.get(&format!("/compare?ids={ia},{ib}")).await;
     assert_eq!(status, 200);
     assert!(body.contains("c-leg") && body.contains("Divine Orb") && body.contains("Chaos Orb"));
@@ -483,7 +459,11 @@ async fn comparing_across_games_uses_the_divine() {
         .seed(Realm::Poe1, "Standard", "Divine Orb", 100.0)
         .await;
     let (status, _, body) = site
-        .get(&format!("/compare?ids={},{}", hex(&a), hex(&b)))
+        .get(&format!(
+            "/compare?ids={},{}",
+            public_hex(&a),
+            public_hex(&b)
+        ))
         .await;
     assert_eq!(status, 200);
     assert!(body.contains("both games"));
@@ -703,8 +683,8 @@ async fn comparing_a_league_range_covers_every_leagues_span() {
     let (status, _, body) = site
         .get(&format!(
             "/compare?ids={},{}&range=league",
-            hex(&a),
-            hex(&b)
+            public_hex(&a),
+            public_hex(&b)
         ))
         .await;
     assert_eq!(status, 200);
@@ -738,10 +718,10 @@ async fn every_page_carries_a_csp_that_allows_the_theme_script_by_hash() {
     );
 
     for path in [
-        format!("/s/{}", hex(&record)),
+        format!("/s/{}", public_hex(&record)),
         "/track".to_owned(),
         "/leagues/poe2/Fate%20of%20the%20Vaal".to_owned(),
-        format!("/fragments/tiles?ids={}", hex(&record)),
+        format!("/fragments/tiles?ids={}", public_hex(&record)),
         "/s/nothing".to_owned(),
     ] {
         let (_, headers, _) = site.get(&path).await;
@@ -766,7 +746,9 @@ async fn an_ended_leagues_pages_chart_its_own_span() {
         )
         .await
         .unwrap();
-    let (status, _, one) = site.get(&format!("/s/{}?range=league", hex(&a))).await;
+    let (status, _, one) = site
+        .get(&format!("/s/{}?range=league", public_hex(&a)))
+        .await;
     assert_eq!(status, 200);
     assert!(
         one.contains("median"),
@@ -775,8 +757,8 @@ async fn an_ended_leagues_pages_chart_its_own_span() {
     let (status, _, two) = site
         .get(&format!(
             "/compare?ids={},{}&range=league",
-            hex(&a),
-            hex(&b)
+            public_hex(&a),
+            public_hex(&b)
         ))
         .await;
     assert_eq!(status, 200);

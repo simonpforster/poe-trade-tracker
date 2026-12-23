@@ -1,7 +1,6 @@
 //! The REST API over HTTP: a real server and `SQLite` file per test, a stub trade site and stub
 //! rates. Every body is checked for a seller as it arrives.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,17 +8,9 @@ use async_trait::async_trait;
 
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
-use tokio::net::TcpListener;
 
 use poe_trade_tracker_adapter::config::{ApiConfig, AppConfig, Cidr};
-use poe_trade_tracker_adapter::connect_database;
-use poe_trade_tracker_adapter::inbound::http::api::{
-    API_VERSION, ApiPorts, ApiState, router, spec_json,
-};
-use poe_trade_tracker_adapter::outbound::persistence::{
-    SqliteLeagueRepository, SqliteSearchRepository, SqliteSnapshotRepository,
-};
+use poe_trade_tracker_adapter::inbound::http::api::{API_VERSION, router, spec_json};
 use poe_trade_tracker_application::port::demand::ClientKey;
 use poe_trade_tracker_application::port::league_repo::LeagueRepository;
 use poe_trade_tracker_application::port::search_repo::{
@@ -31,12 +22,8 @@ use poe_trade_tracker_application::port::snapshot_repo::{
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority,
 };
-use poe_trade_tracker_application::testing::{
-    FixedClock, RecordingDemand, StubRateSource, StubTradeSearch, listing,
-};
-use poe_trade_tracker_application::usecase::pricing::{
-    PriceSearch, PricedSnapshot, PricingError, PricingService,
-};
+use poe_trade_tracker_application::testing::{FixedClock, StubRateSource, listing};
+use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricedSnapshot, PricingError};
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::search::Search;
@@ -49,16 +36,22 @@ const HOUR: i64 = 3_600;
 const DAY: i64 = 86_400;
 const SELLER: &str = "SecretSeller#4242";
 
+#[path = "support/stack.rs"]
+mod stack;
+use stack::{Stack, public_hex};
+
 struct Api {
     base: String,
     http: reqwest::Client,
-    pool: SqlitePool,
-    searches: Arc<SqliteSearchRepository>,
-    snapshots: Arc<SqliteSnapshotRepository>,
-    leagues: Arc<SqliteLeagueRepository>,
-    trade: Arc<StubTradeSearch>,
-    demand: Arc<RecordingDemand>,
-    _dir: tempfile::TempDir,
+    stack: Stack,
+}
+
+impl std::ops::Deref for Api {
+    type Target = Stack;
+
+    fn deref(&self) -> &Stack {
+        &self.stack
+    }
 }
 
 fn found(
@@ -109,64 +102,24 @@ async fn build(
     tune: impl FnOnce(&mut ApiConfig),
     hang: bool,
 ) -> Api {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = connect_database(dir.path().join("api.db")).await.unwrap();
-    let searches = Arc::new(SqliteSearchRepository::new(pool.clone()));
-    let snapshots = Arc::new(SqliteSnapshotRepository::new(pool.clone()));
-    let leagues = Arc::new(SqliteLeagueRepository::new(pool.clone()));
-    let trade = Arc::new(StubTradeSearch::answering(answers));
-    let demand = Arc::new(RecordingDemand::default());
+    let stack = Stack::open(answers).await;
     let clock = Arc::new(FixedClock::at(T0));
     let pricing: Arc<dyn PriceSearch> = if hang {
         Arc::new(Hang)
     } else {
-        Arc::new(PricingService::new(
-            trade.clone(),
-            Arc::new(StubRateSource::with(Realm::Poe2, 300.0, &[("chaos", 10.0)])),
-            snapshots.clone(),
-            clock.clone(),
-        ))
+        let rates = StubRateSource::with(Realm::Poe2, 300.0, &[("chaos", 10.0)]);
+        Arc::new(stack.pricing(rates, clock.clone()))
     };
     let mut config = AppConfig::default().api;
     tune(&mut config);
-    let mut state = ApiState::new(
-        ApiPorts {
-            searches: searches.clone(),
-            snapshots: snapshots.clone(),
-            leagues: leagues.clone(),
-            pricing,
-            demand: demand.clone(),
-            clock,
-        },
-        &config,
-    );
+    let mut state = stack.api_state(pricing, clock, &config);
     if hang {
         state.first_snapshot_wait = Duration::from_millis(200);
     }
-    // Dual-stack where the machine has IPv6, so IPv4 peers arrive as mapped addresses.
-    let listener = match TcpListener::bind("[::]:0").await {
-        Ok(listener) => listener,
-        Err(_) => TcpListener::bind("127.0.0.1:0").await.unwrap(),
-    };
-    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router(state).into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
     Api {
-        base,
+        base: stack::serve(router(state)).await,
         http: reqwest::Client::new(),
-        pool,
-        searches,
-        snapshots,
-        leagues,
-        trade,
-        demand,
-        _dir: dir,
+        stack,
     }
 }
 
@@ -586,7 +539,7 @@ async fn listings_show_both_prices_in_rank_order_and_never_the_seller() {
 async fn history_buckets_in_a_unit_and_reports_its_currency() {
     let api = start(vec![]).await;
     let record = api.seed(Realm::Poe2, "Standard", "Divine Orb", T0).await;
-    let id = dto_id(&record);
+    let id = public_hex(&record);
     let from = T0 - 6 * HOUR;
     for (n, median) in [(0, 300.0), (1, 600.0), (2, 900.0)] {
         api.snapshot(record.id, from + n * HOUR, Outcome::Priced, Some(median))
@@ -638,24 +591,16 @@ async fn history_buckets_in_a_unit_and_reports_its_currency() {
     // A poe1 search reports chaos.
     let poe1 = api.seed(Realm::Poe1, "Standard", "Chaos Orb", T0).await;
     let chaos = api
-        .get(&format!("/api/v1/searches/{}/history", dto_id(&poe1)))
+        .get(&format!("/api/v1/searches/{}/history", public_hex(&poe1)))
         .await
         .json();
     assert_eq!(chaos["currency"], "chaos");
 }
 
-fn dto_id(record: &SearchRecord) -> String {
-    use std::fmt::Write as _;
-    record.public_id.iter().fold(String::new(), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
-}
-
 #[tokio::test]
 async fn history_rejects_ranges_that_would_not_cache_or_would_not_fit() {
     let api = start(vec![]).await;
-    let id = dto_id(&api.seed(Realm::Poe2, "Standard", "Divine Orb", T0).await);
+    let id = public_hex(&api.seed(Realm::Poe2, "Standard", "Divine Orb", T0).await);
     let base = format!("/api/v1/searches/{id}/history");
     for query in [
         format!("?from={}&to={}", T0 - 1, T0), // not on a bucket boundary
@@ -690,7 +635,7 @@ async fn history_rejects_ranges_that_would_not_cache_or_would_not_fit() {
 async fn only_closed_ranges_that_can_no_longer_change_are_immutable() {
     let api = start(vec![]).await;
     let record = api.seed(Realm::Poe2, "Standard", "Divine Orb", T0).await;
-    let id = dto_id(&record);
+    let id = public_hex(&record);
     let range = |to: i64| {
         format!(
             "/api/v1/searches/{id}/history?from={}&to={to}",
@@ -757,11 +702,11 @@ async fn only_closed_ranges_that_can_no_longer_change_are_immutable() {
 async fn latest_answers_many_ids_without_counting_views() {
     let api = start(vec![Ok(three())]).await;
     let first = id_of(&api.register_query("Divine Orb").await);
-    let pending = dto_id(&api.seed(Realm::Poe2, "Standard", "Other", T0).await);
+    let pending = public_hex(&api.seed(Realm::Poe2, "Standard", "Other", T0).await);
     let poe1 = api.seed(Realm::Poe1, "Standard", "Chaos Orb", T0).await;
     api.snapshot(poe1.id, T0 - 10, Outcome::Priced, Some(150.0))
         .await;
-    let poe1 = dto_id(&poe1);
+    let poe1 = public_hex(&poe1);
     let unknown = "f".repeat(32);
 
     let reply = api
@@ -827,7 +772,7 @@ async fn browsing_pages_with_a_cursor_and_does_not_count_views() {
         let record = api
             .seed(Realm::Poe2, league, item, T0 + i64::try_from(n).unwrap())
             .await;
-        ids.push(dto_id(&record));
+        ids.push(public_hex(&record));
     }
     api.snapshot(SearchId(1), T0, Outcome::Priced, Some(300.0))
         .await;
@@ -933,7 +878,7 @@ async fn clients_are_keyed_by_the_cdn_header_only_from_a_trusted_peer() {
         c.trusted_proxies = vec![Cidr::parse("127.0.0.0/8").unwrap()];
     })
     .await;
-    let id = dto_id(&trusted.seed(Realm::Poe2, "Standard", "A", T0).await);
+    let id = public_hex(&trusted.seed(Realm::Poe2, "Standard", "A", T0).await);
     let url = format!("{}/api/v1/searches/{id}", trusted.base);
     trusted
         .send(
@@ -963,7 +908,7 @@ async fn clients_are_keyed_by_the_cdn_header_only_from_a_trusted_peer() {
         c.trusted_proxies = vec![Cidr::parse("10.0.0.0/8").unwrap()];
     })
     .await;
-    let id = dto_id(&untrusted.seed(Realm::Poe2, "Standard", "A", T0).await);
+    let id = public_hex(&untrusted.seed(Realm::Poe2, "Standard", "A", T0).await);
     untrusted
         .send(
             untrusted
@@ -1016,7 +961,7 @@ async fn the_spec_is_served_and_the_docs_page_describes_every_operation() {
 #[tokio::test]
 async fn every_operation_in_the_spec_is_served() {
     let api = start(vec![]).await;
-    let id = dto_id(&api.seed(Realm::Poe2, "Standard", "Divine Orb", T0).await);
+    let id = public_hex(&api.seed(Realm::Poe2, "Standard", "Divine Orb", T0).await);
     let spec: Value = serde_json::from_str(&spec_json()).unwrap();
     let mut operations = 0;
     for (path, item) in spec["paths"].as_object().unwrap() {
@@ -1090,12 +1035,15 @@ async fn a_client_wakes_at_most_ten_dormant_searches_an_hour() {
         .await
         .unwrap();
     for _ in 0..12 {
-        api.get(&format!("/api/v1/searches/{}", dto_id(&dormant)))
+        api.get(&format!("/api/v1/searches/{}", public_hex(&dormant)))
             .await;
     }
     for _ in 0..12 {
-        api.get(&format!("/api/v1/searches/{}/listings", dto_id(&active)))
-            .await;
+        api.get(&format!(
+            "/api/v1/searches/{}/listings",
+            public_hex(&active)
+        ))
+        .await;
     }
     let views = api.demand.views.lock().unwrap().clone();
     let of = |id: SearchId| views.iter().filter(|(s, _)| *s == id).count();
@@ -1191,7 +1139,7 @@ async fn the_client_header_may_be_a_list_with_ports() {
         ];
     })
     .await;
-    let id = dto_id(&api.seed(Realm::Poe2, "Standard", "A", T0).await);
+    let id = public_hex(&api.seed(Realm::Poe2, "Standard", "A", T0).await);
     let url = format!("{}/api/v1/searches/{id}", api.base);
     // The connection is from 127.0.0.1 (a mapped address on a dual-stack listener).
     for header in ["198.51.100.1, 203.0.113.9:4711, 10.0.0.5", "203.0.113.9"] {

@@ -7,11 +7,13 @@ use axum::response::Response;
 
 use poe_trade_tracker_application::port::league_repo::LeagueRecord;
 use poe_trade_tracker_application::port::search_repo::SearchRecord;
+use poe_trade_tracker_domain::search::PUBLIC_ID_BYTES;
 
 use super::common::{
-    Cache, Choice, PageError, PagesState, Range, Unit, Window, chart_points, hex, page, parse_id,
+    Cache, Choice, PageError, PagesState, Range, Unit, Window, chart_points, hex, page,
     range_choices, realm_name, suffix_ids, unit_choices,
 };
+use crate::inbound::http::api::parse_id;
 use crate::inbound::http::chart::{MAX_COMPARED, Series, Spec, compare};
 
 #[derive(serde::Deserialize)]
@@ -46,30 +48,8 @@ pub async fn compare_page(
 ) -> Result<Response, PageError> {
     let range = Range::parse(params.range.as_deref())?;
     let mut unit = Unit::parse(params.unit.as_deref())?;
-    let mut ids = Vec::new();
-    for text in params.ids.as_deref().unwrap_or("").split(',') {
-        let id = parse_id(text).ok_or_else(|| {
-            PageError::BadRequest("ids are 32 hex characters, comma separated".into())
-        })?;
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    if !(2..=MAX_COMPARED).contains(&ids.len()) {
-        return Err(PageError::BadRequest(format!(
-            "Pick two to {MAX_COMPARED} different searches to compare."
-        )));
-    }
-    let mut records: Vec<SearchRecord> = Vec::new();
-    for id in &ids {
-        records.push(
-            state
-                .searches
-                .find(id)
-                .await?
-                .ok_or(PageError::NotFound("One of these searches isn't tracked."))?,
-        );
-    }
+    let ids = parse_ids(params.ids.as_deref().unwrap_or(""))?;
+    let records = find_all(&state, &ids).await?;
     // Exalted and chaos are different currencies: only the divine is common.
     let mixed = records.iter().any(|r| r.realm != records[0].realm);
     if mixed {
@@ -104,7 +84,7 @@ pub async fn compare_page(
     };
     let narrow = Spec::compact(label, time);
 
-    let joined = ids.iter().map(hex).collect::<Vec<_>>().join(",");
+    let joined = ids.iter().map(|id| hex(id)).collect::<Vec<_>>().join(",");
     let href = |range: Range, unit: Unit| {
         format!(
             "/compare?ids={joined}&range={}&unit={}",
@@ -131,6 +111,40 @@ pub async fn compare_page(
             .collect(),
     };
     page(&headers, &body, Cache::Short)
+}
+
+fn parse_ids(text: &str) -> Result<Vec<[u8; PUBLIC_ID_BYTES]>, PageError> {
+    let mut ids = Vec::new();
+    for part in text.split(',') {
+        let id = parse_id(part).map_err(|_| {
+            PageError::BadRequest("ids are 32 hex characters, comma separated".into())
+        })?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if !(2..=MAX_COMPARED).contains(&ids.len()) {
+        return Err(PageError::BadRequest(format!(
+            "Pick two to {MAX_COMPARED} different searches to compare."
+        )));
+    }
+    Ok(ids)
+}
+
+async fn find_all(
+    state: &PagesState,
+    ids: &[[u8; PUBLIC_ID_BYTES]],
+) -> Result<Vec<SearchRecord>, PageError> {
+    let mut records = Vec::with_capacity(ids.len());
+    for id in ids {
+        let record = state
+            .searches
+            .find(id)
+            .await?
+            .ok_or(PageError::NotFound("One of these searches isn't tracked."))?;
+        records.push(record);
+    }
+    Ok(records)
 }
 
 /// Two searches can have the same derived label; the league tells them apart.

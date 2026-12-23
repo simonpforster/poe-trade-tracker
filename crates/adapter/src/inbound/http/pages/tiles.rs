@@ -8,15 +8,16 @@ use axum::response::Response;
 
 use poe_trade_tracker_application::port::search_repo::{SearchId, SearchRecord};
 use poe_trade_tracker_application::port::snapshot_repo::LatestSnapshot;
+use poe_trade_tracker_domain::search::PUBLIC_ID_BYTES;
 use poe_trade_tracker_domain::snapshot::{Outcome, Resolution};
 use poe_trade_tracker_domain::state::SearchState;
 
 use super::common::{
-    Cache, MAX_TILES, PageError, PagesState, Unit, chart_points, hex, page, parse_id,
+    Cache, DAY, MAX_TILES, PageError, PagesState, Unit, chart_points, hex, page, realm_name,
 };
+use crate::inbound::http::api::parse_id;
 use crate::inbound::http::chart::{Point, Series, Spec, TimeRange, change_pct, price, sparkline};
 
-const DAY: i64 = 86_400;
 const SPARK_SPAN: i64 = 7 * DAY;
 
 pub struct TileView {
@@ -36,7 +37,7 @@ pub struct TileView {
 }
 
 impl TileView {
-    fn unknown(id: &[u8; 16]) -> Self {
+    fn unknown(id: &[u8; PUBLIC_ID_BYTES]) -> Self {
         Self {
             id: hex(id),
             known: false,
@@ -88,10 +89,10 @@ fn note(state: SearchState, latest: Option<&LatestSnapshot>) -> &'static str {
     }
 }
 
-/// Tiles for `records`, in order; `None` is an id nobody tracks.
+/// Tiles for `records`, in order; an `Err` is an id nobody tracks.
 pub async fn build(
     state: &PagesState,
-    records: &[Result<SearchRecord, [u8; 16]>],
+    records: &[Result<SearchRecord, [u8; PUBLIC_ID_BYTES]>],
 ) -> Result<Vec<TileView>, PageError> {
     let ids: Vec<SearchId> = records
         .iter()
@@ -134,7 +135,7 @@ pub async fn build(
                     id: hex(&record.public_id),
                     known: true,
                     label: record.label.clone(),
-                    realm: super::common::realm_name(record.realm),
+                    realm: realm_name(record.realm),
                     league: record.league.to_string(),
                     state: record.state.as_str(),
                     spark: sparkline(&series, &spec),
@@ -171,13 +172,13 @@ pub async fn fragment(
     headers: HeaderMap,
     Query(params): Query<Params>,
 ) -> Result<Response, PageError> {
-    let mut ids: Vec<[u8; 16]> = Vec::new();
+    let mut ids: Vec<[u8; PUBLIC_ID_BYTES]> = Vec::new();
     for text in params.ids.as_deref().unwrap_or("").split(',') {
         if text.is_empty() {
             continue;
         }
         // A stale entry in the visitor's list must not block the others.
-        let Some(id) = parse_id(text) else {
+        let Ok(id) = parse_id(text) else {
             continue;
         };
         if !ids.contains(&id) {
