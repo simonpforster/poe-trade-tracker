@@ -402,6 +402,7 @@ impl PriceSearch for RecordingPricing {
 }
 
 /// League lists from fixed answers.
+#[derive(Default)]
 pub struct StubLeagues {
     pub trade: Mutex<HashMap<Realm, Result<Vec<String>, TradeError>>>,
     pub scout: Mutex<HashMap<Realm, Vec<String>>>,
@@ -412,17 +413,7 @@ pub struct StubLeagues {
 impl StubLeagues {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            trade: Mutex::default(),
-            scout: Mutex::default(),
-            scout_down: Mutex::default(),
-        }
-    }
-}
-
-impl Default for StubLeagues {
-    fn default() -> Self {
-        Self::new()
+        Self::default()
     }
 }
 

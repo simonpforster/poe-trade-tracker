@@ -13,17 +13,18 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(7);
 
 #[tokio::main]
 async fn main() {
-    // `poe-trade-tracker openapi` prints the API spec; scripts/gen-openapi.sh writes it to openapi.json.
-    if std::env::args().nth(1).as_deref() == Some("openapi") {
-        print!(
-            "{}",
-            poe_trade_tracker_adapter::inbound::http::api::spec_json()
-        );
-        return;
-    }
-    // The runtime image has no shell or curl, so its container healthcheck is the binary itself.
-    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
-        std::process::exit(i32::from(!healthy()));
+    match std::env::args().nth(1).as_deref() {
+        // scripts/gen-openapi.sh writes this to openapi.json.
+        Some("openapi") => {
+            print!(
+                "{}",
+                poe_trade_tracker_adapter::inbound::http::api::spec_json()
+            );
+            return;
+        }
+        // The runtime image has no shell or curl, so its container healthcheck is the binary itself.
+        Some("healthcheck") => std::process::exit(i32::from(!healthy())),
+        _ => {}
     }
     dotenvy::dotenv().ok();
 
