@@ -13,6 +13,8 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=${FUZZ_WORK:-$root/fuzz/target/work}
+# A prebuilt (musl) cargo-fuzz would default to a musl target, which sanitizers cannot use.
+host=$(rustc -vV | sed -n 's/^host: //p')
 targets=(trade_link canonical trade_response rate_limit_headers scout client_ip cursor http_request track_form)
 
 # The longest input worth trying for each target.
@@ -53,7 +55,7 @@ case $cmd in
                 [[ -e $work/$t/${seed##*/} ]] || cp "$seed" "$work/$t"/
             done
             echo "== $t ($seconds s)"
-            cargo fuzz run "$t" "$work/$t" -- -max_total_time="$seconds" -timeout=20 \
+            cargo fuzz run --target "$host" "$t" "$work/$t" -- -max_total_time="$seconds" -timeout=20 \
                 -rss_limit_mb=2048 -max_len="$(max_len "$t")" -print_final_stats=1
         done
         ;;
@@ -62,7 +64,7 @@ case $cmd in
         for t in $picked; do
             [[ -d $work/$t ]] || continue
             echo "== $t"
-            cargo fuzz run "$t" corpus/"$t" "$work/$t" -- -merge=1 -max_len="$(max_len "$t")"
+            cargo fuzz run --target "$host" "$t" corpus/"$t" "$work/$t" -- -merge=1 -max_len="$(max_len "$t")"
         done
         ;;
     *)
