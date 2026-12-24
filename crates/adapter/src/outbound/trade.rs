@@ -160,7 +160,7 @@ impl PoeTradeClient {
         }
     }
 
-    /// The site answered, even if it rejected our query.
+    /// A whole request was answered, even if the site rejected our query.
     fn site_answered(&self) {
         if self.breaker().success() == Some(Transition::Closed) {
             tracing::info!("trade circuit breaker closed: the site answered the probe");
@@ -191,13 +191,21 @@ impl PoeTradeClient {
         backoffs: &[Duration],
     ) -> Result<reqwest::Response, TradeError> {
         let mut failures = 0;
+        let mut last_failure: Option<TradeError> = None;
         loop {
             let again = request.try_clone();
-            match self.send_once(endpoint, request, max_wait).await {
+            let outcome = self.send_once(endpoint, request, max_wait).await;
+            // Requests did reach the site, so say how it failed them, not that we stopped.
+            if let (Err(TradeError::CircuitOpen { .. }), Some(failure)) = (&outcome, &last_failure)
+            {
+                return Err(failure.clone());
+            }
+            match outcome {
                 Err(TradeError::Unavailable(why)) if failures < backoffs.len() => {
                     let Some(next) = again else {
                         return Err(TradeError::Unavailable(why));
                     };
+                    last_failure = Some(TradeError::Unavailable(why.clone()));
                     let wait = with_jitter(backoffs[failures]);
                     failures += 1;
                     tracing::info!(%why, retry_in_ms = wait.as_millis(), attempt = failures, "trade site failed; retrying");
@@ -276,7 +284,10 @@ impl PoeTradeClient {
             let wait = pause.unwrap_or(DEFAULT_RETRY);
             // The item types have a policy and a backoff of their own (see the queue): their
             // 429s must not stop the searches.
-            if !matches!(endpoint, Endpoint::Items(_)) {
+            if matches!(endpoint, Endpoint::Items(_)) {
+                // Not counted, and not an answer either: a half-open probe is free again.
+                self.breaker().release_probe();
+            } else {
                 self.site_failed(Some(wait));
             }
             return Err(refused(wait));
@@ -302,8 +313,24 @@ impl PoeTradeClient {
                 response.status()
             )));
         }
-        self.site_answered();
+        // The request isn't done until its body is read: that decides whether the site answered.
+        self.breaker().release_probe();
         Ok(response)
+    }
+
+    /// A response body read in full or not: a stall or a cut connection is the site failing.
+    fn read<T>(&self, body: Result<T, TradeError>) -> Result<T, TradeError> {
+        if matches!(body, Err(TradeError::Unavailable(_))) {
+            self.site_failed(None);
+        }
+        body
+    }
+
+    async fn body<T: serde::de::DeserializeOwned>(
+        &self,
+        response: reqwest::Response,
+    ) -> Result<T, TradeError> {
+        self.read(json_body(response).await)
     }
 
     /// Fetch the first listings of a search, when it found any.
@@ -342,7 +369,7 @@ impl PoeTradeClient {
         let response = self
             .send(Endpoint::Fetch(realm), self.http.get(&url))
             .await?;
-        json_body(response).await.map(Some)
+        self.body(response).await.map(Some)
     }
 }
 
@@ -357,7 +384,8 @@ impl Upstream for PoeTradeClient {
         let response = self
             .send(Endpoint::Data(realm), self.http.get(&url))
             .await?;
-        let body: LeaguesResult = json_body(response).await?;
+        let body: LeaguesResult = self.body(response).await?;
+        self.site_answered();
         Ok(body.names())
     }
 
@@ -381,7 +409,8 @@ impl Upstream for PoeTradeClient {
                 response.url()
             )));
         }
-        let body = body_bytes(response, MAX_ITEMS_BYTES).await?;
+        let body = self.read(body_bytes(response, MAX_ITEMS_BYTES).await)?;
+        self.site_answered();
         tracing::info!(
             realm = realm.as_str(),
             bytes = body.len(),
@@ -435,15 +464,24 @@ impl TradeSearch for PoeTradeClient {
             let body = body_bytes(response, MAX_BODY_BYTES)
                 .await
                 .unwrap_or_default();
+            self.site_answered();
             let body = String::from_utf8_lossy(&body[..body.len().min(512)]).into_owned();
             tracing::info!(search = search.public_id_hex(), %body, "trade site rejected a search");
             return Err(TradeError::SearchExpired);
         }
-        let found: SearchResult = json_body(response).await?;
+        let found: SearchResult = self.body(response).await?;
         let listings = self
             .fetch_first(realm, &found)
-            .await?
+            .await
+            .map_err(|error| match error {
+                // The search went out, so the breaker opening is the site failing it.
+                TradeError::CircuitOpen { .. } => {
+                    TradeError::Unavailable("the trade site failed the fetch".into())
+                }
+                other => other,
+            })?
             .map_or_default(FetchResult::into_listings);
+        self.site_answered();
         Ok(SearchListings {
             total: found.total,
             listings,

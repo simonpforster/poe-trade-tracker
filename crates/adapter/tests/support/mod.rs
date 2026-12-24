@@ -44,6 +44,8 @@ struct State {
     arrived: usize,
     /// Answer every request with this status, as a site that is down.
     failing: Option<StatusCode>,
+    /// Answer only the fetches with this status.
+    failing_fetch: Option<StatusCode>,
 }
 
 pub struct StubSite {
@@ -99,6 +101,11 @@ impl StubSite {
         self.state.lock().unwrap().failing = status;
     }
 
+    /// Answer only the fetches of listings with `status`; searches keep working.
+    pub fn fail_fetch_with(&self, status: Option<StatusCode>) {
+        self.state.lock().unwrap().failing_fetch = status;
+    }
+
     pub fn served(&self) -> Vec<(String, String)> {
         self.state.lock().unwrap().served.clone()
     }
@@ -121,7 +128,10 @@ async fn handle(state: &Mutex<State>, policies: &Policies, req: Request) -> Resp
     {
         let mut state = state.lock().unwrap();
         state.arrived += 1;
-        if let Some(status) = state.failing {
+        if let Some(status) = state
+            .failing
+            .or(state.failing_fetch.filter(|_| kind == "fetch"))
+        {
             return status.into_response();
         }
     }

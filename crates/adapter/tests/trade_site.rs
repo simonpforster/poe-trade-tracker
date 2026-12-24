@@ -272,7 +272,11 @@ async fn a_failing_site_opens_the_breaker_and_nothing_is_sent_until_a_probe_reco
     tokio::time::sleep(Duration::from_millis(350)).await;
     assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::HalfOpen);
     let probe = trade.listings(&search, TradePriority::Background).await;
-    assert!(is_open(&probe), "its retry was refused: {probe:?}");
+    assert!(
+        matches!(probe, Err(TradeError::Unavailable(_))),
+        "the probe was sent, so the caller hears how the site failed it: {probe:?}"
+    );
+    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Open);
     assert_eq!(site.arrived(), 4, "exactly one probe");
     assert!(is_open(
         &trade.listings(&search, TradePriority::Background).await
@@ -292,6 +296,33 @@ async fn a_failing_site_opens_the_breaker_and_nothing_is_sent_until_a_probe_reco
         .listings(&search, TradePriority::Background)
         .await
         .unwrap();
+    trade.shutdown();
+}
+
+#[tokio::test]
+async fn a_search_that_goes_through_does_not_hide_fetches_that_keep_failing() {
+    let site = StubSite::start(shared()).await;
+    let client = PoeTradeClient::new(&site.url, None, Duration::ZERO, 10)
+        .unwrap()
+        .with_retry_backoffs([Duration::from_millis(5); 2])
+        .with_breaker(BreakerConfig {
+            failures: 4,
+            cooldown: Duration::from_secs(60),
+            max_cooldown: Duration::from_secs(60),
+        });
+    let trade = QueuedTradeSearch::new(client, 10);
+    let search = Search::from_link(POE2_LINK).unwrap();
+    site.fail_fetch_with(Some(StatusCode::BAD_GATEWAY));
+
+    // Each call: the search answers, the fetch fails three times (one try and two retries).
+    for _ in 0..2 {
+        let failed = trade.listings(&search, TradePriority::Background).await;
+        assert!(
+            matches!(failed, Err(TradeError::Unavailable(_))),
+            "{failed:?}"
+        );
+    }
+    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Open);
     trade.shutdown();
 }
 

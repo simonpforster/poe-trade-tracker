@@ -125,7 +125,17 @@ impl Breaker {
         }
     }
 
-    /// The site answered, whatever the answer was about our query.
+    /// A response arrived but its request isn't done (the body is still to come), or the
+    /// request told us nothing about the site: a half-open breaker may take another probe.
+    pub fn release_probe(&mut self) {
+        if let Phase::HalfOpen { probe_since } = &mut self.phase {
+            *probe_since = None;
+        }
+    }
+
+    /// A whole request was answered, body included, whatever the answer said about our query.
+    /// Only this resets the count: a search that goes through and a fetch that fails, over and
+    /// over, is a site that fails.
     pub fn success(&mut self) -> Option<Transition> {
         match self.phase {
             Phase::Closed => {
@@ -315,6 +325,17 @@ mod tests {
         assert_eq!(b.success(), None);
         assert_eq!(b.failure(now, None), None);
         assert_eq!(b.state(now).phase, BreakerPhase::Open);
+    }
+
+    #[test]
+    fn a_released_probe_lets_the_next_request_probe_and_closes_nothing() {
+        let (mut b, now) = (breaker(), Instant::now());
+        fail(&mut b, now, 3);
+        let probe = now + COOLDOWN;
+        assert_eq!(b.admit(probe), Admit::Probe);
+        b.release_probe();
+        assert_eq!(b.state(probe).phase, BreakerPhase::HalfOpen);
+        assert_eq!(b.admit(probe), Admit::Probe);
     }
 
     #[test]
