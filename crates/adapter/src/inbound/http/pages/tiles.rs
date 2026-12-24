@@ -20,7 +20,25 @@ use super::currency::Money;
 use crate::inbound::http::api::parse_id;
 use crate::inbound::http::chart::{Point, Series, Spec, TimeRange, change_pct, sparkline};
 
+/// Tiles above the fold on a phone, whose icons are not deferred.
+const EAGER_TILES: usize = 4;
 const SPARK_SPAN: i64 = 7 * DAY;
+
+/// The cheapest listing's item: its name, and its icon when it has one.
+pub struct ItemView {
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+impl ItemView {
+    pub fn of(latest: &LatestSnapshot) -> Option<Self> {
+        let item = latest.cheapest.and(latest.cheapest_item.as_ref())?;
+        Some(Self {
+            name: item.name.clone().unwrap_or_else(|| item.type_line.clone()),
+            icon: item.icon.clone(),
+        })
+    }
+}
 
 pub struct TileView {
     pub id: String,
@@ -30,6 +48,9 @@ pub struct TileView {
     pub league: String,
     pub state: &'static str,
     pub spark: String,
+    pub item: Option<ItemView>,
+    /// Icons of the first tiles load at once, the rest when scrolled to.
+    pub lazy: bool,
     pub price: Option<Money>,
     /// Why there is no price, when there isn't one.
     pub note: &'static str,
@@ -47,6 +68,8 @@ impl TileView {
             league: String::new(),
             state: "",
             spark: String::new(),
+            item: None,
+            lazy: true,
             price: None,
             note: "",
             change: String::new(),
@@ -113,7 +136,8 @@ pub async fn build(
     let empty = Vec::new();
     Ok(records
         .iter()
-        .map(|entry| match entry {
+        .enumerate()
+        .map(|(n, entry)| match entry {
             Err(id) => TileView::unknown(id),
             Ok(record) => {
                 let history = history.get(&record.id).unwrap_or(&empty);
@@ -142,6 +166,8 @@ pub async fn build(
                     league: record.league.to_string(),
                     state: record.state.as_str(),
                     spark: sparkline(&series, &spec),
+                    item: latest.and_then(ItemView::of),
+                    lazy: n >= EAGER_TILES,
                     price: latest
                         .filter(|l| l.outcome == Outcome::Priced && l.median.is_some())
                         .map(|l| {

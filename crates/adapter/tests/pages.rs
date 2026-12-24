@@ -108,6 +108,27 @@ impl Site {
         self.seed_rated(realm, league, item, base, 2.0).await
     }
 
+    /// A newer snapshot with no listings, so the latest one has no cheapest item.
+    async fn without_item(&self, record: &SearchRecord) {
+        let snapshot = SnapshotToStore {
+            search: record.id,
+            taken_at: now() - 10,
+            outcome: Outcome::Priced,
+            total: 1,
+            median: Some(10.0),
+            cheapest: Some(9.0),
+            base_per_divine: Some(2.0),
+            unconverted: 0,
+            listings: vec![],
+        };
+        let next = SearchUpdate {
+            state: SearchState::Active,
+            next_due: now() + 3_600,
+            interval_s: 10_800,
+        };
+        self.snapshots.append(&snapshot, next).await.unwrap();
+    }
+
     async fn seed_rated(
         &self,
         realm: Realm,
@@ -302,6 +323,13 @@ async fn tiles_come_in_the_order_asked_with_sparkline_price_and_state() {
         "under a divine in the base currency, else in divine"
     );
     assert!(body.contains("https://web.poecdn.com/"), "icons");
+    assert!(
+        body.contains(
+            r#"<img class="it" src="https://web.poecdn.com/g.png" alt="" width="24" height="24""#
+        ) && body.contains("Grim ")
+            && !body.contains("<b>Feast"),
+        "the cheapest item's icon and name, escaped"
+    );
     assert!(body.contains(r#"data-act="remove""#));
     assert!(
         headers["cache-control"]
@@ -314,6 +342,31 @@ async fn tiles_come_in_the_order_asked_with_sparkline_price_and_state() {
         site.demand.views.lock().unwrap().is_empty(),
         "a batch is not a view of each search"
     );
+}
+
+#[tokio::test]
+async fn a_tile_without_a_cheapest_item_has_no_item_line() {
+    let site = site().await;
+    let a = site.seed(Realm::Poe2, VAAL, "Divine Orb", 100.0).await;
+    site.without_item(&a).await;
+    let (status, _, body) = site
+        .get(&format!("/fragments/tiles?ids={}", public_hex(&a)))
+        .await;
+    assert_eq!(status, 200);
+    assert!(body.contains("c-sp") && body.contains("t-price"));
+    assert!(!body.contains(r#"class="it""#) && !body.contains("t-item"));
+
+    let (_, _, compare) = {
+        let b = site.seed(Realm::Poe2, VAAL, "Chaos Orb", 20.0).await;
+        site.without_item(&b).await;
+        site.get(&format!(
+            "/compare?ids={},{}",
+            public_hex(&a),
+            public_hex(&b)
+        ))
+        .await
+    };
+    assert!(!compare.contains(r#"class="it""#));
 }
 
 #[tokio::test]
@@ -478,6 +531,12 @@ async fn compare_draws_two_to_five_searches_and_says_why_not_otherwise() {
     let (status, headers, body) = site.get(&format!("/compare?ids={ia},{ib}")).await;
     assert_eq!(status, 200);
     assert!(body.contains("c-leg") && body.contains("Divine Orb") && body.contains("Chaos Orb"));
+    assert_eq!(
+        body.matches(r#"<img class="it" src="https://web.poecdn.com/g.png""#)
+            .count(),
+        2,
+        "each series' cheapest item in the legend"
+    );
     assert!(body.contains("ch-narrow") && body.contains("c-sm"));
     assert!(
         headers["cache-control"]
@@ -549,6 +608,19 @@ async fn browse_pages_by_keyset_and_sorts() {
     assert_eq!(status, 200);
     assert_eq!(first.matches(r#"class="tile""#).count(), 12);
     assert!(first.contains("c-sp"));
+    assert_eq!(
+        first.matches(r#"<img class="it""#).count(),
+        12,
+        "an icon on each row"
+    );
+    assert!(
+        first.matches(r#"class="it" src"#).count() == 12
+            && first
+                .matches(r#"alt="" width="24" height="24" loading="lazy""#)
+                .count()
+                == 8,
+        "the first rows load at once, the rest lazily"
+    );
     assert!(!first.contains("Elsewhere"));
     assert!(
         !first.contains(r#"data-act="remove""#),

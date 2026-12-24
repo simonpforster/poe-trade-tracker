@@ -6,6 +6,7 @@
 {% if t.known %}
   <div class="t-head"><a class="t-name" href="/s/{{ t.id }}">{{ t.label }}</a><span class="badge st-{{ t.state }}">{{ t.state }}</span></div>
   <div class="dim t-meta">{{ t.league }} · {{ t.realm }}</div>
+  {% if let Some(i) = t.item %}<div class="dim t-item">{{ m::item(i, t.lazy) }}</div>{% endif %}
   <div class="t-body">{{ t.spark|safe }}
     <div>{% if let Some(p) = t.price %}<span class="price t-price">{{ m::money(p) }}</span>{% else %}<span class="dim">{{ t.note }}</span>{% endif %}
     {% if !t.change.is_empty() %}<div class="chg {{ t.direction }}">{{ t.change }}</div>{% endif %}</div>
