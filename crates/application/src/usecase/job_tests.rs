@@ -305,18 +305,67 @@ async fn a_duplicate_snapshot_is_ignored() {
 }
 
 #[tokio::test]
-async fn a_search_under_the_floor_is_held_out_to_the_earliest_second_without_a_failure() {
+async fn a_search_under_the_floor_is_held_out_and_the_slot_goes_on_to_the_next() {
     let r = rig(90.0);
     r.searches.add(search(1, 0));
+    r.searches.add(search(2, 0));
     let earliest = NOW + 5_000;
+    // Search 2 is the longest overdue, so it is tried first.
     r.pricing
         .script
         .lock()
         .unwrap()
         .push_back(Err(PricingError::TooSoon { earliest }));
-    assert_eq!(r.scheduler.step().await, Step::Held(SearchId(1)));
-    assert_eq!(r.searches.get(SearchId(1)).unwrap().next_due, earliest);
+    assert_eq!(r.scheduler.step().await, Step::Priced(SearchId(1)));
+    assert_eq!(r.searches.get(SearchId(2)).unwrap().next_due, earliest);
     assert_eq!(r.scheduler.step().await, Step::Idle);
+}
+
+#[tokio::test]
+async fn a_held_or_busy_search_is_no_send_and_a_busy_one_is_left_alone() {
+    let clock = Arc::new(FixedClock::at(NOW));
+    let searches = Arc::new(MemSearches::default());
+    let report = Arc::new(SchedulerReport::default());
+    let pricing = Arc::new(RecordingPricing::new(searches.clone(), clock.clone()));
+    let scheduler = Scheduler::new(
+        searches.clone(),
+        pricing.clone(),
+        Arc::new(FixedBudget::of(90.0)),
+        clock,
+    )
+    .with_report(report.clone());
+    let sends = || {
+        StatusService::new(
+            Arc::new(FixedTradeStatus(TradeState::default())),
+            report.clone(),
+            Arc::new(FixedClock::at(NOW)),
+        )
+        .status()
+        .scheduler
+        .scheduled_last_hour
+    };
+    searches.add(search(1, 0));
+    pricing
+        .script
+        .lock()
+        .unwrap()
+        .push_back(Err(PricingError::TooSoon { earliest: NOW + 99 }));
+    assert_eq!(scheduler.step().await, Step::Idle);
+    assert_eq!(sends(), 0, "held: nothing reached the site");
+
+    searches.add(search(2, 0));
+    let before = searches.get(SearchId(2)).unwrap().next_due;
+    pricing
+        .script
+        .lock()
+        .unwrap()
+        .push_back(Err(PricingError::InFlight));
+    assert_eq!(scheduler.step().await, Step::Busy(SearchId(2)));
+    assert_eq!(searches.get(SearchId(2)).unwrap().next_due, before);
+    assert_eq!(sends(), 0, "busy: nothing reached the site");
+
+    assert_eq!(scheduler.step().await, Step::Priced(SearchId(2)));
+    assert_eq!(sends(), 1);
 }
 
 #[tokio::test]

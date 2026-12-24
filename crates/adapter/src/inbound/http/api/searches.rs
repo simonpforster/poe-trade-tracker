@@ -225,6 +225,13 @@ pub async fn register_search(
                     record = fresh;
                 }
             }
+            Ok(Err(PricingError::InFlight)) => {
+                // The scheduler is on it: nothing reached the site for this call.
+                state.limits.refund_interactive(now);
+                if let Some(fresh) = state.searches.find(&search.public_id()).await? {
+                    record = fresh;
+                }
+            }
             Ok(Err(error)) => {
                 // Only a full queue is known never to have reached the site: a rate limit may
                 // be a 429 it saw, and a timeout below may still be sent later.

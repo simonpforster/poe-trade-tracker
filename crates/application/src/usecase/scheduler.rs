@@ -37,6 +37,8 @@ const BACKOFF_MAX_S: u64 = 3_600;
 /// An idle schedule reads its scores again on every this many slots.
 const IDLE_REREAD_EVERY: u64 = 10;
 const MAX_TRACKED_FAILURES: usize = 10_000;
+/// Searches held to the floor that one slot looks past before it gives up and reports one.
+const MAX_HELD_PER_SLOT: u32 = 100;
 
 /// How often a search is refreshed, from its demand score.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +127,8 @@ pub enum Step {
     /// The last snapshot is under the refresh floor old; the search was moved out to it
     /// and the trade site was not searched.
     Held(SearchId),
+    /// Another call was pricing the search; it was left as it was.
+    Busy(SearchId),
     /// A storage failure; nothing was priced.
     Failed,
 }
@@ -207,6 +211,7 @@ impl Scheduler {
 
     async fn step_inner(&self) -> Result<Step, RepoError> {
         let mut pages = 0;
+        let mut held = 0;
         loop {
             let due = self.searches.next_due(self.clock.now(), PAGE).await?;
             if due.is_empty() {
@@ -226,7 +231,13 @@ impl Scheduler {
                     tracing::info!(search = search.id.0, "search went dormant");
                     continue;
                 }
-                return self.price(search).await;
+                let step = self.price(search).await?;
+                // A held search searched nothing: the slot goes on to the next one.
+                if matches!(step, Step::Held(_)) && held < MAX_HELD_PER_SLOT {
+                    held += 1;
+                    continue;
+                }
+                return Ok(step);
             }
             // A page of dormant searches: they left the due set, so look again.
             pages = 0;
@@ -242,7 +253,7 @@ impl Scheduler {
             .latest()
             .filter(|_| !idle.is_multiple_of(IDLE_REREAD_EVERY));
         let Some(last) = last else {
-            self.observe(0, false).await?;
+            self.observe(0).await?;
             return Ok(());
         };
         self.report.record(
@@ -258,8 +269,7 @@ impl Scheduler {
     }
 
     /// Publish this slot's figures and return the stretch factor.
-    /// `sent`: this slot is about to search the trade site.
-    async fn observe(&self, overdue_s: i64, sent: bool) -> Result<f64, RepoError> {
+    async fn observe(&self, overdue_s: i64) -> Result<f64, RepoError> {
         let scores = self.searches.active_scores().await?;
         let share = self.scheduled_per_hour();
         let stretch = stretch_factor(&scores, share);
@@ -271,7 +281,7 @@ impl Scheduler {
                 overdue_s,
                 at: self.clock.now(),
             },
-            sent,
+            false,
         );
         self.note_stretch(stretch);
         Ok(stretch)
@@ -279,10 +289,19 @@ impl Scheduler {
 
     async fn price(&self, mut search: DueSearch) -> Result<Step, RepoError> {
         let overdue_s = self.clock.now().saturating_sub(search.next_due).max(0);
-        let stretch = self.observe(overdue_s, true).await?;
+        let stretch = self.observe(overdue_s).await?;
+        let sent_at = self.clock.now();
         search.interval_s = stretched_interval_s(Tier::for_score(search.demand_score), stretch);
         let id = search.id;
-        match self.pricing.price(&search, TradePriority::Background).await {
+        let priced = self.pricing.price(&search, TradePriority::Background).await;
+        // Held and busy searches never reached the site, so they are no send for the status.
+        if !matches!(
+            priced,
+            Err(PricingError::TooSoon { .. } | PricingError::InFlight)
+        ) {
+            self.report.record_send(sent_at);
+        }
+        match priced {
             Ok(_) => {
                 self.failures().remove(&id);
                 Ok(Step::Priced(id))
@@ -297,6 +316,7 @@ impl Scheduler {
                 self.searches.defer(id, at).await?;
                 Ok(Step::Duplicate(id))
             }
+            Err(PricingError::InFlight) => Ok(Step::Busy(id)),
             Err(PricingError::TooSoon { earliest }) => {
                 tracing::debug!(search = id.0, earliest, "held to the refresh floor");
                 self.searches.defer(id, earliest).await?;

@@ -40,6 +40,10 @@ pub enum PricingError {
     Trade(TradeError),
     #[error("{0}")]
     Repo(#[from] RepoError),
+    /// Another call is pricing this search now; nothing was searched and nothing about the
+    /// search should change.
+    #[error("already being priced")]
+    InFlight,
     /// The search's last snapshot is under the refresh floor old (ADR 0003). Nothing was
     /// searched; it may be priced again from `earliest`.
     #[error("refreshed less than 3 hours ago; not before {earliest}")]
@@ -79,9 +83,6 @@ impl Drop for Claim<'_> {
             .remove(&self.1);
     }
 }
-
-/// How long a refused call for a search already being priced waits before trying again.
-const IN_FLIGHT_RETRY_S: i64 = 60;
 
 impl PricingService {
     #[must_use]
@@ -196,9 +197,7 @@ impl PriceSearch for PricingService {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(target.id);
         if !claimed {
-            return Err(PricingError::TooSoon {
-                earliest: self.clock.now().saturating_add(IN_FLIGHT_RETRY_S),
-            });
+            return Err(PricingError::InFlight);
         }
         let _claim = Claim(&self.in_flight, target.id);
         let last = self
@@ -589,12 +588,7 @@ mod tests {
         let (service, snapshots, trade) = service(vec![found!(0, vec![])], rates());
         service.in_flight.lock().unwrap().insert(target().id);
         let result = service.price(&target(), TradePriority::Background).await;
-        assert_eq!(
-            result,
-            Err(PricingError::TooSoon {
-                earliest: NOW + IN_FLIGHT_RETRY_S
-            })
-        );
+        assert_eq!(result, Err(PricingError::InFlight));
         assert!(trade.priorities.lock().unwrap().is_empty());
         // The refused call leaves the first one's claim alone; a finished call frees its own.
         service.in_flight.lock().unwrap().clear();
