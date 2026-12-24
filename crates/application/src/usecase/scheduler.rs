@@ -183,7 +183,9 @@ impl Scheduler {
             if due.is_empty() {
                 pages += 1;
                 if pages >= MAX_EMPTY_PAGES {
-                    self.publish(0, 0);
+                    if busy.is_empty() {
+                        self.publish(0, 0);
+                    }
                     return Ok(busy.first().map_or(Step::Idle, |id| Step::Busy(*id)));
                 }
                 continue;
@@ -256,7 +258,9 @@ impl Scheduler {
             priced,
             Err(PricingError::TooSoon { .. }
                 | PricingError::InFlight
-                | PricingError::Trade(TradeError::CircuitOpen { .. }))
+                | PricingError::Trade(
+                    TradeError::CircuitOpen { .. } | TradeError::RateLimited { .. }
+                ))
         ) {
             self.publish_lag(overdue_s).await;
         }

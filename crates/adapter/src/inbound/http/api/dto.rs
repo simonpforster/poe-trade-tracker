@@ -734,10 +734,10 @@ pub struct ViewItem {
     /// The search: 32 lowercase hex characters.
     #[schema(example = "00112233445566778899aabbccddeeff")]
     pub id: String,
-    /// The user, as the service names them: 32 lowercase hex characters if present. Accepted
-    /// and ignored: views are not counted per user.
+    /// Accepted and ignored: views are not counted per user.
     #[schema(example = "ffeeddccbbaa99887766554433221100")]
-    pub client: Option<String>,
+    #[serde(rename = "client")]
+    pub _client: Option<String>,
     /// Both kinds have the same effect: the search counts as viewed now. The service names which
     /// it means; nothing reads it.
     #[serde(default, rename = "kind")]

@@ -1403,7 +1403,7 @@
         "description": "One view or keepalive of a search.",
         "properties": {
           "client": {
-            "description": "The user, as the service names them: 32 lowercase hex characters if present. Accepted\nand ignored: views are not counted per user.",
+            "description": "Accepted and ignored: views are not counted per user.",
             "example": "ffeeddccbbaa99887766554433221100",
             "type": [
               "string",
@@ -2509,7 +2509,7 @@
                 }
               }
             },
-            "description": "Not the shape above, an id or client that is not 32 lowercase hex characters, or more than 500 items. A malformed `Authorization` header (a Bearer token with characters a token can't have, or more than one header) is `malformed-authorization`.",
+            "description": "Not the shape above, an id that is not 32 lowercase hex characters, or more than 500 items. A malformed `Authorization` header (a Bearer token with characters a token can't have, or more than one header) is `malformed-authorization`.",
             "headers": {
               "WWW-Authenticate": {
                 "description": "`Bearer error=\"invalid_request\"`, only for a malformed `Authorization` header (RFC 6750 section 3.1).",

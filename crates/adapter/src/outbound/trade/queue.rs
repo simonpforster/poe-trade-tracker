@@ -458,7 +458,11 @@ async fn send<U: Upstream>(shared: &Shared<U>, request: &Request, lane: Lane) ->
         };
         if lane == Lane::Background
             && matches!(request, Request::Search(_))
-            && !matches!(reply, Err(TradeError::CircuitOpen { .. }))
+            // Refused by the breaker or the limiter (or a 429 that ends the wait): not a send.
+            && !matches!(
+                reply,
+                Err(TradeError::CircuitOpen { .. } | TradeError::RateLimited { .. })
+            )
         {
             note_background_send(shared);
         }

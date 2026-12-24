@@ -1790,7 +1790,6 @@ async fn a_bad_views_batch_is_refused_whole() {
     let big: Vec<Value> = vec![item.clone(); 501];
     let cases = [
         json!({"views": [item.clone(), {"id": "nope", "client": USER_A}]}),
-        json!({"views": [{"id": id, "client": "short"}]}),
         json!({"views": [{"id": id, "client": USER_A, "kind": "like"}]}),
         json!({"views": [item.clone()], "extra": true}),
         json!({"views": big}),

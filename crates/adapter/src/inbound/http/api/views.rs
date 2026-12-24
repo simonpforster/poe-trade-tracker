@@ -34,7 +34,7 @@ pub const MAX_VIEWS: usize = 500;
     security(("serviceToken" = [])),
     responses(
         (status = 202, description = "Taken, to be written with the next flush.", body = ViewsAccepted),
-        (status = 400, description = "Not the shape above, an id or client that is not 32 lowercase hex characters, or more than 500 items. A malformed `Authorization` header (a Bearer token with characters a token can't have, or more than one header) is `malformed-authorization`.", body = Problem, content_type = "application/problem+json",
+        (status = 400, description = "Not the shape above, an id that is not 32 lowercase hex characters, or more than 500 items. A malformed `Authorization` header (a Bearer token with characters a token can't have, or more than one header) is `malformed-authorization`.", body = Problem, content_type = "application/problem+json",
             headers(("WWW-Authenticate" = String, description = "`Bearer error=\"invalid_request\"`, only for a malformed `Authorization` header (RFC 6750 section 3.1)."))),
         (status = 401, description = "No token, another scheme, or a Bearer token that is not known.", body = Problem, content_type = "application/problem+json",
             headers(("WWW-Authenticate" = String, description = "`Bearer`, or `Bearer error=\"invalid_token\"` for a token that is not known (RFC 6750 section 3)."))),
@@ -115,9 +115,6 @@ fn parse(body: &[u8]) -> Result<Vec<[u8; 16]>, ApiError> {
 }
 
 fn parse_item(item: &ViewItem) -> Result<[u8; 16], &'static str> {
-    if let Some(client) = &item.client {
-        parse_id(client).map_err(|_| "client is not 32 lowercase hex characters")?;
-    }
     parse_id(&item.id).map_err(|_| "id is not 32 lowercase hex characters")
 }
 
@@ -161,7 +158,6 @@ mod tests {
                 r#"{{"views":[{{"id":"{}","client":"{USER}"}}]}}"#,
                 ID.to_uppercase()
             ),
-            &format!(r#"{{"views":[{{"id":"{ID}","client":"short"}}]}}"#),
             r#"{"views":[{"id":"abc","kind":"keepalive"}]}"#,
         ] {
             assert_eq!(kind_of(body), Kind::InvalidBody, "{body}");
