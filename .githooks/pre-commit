@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# Tier 1 (seconds), cheapest first: formatting, then lints.
+# Tier 1 (seconds), cheapest first: env coverage, formatting, then lints.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 source .githooks/lib.sh
+
+# Milliseconds and needs no docker, so it runs first, only when either file is staged.
+if git diff --cached --name-only --diff-filter=ACMR \
+   | grep -qxE '\.env\.example|deploy/\.env\.prod\.example'; then
+  step "env coverage" scripts/check-env-coverage.sh
+fi
 
 # Nothing Rust-related staged: skip the toolchain entirely.
 if ! git diff --cached --name-only --diff-filter=ACMR \
