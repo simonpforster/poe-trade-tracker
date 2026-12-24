@@ -26,6 +26,10 @@ impl Script {
 
 #[async_trait]
 impl Upstream for Arc<Script> {
+    fn requests_sent(&self) -> u64 {
+        self.calls.load(Ordering::SeqCst) as u64
+    }
+
     async fn run(&self, request: &Search) -> Reply {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.asked

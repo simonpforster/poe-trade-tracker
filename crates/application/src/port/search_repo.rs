@@ -160,6 +160,10 @@ pub trait SearchRepository: Send + Sync {
     /// Move a pending or active search's `next_due` (a retry after a failure).
     async fn defer(&self, id: SearchId, next_due: i64) -> Result<(), RepoError>;
 
+    /// Hold a search that was offered inside the refresh floor until `earliest`, never moving
+    /// its `next_due` earlier (another loop may have priced it since the page was read).
+    async fn hold(&self, id: SearchId, earliest: i64) -> Result<(), RepoError>;
+
     /// Stop refreshing a pending or active search: no view for 14 days.
     async fn set_dormant(&self, id: SearchId) -> Result<(), RepoError>;
 }

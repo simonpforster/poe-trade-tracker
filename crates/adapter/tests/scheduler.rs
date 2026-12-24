@@ -268,6 +268,7 @@ async fn seed_unpriced(d: &Db, id: SearchId) -> (SnapshotId, SnapshotId) {
     let update = SearchUpdate {
         state: SearchState::Active,
         next_due: T0 + 900,
+        interval_s: 10_800,
     };
     let old = d
         .snapshots

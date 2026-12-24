@@ -170,6 +170,7 @@ impl Site {
             let next = SearchUpdate {
                 state: SearchState::Active,
                 next_due: now() + 3_600,
+                interval_s: 10_800,
             };
             self.snapshots.append(&snapshot, next).await.unwrap();
         }

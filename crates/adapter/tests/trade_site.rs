@@ -230,8 +230,8 @@ fn queue_with_breaker(site: &StubSite) -> QueuedTradeSearch {
         .with_retry_backoffs([ms(5), ms(5)])
         .with_breaker(BreakerConfig {
             failures: 3,
-            cooldown: ms(300),
-            max_cooldown: ms(600),
+            cooldown: ms(1000),
+            max_cooldown: ms(2000),
         });
     QueuedTradeSearch::new(client, 10)
 }
@@ -269,7 +269,7 @@ async fn a_failing_site_opens_the_breaker_and_nothing_is_sent_until_a_probe_reco
     );
 
     // After the cool-down one probe goes out. It fails, so the breaker opens again.
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
     assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::HalfOpen);
     let probe = trade.listings(&search, TradePriority::Background).await;
     assert!(
@@ -285,7 +285,7 @@ async fn a_failing_site_opens_the_breaker_and_nothing_is_sent_until_a_probe_reco
 
     // The site is back: the next probe closes the breaker and searches flow again.
     site.fail_with(None);
-    tokio::time::sleep(Duration::from_millis(650)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     let found = trade
         .listings(&search, TradePriority::Background)
         .await
@@ -326,7 +326,7 @@ async fn a_search_that_goes_through_does_not_hide_fetches_that_keep_failing() {
     trade.shutdown();
 }
 
-/// A queue whose breaker opens after `failures` in a row and whose cool-down starts at 300 ms.
+/// A queue whose breaker opens after `failures` in a row and whose cool-down starts at 1 s.
 fn queue_opening_after(site: &StubSite, failures: u32) -> QueuedTradeSearch {
     let ms = Duration::from_millis;
     let client = PoeTradeClient::new(&site.url, None, Duration::ZERO, 10)
@@ -334,7 +334,7 @@ fn queue_opening_after(site: &StubSite, failures: u32) -> QueuedTradeSearch {
         .with_retry_backoffs([ms(5), ms(5)])
         .with_breaker(BreakerConfig {
             failures,
-            cooldown: ms(300),
+            cooldown: ms(1000),
             max_cooldown: Duration::from_secs(5),
         });
     QueuedTradeSearch::new(client, 10)
@@ -346,7 +346,7 @@ async fn open_then_half_open(site: &StubSite, trade: &QueuedTradeSearch, search:
     let _ = trade.listings(search, TradePriority::Background).await;
     assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Open);
     site.fail_with(None);
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::HalfOpen);
 }
 
@@ -411,8 +411,8 @@ async fn a_failed_fetch_after_a_search_that_went_through_reopens_with_a_longer_c
     assert_eq!(state.phase, BreakerPhase::Open);
     let left = state.retry_in.unwrap();
     assert!(
-        left > Duration::from_millis(300),
-        "doubled from 300 ms: {left:?}"
+        left > Duration::from_millis(1000),
+        "doubled from 1 s: {left:?}"
     );
     trade.shutdown();
 }
@@ -435,7 +435,7 @@ async fn a_body_that_is_cut_short_counts_as_a_failure_and_cannot_close_the_break
     assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Open);
 
     // The probe's headers are fine but its body is cut: still failing, so it reopens.
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
     let _ = trade.listings(&search, TradePriority::Background).await;
     assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Open);
     trade.shutdown();

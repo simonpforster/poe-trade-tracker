@@ -70,7 +70,9 @@ pub(super) fn pull_back_sql(ids: usize) -> String {
         "UPDATE searches SET interval_s = {MIN_REFRESH_GAP_S},
              next_due = CASE WHEN next_due = retry_due THEN next_due
                  ELSE MIN(next_due, MAX(?1, COALESCE({last} + {MIN_REFRESH_GAP_S}, ?1))) END
-         WHERE id IN ({}) AND state = 'active' AND interval_s > {MIN_REFRESH_GAP_S}",
+         WHERE id IN ({}) AND state = 'active'
+             AND (interval_s > {MIN_REFRESH_GAP_S}
+                  OR next_due > MAX(?1, COALESCE({last} + {MIN_REFRESH_GAP_S}, ?1)))",
         placeholders(2, ids)
     )
 }
@@ -451,6 +453,20 @@ impl SearchRepository for SqliteSearchRepository {
              WHERE id = ?2 AND state IN ('pending', 'active')"
         )))
         .bind(next_due)
+        .bind(id.0)
+        .execute(&self.pool)
+        .await
+        .db()?;
+        Ok(())
+    }
+
+    async fn hold(&self, id: SearchId, earliest: i64) -> Result<(), RepoError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE searches SET
+                 next_due = MAX(next_due, ?1, COALESCE({LAST_SNAPSHOT} + {MIN_REFRESH_GAP_S}, ?1))
+             WHERE id = ?2 AND state IN ('pending', 'active')"
+        )))
+        .bind(earliest)
         .bind(id.0)
         .execute(&self.pool)
         .await

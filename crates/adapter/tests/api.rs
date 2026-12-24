@@ -132,6 +132,7 @@ impl PriceSearch for SchedulerGotThere {
         let update = SearchUpdate {
             state: SearchState::Active,
             next_due: T0 + 10_800,
+            interval_s: 10_800,
         };
         self.snapshots.append(&snapshot, update).await?;
         Err(PricingError::InFlight)
@@ -281,6 +282,7 @@ impl Api {
         let next = SearchUpdate {
             state: SearchState::Active,
             next_due: at + HOUR,
+            interval_s: 10_800,
         };
         self.snapshots.append(&snapshot, next).await.unwrap();
     }
@@ -917,6 +919,7 @@ async fn a_listing_stored_without_an_item_gets_it_from_a_later_snapshot() {
     let next = SearchUpdate {
         state: SearchState::Active,
         next_due: T0,
+        interval_s: 10_800,
     };
     api.snapshots
         .append(&stored(T0 - 2 * HOUR, None), next)

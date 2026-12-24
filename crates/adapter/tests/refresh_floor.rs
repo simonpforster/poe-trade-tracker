@@ -89,6 +89,7 @@ async fn seed_legacy_snapshots(snapshots: &SqliteSnapshotRepository, records: &[
         let update = SearchUpdate {
             state: SearchState::Active,
             next_due: T0 + 840,
+            interval_s: 10_800,
         };
         snapshots.append(&first, update).await.unwrap();
     }

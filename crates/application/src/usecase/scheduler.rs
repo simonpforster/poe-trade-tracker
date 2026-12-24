@@ -3,7 +3,7 @@
 //! longest overdue search to the trade queue's background lane and waits for it. The queue's
 //! rate limiter decides how fast that goes, so nothing here paces.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -80,17 +80,21 @@ impl Step {
 
 /// Marks a search as being priced by one loop, so that another doesn't take it too.
 struct Claim<'a> {
-    claimed: &'a Mutex<HashSet<SearchId>>,
+    claimed: &'a Mutex<HashMap<SearchId, i64>>,
     id: SearchId,
 }
 
 impl<'a> Claim<'a> {
-    fn take(claimed: &'a Mutex<HashSet<SearchId>>, id: SearchId) -> Option<Self> {
+    fn take(claimed: &'a Mutex<HashMap<SearchId, i64>>, id: SearchId) -> Option<Self> {
         // `then_some` would build (and drop) a `Claim` while the lock is held.
-        let taken = claimed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id);
+        let taken = {
+            let mut held = claimed.lock().unwrap_or_else(PoisonError::into_inner);
+            let free = !held.contains_key(&id);
+            if free {
+                held.insert(id, 0);
+            }
+            free
+        };
         taken.then_some(Self { claimed, id })
     }
 }
@@ -110,8 +114,8 @@ pub struct Scheduler {
     clock: Arc<dyn Clock>,
     /// Failures in a row per search, for the backoff. Lost on restart, which is fine.
     failures: Mutex<HashMap<SearchId, u32>>,
-    /// Searches a loop is pricing now.
-    claimed: Mutex<HashSet<SearchId>>,
+    /// Searches a loop is pricing, with how long each had been overdue when it was taken.
+    claimed: Mutex<HashMap<SearchId, i64>>,
     /// Unix seconds every loop waits until, after a rate limit or an open breaker.
     held_until: AtomicI64,
     report: Arc<SchedulerReport>,
@@ -129,7 +133,7 @@ impl Scheduler {
             pricing,
             clock,
             failures: Mutex::new(HashMap::new()),
-            claimed: Mutex::new(HashSet::new()),
+            claimed: Mutex::new(HashMap::new()),
             held_until: AtomicI64::new(i64::MIN),
             report: Arc::default(),
         }
@@ -244,7 +248,15 @@ impl Scheduler {
                 0
             }
         };
-        self.publish(due, overdue_s);
+        // The other loops' searches are still waiting too: the lag is the longest of them.
+        let longest = self
+            .claimed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .copied()
+            .fold(overdue_s, i64::max);
+        self.publish(due, longest);
     }
 
     async fn price(&self, mut search: DueSearch) -> Result<Step, RepoError> {
@@ -252,6 +264,10 @@ impl Scheduler {
         let overdue_s = now.saturating_sub(search.next_due).max(0);
         search.interval_s = interval_for_idle(now.saturating_sub(search.last_view));
         let id = search.id;
+        self.claimed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, overdue_s);
         let priced = self.pricing.price(&search, TradePriority::Background).await;
         // Held, busy and breaker-refused searches never reached the site: nothing to publish.
         if !matches!(
@@ -282,7 +298,7 @@ impl Scheduler {
             Err(PricingError::InFlight) => Ok(Step::Busy(id)),
             Err(PricingError::TooSoon { earliest }) => {
                 tracing::debug!(search = id.0, earliest, "held to the refresh floor");
-                self.searches.defer(id, earliest).await?;
+                self.searches.hold(id, earliest).await?;
                 Ok(Step::Held(id))
             }
             // The snapshot wasn't stored (the site was searched, or the floor check itself

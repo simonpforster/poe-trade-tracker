@@ -140,6 +140,7 @@ async fn main() {
             let update = SearchUpdate {
                 state: SearchState::Active,
                 next_due: now + HOUR,
+                interval_s: 10_800,
             };
             snapshots.append(&snapshot, update).await.unwrap();
         }

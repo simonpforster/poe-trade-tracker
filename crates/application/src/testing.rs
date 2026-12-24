@@ -435,6 +435,13 @@ impl SearchRepository for MemSearches {
         Ok(())
     }
 
+    async fn hold(&self, id: SearchId, earliest: i64) -> Result<(), RepoError> {
+        if let Some(r) = lock(&self.rows).iter_mut().find(|r| r.id == id) {
+            r.next_due = r.next_due.max(earliest);
+        }
+        Ok(())
+    }
+
     async fn set_dormant(&self, id: SearchId) -> Result<(), RepoError> {
         if let Some(r) = lock(&self.rows).iter_mut().find(|r| r.id == id) {
             r.state = SearchState::Dormant;

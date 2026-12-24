@@ -61,6 +61,10 @@ type Answer = Result<Found, TradeError>;
 #[async_trait]
 pub trait Upstream: Send + Sync + 'static {
     async fn run(&self, request: &Search) -> Reply;
+    /// How many requests have left for the site so far, to tell a send from a refusal.
+    fn requests_sent(&self) -> u64 {
+        0
+    }
     /// The site's league list for a realm.
     async fn leagues(&self, _realm: Realm) -> Result<Vec<String>, TradeError> {
         Err(TradeError::Unavailable(
@@ -451,18 +455,16 @@ fn report<U>(shared: &Shared<U>) {
 async fn send<U: Upstream>(shared: &Shared<U>, request: &Request, lane: Lane) -> Option<Answer> {
     let mut holds = 0;
     loop {
+        let sent_before = shared.upstream.requests_sent();
         let reply = match request {
             Request::Search(search) => shared.upstream.run(search).await.map(Found::Listings),
             Request::Leagues(realm) => shared.upstream.leagues(*realm).await.map(Found::Leagues),
             Request::Items(realm) => shared.upstream.items(*realm).await.map(Found::Items),
         };
+        // A refusal by the breaker or the limiter never reached the site; a 429 did.
         if lane == Lane::Background
             && matches!(request, Request::Search(_))
-            // Refused by the breaker or the limiter (or a 429 that ends the wait): not a send.
-            && !matches!(
-                reply,
-                Err(TradeError::CircuitOpen { .. } | TradeError::RateLimited { .. })
-            )
+            && shared.upstream.requests_sent() > sent_before
         {
             note_background_send(shared);
         }

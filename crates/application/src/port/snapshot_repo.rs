@@ -65,6 +65,8 @@ pub struct SnapshotToStore {
 pub struct SearchUpdate {
     pub state: SearchState,
     pub next_due: i64,
+    /// The refresh interval the scheduler derived for this snapshot.
+    pub interval_s: u32,
 }
 
 /// The newest snapshot of a search.

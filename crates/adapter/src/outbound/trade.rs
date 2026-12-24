@@ -83,6 +83,8 @@ pub struct PoeTradeClient {
     /// Every request goes through one queue: at least this long between any two.
     min_interval: Duration,
     last_request: Mutex<Option<Instant>>,
+    /// Requests that left for the site (not the ones the limiter or breaker refused).
+    sent: std::sync::atomic::AtomicU64,
     limiter: std::sync::Mutex<RateLimiter>,
     retry_backoffs: [Duration; 2],
     breaker: std::sync::Mutex<Breaker>,
@@ -116,6 +118,7 @@ impl PoeTradeClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             min_interval,
             last_request: Mutex::new(None),
+            sent: std::sync::atomic::AtomicU64::new(0),
             limiter: std::sync::Mutex::new(RateLimiter::new(rate_margin_percent)),
             retry_backoffs: RETRY_BACKOFFS,
             breaker: std::sync::Mutex::new(Breaker::new(BreakerConfig::default())),
@@ -258,6 +261,7 @@ impl PoeTradeClient {
         if let Admit::Refused { retry_after } = self.breaker().admit(Instant::now()) {
             return Err(Self::circuit_open(retry_after));
         }
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let response = match request.send().await {
             Ok(response) => response,
             Err(e) => {
@@ -383,6 +387,10 @@ impl PoeTradeClient {
 
 #[async_trait]
 impl Upstream for PoeTradeClient {
+    fn requests_sent(&self) -> u64 {
+        self.sent.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     async fn run(&self, search: &Search) -> Result<SearchListings, TradeError> {
         self.listings(search, TradePriority::Background).await
     }

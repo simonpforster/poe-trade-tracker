@@ -327,6 +327,7 @@ async fn history_is_thinned_at_read_time() {
         let next = SearchUpdate {
             state: SearchState::Active,
             next_due: hour,
+            interval_s: 10_800,
         };
         f.snapshots.append(&snapshot, next).await.unwrap();
     }
@@ -378,6 +379,7 @@ async fn a_failed_append_leaves_nothing_behind() {
     let next = SearchUpdate {
         state: SearchState::Active,
         next_due: T0 + 900,
+        interval_s: 10_800,
     };
     f.snapshots.append(&snapshot, next).await.unwrap();
 
@@ -446,6 +448,7 @@ async fn latest_for_many_returns_each_searchs_newest_and_caps_the_batch() {
     let next = SearchUpdate {
         state: SearchState::Active,
         next_due: T0,
+        interval_s: 10_800,
     };
     for (id, at, median) in [(a, T0, 1.0), (a, T0 + 900, 2.0), (b, T0 + 10, 3.0)] {
         let snapshot = SnapshotToStore {
@@ -635,6 +638,7 @@ async fn ending_a_league_ends_its_searches_and_stays_ended() {
     let next = SearchUpdate {
         state: SearchState::Active,
         next_due: T0 + 900,
+        interval_s: 10_800,
     };
     f.snapshots.append(&snapshot, next).await.unwrap();
     assert_eq!(
@@ -670,6 +674,7 @@ async fn a_snapshot_does_not_wake_a_dormant_search() {
     let next = SearchUpdate {
         state: SearchState::Active,
         next_due: T0 + 900,
+        interval_s: 10_800,
     };
     f.snapshots.append(&snapshot, next).await.unwrap();
     assert_eq!(
@@ -686,6 +691,7 @@ async fn priced_at(f: &Fixture, id: SearchId, at: i64, next_due: i64) {
     let update = SearchUpdate {
         state: SearchState::Active,
         next_due,
+        interval_s: 10_800,
     };
     f.snapshots.append(&snapshot, update).await.unwrap();
 }
@@ -894,6 +900,7 @@ async fn hex_listing_ids_are_stored_as_32_bytes_and_read_back() {
     let next = SearchUpdate {
         state: SearchState::Active,
         next_due: T0,
+        interval_s: 10_800,
     };
     let rows = vec![listing_to_store(hex), listing_to_store(odd)];
     f.snapshots
@@ -951,6 +958,7 @@ async fn the_unconverted_count_is_kept() {
     let next = SearchUpdate {
         state: SearchState::Active,
         next_due: T0,
+        interval_s: 10_800,
     };
     f.snapshots
         .append(&stored(id, T0, vec![]), next)
@@ -975,6 +983,7 @@ async fn a_known_listing_only_fills_what_was_missing() {
     let next = SearchUpdate {
         state: SearchState::Active,
         next_due: T0,
+        interval_s: 10_800,
     };
     let mut bare = listing_to_store("x");
     bare.seller = None;
@@ -1270,6 +1279,7 @@ async fn a_listings_item_is_replaced_by_a_different_one_and_kept_without_one() {
         let next = SearchUpdate {
             state: SearchState::Active,
             next_due: at + 900,
+            interval_s: 10_800,
         };
         let snapshots = f.snapshots.clone();
         async move { snapshots.append(&snapshot, next).await.unwrap() }
@@ -1301,4 +1311,98 @@ async fn a_listings_item_is_replaced_by_a_different_one_and_kept_without_one() {
         "no item keeps the last good one"
     );
     assert_eq!(updates().await, 1);
+}
+
+#[tokio::test]
+async fn the_scheduler_stores_the_interval_it_derives_and_a_view_then_pulls_it_back() {
+    use poe_trade_tracker_application::usecase::scheduler::{Scheduler, Step};
+    let f = fixture().await;
+    let s = search("Divine Orb");
+    let id = f.searches.register(&s, 10_800, T0).await.unwrap().search.id;
+
+    // Last viewed ten days ago: priced on the 24 h step, and stored as such.
+    let now = T0 + 10 * 86_400;
+    let clock = Arc::new(FixedClock::at(now));
+    let service = Arc::new(pricing(
+        &f,
+        vec![found!(vec![listing("c", 1.0, "chaos", "S#1")])],
+        &clock,
+    ));
+    let scheduler = Scheduler::new(
+        Arc::new(SqliteSearchRepository::new(f.pool.clone())),
+        service,
+        clock.clone(),
+    );
+    assert!(matches!(scheduler.step().await, Step::Priced(_)));
+    let stored = state_of(&f, id).await;
+    assert_eq!(stored.interval_s, 86_400);
+    assert_eq!(stored.next_due, now + 86_400);
+
+    // Someone looks at it an hour later: back to 3 h after the snapshot.
+    f.searches.record_views(&[id], now + 3_600).await.unwrap();
+    let viewed = state_of(&f, id).await;
+    assert_eq!(viewed.interval_s, 10_800);
+    assert_eq!(viewed.next_due, now + 10_800);
+}
+
+#[tokio::test]
+async fn migration_008_drops_the_demand_tables_and_keeps_the_searches() {
+    use sqlx::migrate::Migrator;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let options = SqliteConnectOptions::new()
+        .filename(dir.path().join("old.db"))
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .connect_with(options)
+        .await
+        .unwrap();
+    let migrator = Migrator::new(std::path::Path::new("../../migrations"))
+        .await
+        .unwrap();
+    migrator.run_to(7, &pool).await.unwrap();
+
+    sqlx::query("INSERT INTO leagues (realm, name, first_seen) VALUES ('poe2', 'Fate', 1)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO searches (public_id, hash, league_id, canon_version, query, label, created_at,
+                               state, interval_s, next_due, last_view, demand_score)
+         VALUES (randomblob(16), randomblob(32), 1, 1, '{}', 'x', 1, 'active', 21600, 100, 1, 42)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO search_demand (search_id, day, clients) VALUES (1, 1, 3)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO search_wakes (at) VALUES (5)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    migrator.run(&pool).await.unwrap();
+
+    let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM searches WHERE interval_s = 21600")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1);
+    for gone in ["search_demand", "search_wakes"] {
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = ?")
+            .bind(gone)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "{gone}");
+    }
+    assert!(
+        sqlx::query("SELECT demand_score FROM searches")
+            .fetch_all(&pool)
+            .await
+            .is_err()
+    );
 }
