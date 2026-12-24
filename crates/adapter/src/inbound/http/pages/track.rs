@@ -99,7 +99,7 @@ pub async fn submit(
     let search = match Search::from_input(&posted.input, realm.zip(league)) {
         Ok(search) => search,
         Err(SearchError::MissingRealmOrLeague) => {
-            let error = "A pasted query needs a game and a valid league. Open \"Pasting query JSON?\" below and choose them.";
+            let error = "A pasted query needs a game and a valid league: choose them under \"Pasting query JSON?\" below.";
             return render(StatusCode::BAD_REQUEST, view(error.into()), None);
         }
         Err(error) => return render(StatusCode::BAD_REQUEST, view(error.to_string()), None),
