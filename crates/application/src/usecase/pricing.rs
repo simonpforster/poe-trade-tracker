@@ -1,7 +1,8 @@
 //! Price one search: ask the trade site, convert with the current rates, freeze the
 //! result on a snapshot (ADR 0002).
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 
@@ -14,7 +15,7 @@ use poe_trade_tracker_domain::state::SearchState;
 use crate::port::RepoError;
 use crate::port::clock::Clock;
 use crate::port::rate_source::RateSource;
-use crate::port::search_repo::DueSearch;
+use crate::port::search_repo::{DueSearch, SearchId};
 use crate::port::snapshot_repo::{
     ListingToStore, SearchUpdate, SellerAccount, SnapshotId, SnapshotRepository, SnapshotToStore,
 };
@@ -62,7 +63,25 @@ pub struct PricingService {
     rates: Arc<dyn RateSource>,
     snapshots: Arc<dyn SnapshotRepository>,
     clock: Arc<dyn Clock>,
+    /// Searches being priced now: the floor check and the store are not one step, so a second
+    /// call for the same search (a first snapshot and the scheduler) must wait out the first.
+    in_flight: Mutex<HashSet<SearchId>>,
 }
+
+/// Releases a search's claim when its pricing ends, however it ends.
+struct Claim<'a>(&'a Mutex<HashSet<SearchId>>, SearchId);
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.1);
+    }
+}
+
+/// How long a refused call for a search already being priced waits before trying again.
+const IN_FLIGHT_RETRY_S: i64 = 60;
 
 impl PricingService {
     #[must_use]
@@ -77,6 +96,7 @@ impl PricingService {
             rates,
             snapshots,
             clock,
+            in_flight: Mutex::default(),
         }
     }
 
@@ -170,6 +190,17 @@ impl PriceSearch for PricingService {
     ) -> Result<PricedSnapshot, PricingError> {
         // The one place every refresh passes (scheduler and first snapshot alike), so the
         // floor holds whatever moved `next_due`. Checked before the site is searched.
+        let claimed = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(target.id);
+        if !claimed {
+            return Err(PricingError::TooSoon {
+                earliest: self.clock.now().saturating_add(IN_FLIGHT_RETRY_S),
+            });
+        }
+        let _claim = Claim(&self.in_flight, target.id);
         let last = self
             .snapshots
             .latest_many(&[target.id])
@@ -551,6 +582,28 @@ mod tests {
                 assert_eq!(snapshots.appended.lock().unwrap().len(), 1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_search_already_being_priced_is_refused_and_the_claim_is_released() {
+        let (service, snapshots, trade) = service(vec![found!(0, vec![])], rates());
+        service.in_flight.lock().unwrap().insert(target().id);
+        let result = service.price(&target(), TradePriority::Background).await;
+        assert_eq!(
+            result,
+            Err(PricingError::TooSoon {
+                earliest: NOW + IN_FLIGHT_RETRY_S
+            })
+        );
+        assert!(trade.priorities.lock().unwrap().is_empty());
+        // The refused call leaves the first one's claim alone; a finished call frees its own.
+        service.in_flight.lock().unwrap().clear();
+        service
+            .price(&target(), TradePriority::Background)
+            .await
+            .unwrap();
+        assert!(service.in_flight.lock().unwrap().is_empty());
+        assert_eq!(snapshots.appended.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

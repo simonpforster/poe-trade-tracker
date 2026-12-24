@@ -26,7 +26,8 @@ use super::error::{ApiError, Kind, Problem, json_position};
 use super::extract::{P, Params, Q, parse_id};
 use super::service::{MaybeService, ServiceName};
 
-/// A new search is refreshed hourly until demand sets its tier (ADR 0003).
+/// A new search is refreshed every 3 hours, the fastest there is, until demand sets its tier
+/// (ADR 0003).
 pub(super) const NEW_SEARCH_INTERVAL_S: u32 = MIN_REFRESH_GAP_S;
 
 #[derive(Debug, Deserialize, IntoParams)]

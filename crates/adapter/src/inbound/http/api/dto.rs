@@ -129,7 +129,7 @@ impl Tier {
     pub fn of_interval(seconds: u32) -> Option<Self> {
         match seconds {
             // Intervals stored before the 3 h floor read as the fastest tier now.
-            ..=10_800 => Some(Self::Hours3),
+            1..=10_800 => Some(Self::Hours3),
             21_600 => Some(Self::Hours6),
             86_400 => Some(Self::Hours24),
             _ => None,

@@ -81,7 +81,7 @@ pub(super) fn pull_forward_sql(bands: usize, ids: usize) -> String {
     // would be retried at every flush.
     format!(
         "UPDATE searches SET next_due = MIN(next_due, COALESCE(
-             {last} + CASE{cases} END, next_due))
+             MAX({last} + CASE{cases} END, {last} + {MIN_REFRESH_GAP_S}), next_due))
          WHERE id IN ({}) AND state = 'active' AND next_due <> retry_due",
         placeholders(2 * bands + 1, ids)
     )
