@@ -244,7 +244,7 @@ async fn an_open_breaker_holds_the_schedule_without_a_send_or_a_failure() {
     for _ in 0..2 {
         assert_eq!(
             r.scheduler.step().await,
-            Step::Held {
+            Step::BreakerOpen {
                 pause: Duration::from_secs(42)
             }
         );
@@ -296,7 +296,7 @@ async fn a_refused_slot_is_not_counted_as_sent() {
         .scheduler
         .scheduled_last_hour
     };
-    assert!(matches!(scheduler.step().await, Step::Held { .. }));
+    assert!(matches!(scheduler.step().await, Step::BreakerOpen { .. }));
     assert_eq!(sent(), 0);
     assert!(matches!(scheduler.step().await, Step::Priced(_)));
     assert_eq!(sent(), 1);

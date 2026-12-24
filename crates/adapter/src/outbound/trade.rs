@@ -274,7 +274,11 @@ impl PoeTradeClient {
         }
         if too_many {
             let wait = pause.unwrap_or(DEFAULT_RETRY);
-            self.site_failed(Some(wait));
+            // The item types have a policy and a backoff of their own (see the queue): their
+            // 429s must not stop the searches.
+            if !matches!(endpoint, Endpoint::Items(_)) {
+                self.site_failed(Some(wait));
+            }
             return Err(refused(wait));
         }
         // A block (the IP, the User-Agent) pauses the whole policy for long,

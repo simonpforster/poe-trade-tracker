@@ -242,7 +242,11 @@ pub async fn register_search(
                 ) {
                     state.limits.refund_interactive(now);
                 }
-                tracing::warn!(%error, "first snapshot failed; the search stays pending");
+                if matches!(error, PricingError::Trade(TradeError::CircuitOpen { .. })) {
+                    tracing::debug!(%error, "trade breaker open; the search stays pending");
+                } else {
+                    tracing::warn!(%error, "first snapshot failed; the search stays pending");
+                }
             }
             Err(_) => tracing::warn!("first snapshot took too long; the search stays pending"),
         }

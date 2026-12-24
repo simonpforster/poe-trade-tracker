@@ -379,7 +379,7 @@ impl Scheduler {
             }
             Err(PricingError::Trade(TradeError::CircuitOpen { retry_after_secs })) => {
                 // Not a send and not this search's failure: it never left the process.
-                let pause = Duration::from_secs(retry_after_secs.max(1));
+                let pause = Duration::from_secs(retry_after_secs.clamp(1, BACKOFF_MAX_S));
                 tracing::debug!(
                     search = id.0,
                     ?pause,
