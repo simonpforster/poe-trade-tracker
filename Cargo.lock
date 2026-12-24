@@ -1371,6 +1371,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "poe-trade-tracker-application",
+ "poe-trade-tracker-circuit-breaker",
  "poe-trade-tracker-domain",
  "proptest",
  "reqwest",
@@ -1399,6 +1400,13 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "poe-trade-tracker-circuit-breaker"
+version = "0.2.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]

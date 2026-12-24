@@ -23,6 +23,7 @@ fuzzing = ["poe-trade-tracker-domain/fuzzing", "dep:tower"]
 [dependencies]
 poe-trade-tracker-domain = { path = "../domain" }
 poe-trade-tracker-application = { path = "../application" }
+poe-trade-tracker-circuit-breaker = { path = "../circuit-breaker" }
 async-trait = "0.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1", features = ["derive"] }

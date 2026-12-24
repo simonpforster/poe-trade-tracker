@@ -13,16 +13,17 @@ RUN rustup toolchain install
 COPY Cargo.toml Cargo.lock ./
 COPY crates/domain/Cargo.toml crates/domain/
 COPY crates/application/Cargo.toml crates/application/
+COPY crates/circuit-breaker/Cargo.toml crates/circuit-breaker/
 COPY crates/adapter/Cargo.toml crates/adapter/
 # Stub sources, so this layer only depends on the manifests. The stubs' own
 # output is removed: cargo would otherwise take it for up to date when the real
 # sources have older timestamps.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    mkdir crates/domain/src crates/application/src crates/adapter/src \
- && touch crates/domain/src/lib.rs crates/application/src/lib.rs crates/adapter/src/lib.rs \
+    mkdir crates/domain/src crates/application/src crates/circuit-breaker/src crates/adapter/src \
+ && touch crates/domain/src/lib.rs crates/application/src/lib.rs crates/circuit-breaker/src/lib.rs crates/adapter/src/lib.rs \
  && echo 'fn main() {}' > crates/adapter/src/main.rs \
  && cargo build --release --locked --bin poe-trade-tracker \
- && cargo clean --release --locked -p poe-trade-tracker-domain -p poe-trade-tracker-application -p poe-trade-tracker-adapter \
+ && cargo clean --release --locked -p poe-trade-tracker-domain -p poe-trade-tracker-application -p poe-trade-tracker-circuit-breaker -p poe-trade-tracker-adapter \
  && rm -r crates/*/src
 
 # ---- Build ---------------------------------------------------------------
