@@ -254,7 +254,8 @@ impl PoeTradeClient {
             *last = Some(sent_at);
             sent_at
         };
-        // The breaker may have opened while this request waited for its turn.
+        // The breaker may have opened while this request waited for its turn. Its limiter slot is
+        // spent either way: refusing here, after the wait, keeps `admit` next to the send.
         if let Admit::Refused { retry_after } = self.breaker().admit(Instant::now()) {
             return Err(Self::circuit_open(retry_after));
         }
@@ -318,9 +319,13 @@ impl PoeTradeClient {
         Ok(response)
     }
 
-    /// A response body read in full or not: a stall or a cut connection is the site failing.
+    /// The body of a 2xx response, read in full or not: a stall, a cut connection or a page that
+    /// isn't what the site sends (an HTML error page from a proxy) is the site failing.
     fn read<T>(&self, body: Result<T, TradeError>) -> Result<T, TradeError> {
-        if matches!(body, Err(TradeError::Unavailable(_))) {
+        if matches!(
+            body,
+            Err(TradeError::Unavailable(_) | TradeError::InvalidResponse(_))
+        ) {
             self.site_failed(None);
         }
         body
@@ -330,6 +335,10 @@ impl PoeTradeClient {
         &self,
         response: reqwest::Response,
     ) -> Result<T, TradeError> {
+        // A 4xx is the site answering that it dislikes our request.
+        if !response.status().is_success() {
+            return json_body(response).await;
+        }
         self.read(json_body(response).await)
     }
 
@@ -416,7 +425,7 @@ impl Upstream for PoeTradeClient {
             bytes = body.len(),
             "item types downloaded"
         );
-        items::parse_items(&body).map(Arc::new)
+        self.read(items::parse_items(&body)).map(Arc::new)
     }
 
     fn sustained_searches_per_hour(&self) -> Option<f64> {
@@ -461,9 +470,7 @@ impl TradeSearch for PoeTradeClient {
         let response = self.send(Endpoint::Search(realm), request).await?;
         if response.status() == StatusCode::BAD_REQUEST {
             // The site no longer accepts the query, e.g. an unknown stat.
-            let body = body_bytes(response, MAX_BODY_BYTES)
-                .await
-                .unwrap_or_default();
+            let body = self.read(body_bytes(response, MAX_BODY_BYTES).await)?;
             self.site_answered();
             let body = String::from_utf8_lossy(&body[..body.len().min(512)]).into_owned();
             tracing::info!(search = search.public_id_hex(), %body, "trade site rejected a search");

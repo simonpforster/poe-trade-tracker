@@ -326,6 +326,139 @@ async fn a_search_that_goes_through_does_not_hide_fetches_that_keep_failing() {
     trade.shutdown();
 }
 
+/// A queue whose breaker opens after `failures` in a row and whose cool-down starts at 300 ms.
+fn queue_opening_after(site: &StubSite, failures: u32) -> QueuedTradeSearch {
+    let ms = Duration::from_millis;
+    let client = PoeTradeClient::new(&site.url, None, Duration::ZERO, 10)
+        .unwrap()
+        .with_retry_backoffs([ms(5), ms(5)])
+        .with_breaker(BreakerConfig {
+            failures,
+            cooldown: ms(300),
+            max_cooldown: Duration::from_secs(5),
+        });
+    QueuedTradeSearch::new(client, 10)
+}
+
+/// Fail searches until the breaker is open, then wait out its first cool-down.
+async fn open_then_half_open(site: &StubSite, trade: &QueuedTradeSearch, search: &Search) {
+    site.fail_with(Some(StatusCode::SERVICE_UNAVAILABLE));
+    let _ = trade.listings(search, TradePriority::Background).await;
+    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Open);
+    site.fail_with(None);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::HalfOpen);
+}
+
+#[tokio::test]
+async fn item_type_429s_stay_out_of_the_breaker_and_free_a_half_open_probe() {
+    let site = StubSite::start(separate()).await;
+    // One failure would open it, so any 429 that counted would show.
+    let trade = queue_opening_after(&site, 1);
+    let search = Search::from_link(POE2_LINK).unwrap();
+    for _ in 0..3 {
+        let limited = trade.items(Realm::Poe2).await;
+        assert!(
+            matches!(limited, Err(TradeError::RateLimited { .. })),
+            "{limited:?}"
+        );
+    }
+    assert_eq!(
+        site.over_limit(),
+        1,
+        "the first was sent, the rest refused here"
+    );
+    let state = trade.trade_status().breaker;
+    assert_eq!(
+        (state.phase, state.consecutive_failures),
+        (BreakerPhase::Closed, 0)
+    );
+    trade
+        .listings(&search, TradePriority::Background)
+        .await
+        .unwrap();
+
+    // As the half-open probe, the 429 must not leave the breaker waiting for it.
+    let trade = queue_opening_after(&site, 3);
+    open_then_half_open(&site, &trade, &search).await;
+    let limited = trade.items(Realm::Poe1).await;
+    assert!(
+        matches!(limited, Err(TradeError::RateLimited { .. })),
+        "{limited:?}"
+    );
+    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::HalfOpen);
+    trade
+        .listings(&search, TradePriority::Background)
+        .await
+        .unwrap();
+    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Closed);
+}
+
+#[tokio::test]
+async fn a_failed_fetch_after_a_search_that_went_through_reopens_with_a_longer_cooldown() {
+    let site = StubSite::start(shared()).await;
+    let trade = queue_opening_after(&site, 3);
+    let search = Search::from_link(POE2_LINK).unwrap();
+    open_then_half_open(&site, &trade, &search).await;
+
+    site.fail_fetch_with(Some(StatusCode::BAD_GATEWAY));
+    let failed = trade.listings(&search, TradePriority::Background).await;
+    assert!(
+        matches!(failed, Err(TradeError::Unavailable(_))),
+        "{failed:?}"
+    );
+    let state = trade.trade_status().breaker;
+    assert_eq!(state.phase, BreakerPhase::Open);
+    let left = state.retry_in.unwrap();
+    assert!(
+        left > Duration::from_millis(300),
+        "doubled from 300 ms: {left:?}"
+    );
+    trade.shutdown();
+}
+
+#[tokio::test]
+async fn a_body_that_is_cut_short_counts_as_a_failure_and_cannot_close_the_breaker() {
+    let site = StubSite::start(shared()).await;
+    let trade = queue_opening_after(&site, 3);
+    let search = Search::from_link(POE2_LINK).unwrap();
+    site.truncate_fetches(true);
+    for expected in 1..=2 {
+        let failed = trade.listings(&search, TradePriority::Background).await;
+        assert!(
+            matches!(failed, Err(TradeError::Unavailable(_))),
+            "{failed:?}"
+        );
+        assert_eq!(trade.trade_status().breaker.consecutive_failures, expected);
+    }
+    let _ = trade.listings(&search, TradePriority::Background).await;
+    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Open);
+
+    // The probe's headers are fine but its body is cut: still failing, so it reopens.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let _ = trade.listings(&search, TradePriority::Background).await;
+    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Open);
+    trade.shutdown();
+}
+
+#[tokio::test]
+async fn a_2xx_that_is_not_the_sites_answer_counts_as_a_failure() {
+    let site = StubSite::start(shared()).await;
+    let trade = queue_opening_after(&site, 3);
+    let search = Search::from_link(POE2_LINK).unwrap();
+    // An empty 200, as a proxy's error page would be, is not JSON.
+    site.fail_with(Some(StatusCode::OK));
+    for _ in 0..3 {
+        let junk = trade.listings(&search, TradePriority::Background).await;
+        assert!(
+            matches!(junk, Err(TradeError::InvalidResponse(_))),
+            "{junk:?}"
+        );
+    }
+    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Open);
+    trade.shutdown();
+}
+
 #[tokio::test]
 async fn a_search_the_site_rejects_does_not_count_against_the_breaker() {
     let site = StubSite::start(shared()).await;
