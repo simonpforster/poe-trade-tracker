@@ -213,6 +213,42 @@
         ],
         "type": "object"
       },
+      "BreakerPhase": {
+        "enum": [
+          "closed",
+          "open",
+          "half_open"
+        ],
+        "type": "string"
+      },
+      "BreakerStatus": {
+        "description": "The circuit breaker in front of the trade site: after repeated failures or refusals it stops\nsending for a cool-down that grows while the site keeps failing, then lets one request through.",
+        "properties": {
+          "consecutive_failures": {
+            "description": "Failures in a row counted since the last success.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "open_until": {
+            "description": "Unix seconds an open breaker lets a request through again. Always present: null unless `open`.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/BreakerPhase"
+          }
+        },
+        "required": [
+          "state",
+          "consecutive_failures",
+          "open_until"
+        ],
+        "type": "object"
+      },
       "BudgetStatus": {
         "description": "Searches an hour. Shares: interactive the fixed cap `INTERACTIVE_PER_HOUR` (more while the schedule has slack), public scheduled 75, the rest headroom (ADR 0003).",
         "properties": {
@@ -1298,11 +1334,14 @@
       "Status": {
         "description": "Operational status: how the trade budget is spent and whether the trade client is held back.",
         "properties": {
+          "breaker": {
+            "$ref": "#/components/schemas/BreakerStatus"
+          },
           "budget": {
             "$ref": "#/components/schemas/BudgetStatus"
           },
           "paused": {
-            "description": "The trade client is holding off searches: a rate limit, a restriction or a block on the\nsearch policy. Holds on other trade endpoints (listings, league list) don't count.",
+            "description": "The trade client is holding off searches: a rate limit, a restriction or a block on the\nsearch policy, or its circuit breaker is open. Holds on other trade endpoints (listings,\nleague list) don't count.",
             "type": "boolean"
           },
           "paused_until": {
@@ -1326,7 +1365,8 @@
           "budget",
           "queue",
           "paused",
-          "paused_until"
+          "paused_until",
+          "breaker"
         ],
         "type": "object"
       },
@@ -1451,7 +1491,7 @@
       "name": ""
     },
     "title": "poe-trade-tracker",
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -2426,7 +2466,7 @@
             "description": "The response could not be written."
           }
         },
-        "summary": "Budget use, trade queue depth, the tier stretch factor and whether the trade client is held back.",
+        "summary": "Budget use, trade queue depth, the tier stretch factor, whether the trade client is held back\nand the state of its circuit breaker.",
         "tags": [
           "status"
         ]

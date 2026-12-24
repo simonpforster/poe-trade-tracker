@@ -13,6 +13,28 @@ pub struct TradeState {
     /// Requests waiting or running, per lane.
     pub queued_interactive: usize,
     pub queued_background: usize,
-    /// How much longer the client holds off the site (a 429 or a restriction).
+    /// How much longer the client holds off the site (a 429, a restriction or an open breaker).
     pub paused_for: Option<Duration>,
+    pub breaker: BreakerState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BreakerPhase {
+    /// Requests go out.
+    #[default]
+    Closed,
+    /// The site kept failing: nothing is sent until the cool-down ends.
+    Open,
+    /// The cool-down is over: one request tests the site.
+    HalfOpen,
+}
+
+/// The circuit breaker in front of the trade site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BreakerState {
+    pub phase: BreakerPhase,
+    /// Failures in a row that the breaker has counted.
+    pub consecutive_failures: u32,
+    /// How much longer it stays open; only when `Open`.
+    pub retry_in: Option<Duration>,
 }

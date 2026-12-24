@@ -19,6 +19,7 @@ use reqwest::StatusCode;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
+use poe_trade_tracker_application::port::status::BreakerState;
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority, TradeSearch,
 };
@@ -26,6 +27,7 @@ use poe_trade_tracker_domain::items::ItemList;
 use poe_trade_tracker_domain::realm::Realm;
 use poe_trade_tracker_domain::search::Search;
 
+mod breaker;
 mod codec;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
@@ -34,6 +36,8 @@ mod limits;
 mod listings;
 mod queue;
 
+pub use breaker::BreakerConfig;
+use breaker::{Admit, Breaker, Transition};
 use codec::{encode_component, fetch_path, items_path, leagues_path, search_body, search_path};
 use limits::{DEFAULT_RETRY, RateLimiter};
 use listings::{FetchResult, LeaguesResult, SearchResult};
@@ -82,6 +86,7 @@ pub struct PoeTradeClient {
     last_request: Mutex<Option<Instant>>,
     limiter: std::sync::Mutex<RateLimiter>,
     retry_backoffs: [Duration; 2],
+    breaker: std::sync::Mutex<Breaker>,
 }
 
 impl PoeTradeClient {
@@ -114,7 +119,52 @@ impl PoeTradeClient {
             last_request: Mutex::new(None),
             limiter: std::sync::Mutex::new(RateLimiter::new(rate_margin_percent)),
             retry_backoffs: RETRY_BACKOFFS,
+            breaker: std::sync::Mutex::new(Breaker::new(BreakerConfig::default())),
         })
+    }
+
+    /// Wait these long before sending a failed request again (jitter is added).
+    #[must_use]
+    pub fn with_retry_backoffs(mut self, backoffs: [Duration; 2]) -> Self {
+        self.retry_backoffs = backoffs;
+        self
+    }
+
+    /// Replace the breaker's settings (it starts closed).
+    #[must_use]
+    pub fn with_breaker(mut self, config: BreakerConfig) -> Self {
+        self.breaker = std::sync::Mutex::new(Breaker::new(config));
+        self
+    }
+
+    fn breaker(&self) -> std::sync::MutexGuard<'_, Breaker> {
+        self.breaker.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The error for a request the open breaker refuses, which never reaches the network.
+    fn circuit_open(wait: Duration) -> TradeError {
+        TradeError::CircuitOpen {
+            retry_after_secs: wait.as_secs() + u64::from(wait.subsec_nanos() > 0),
+        }
+    }
+
+    /// The site failed or refused a request: count it, and say so when the breaker opens.
+    fn site_failed(&self, hint: Option<Duration>) {
+        let transition = self.breaker().failure(Instant::now(), hint);
+        if let Some(Transition::Opened { cooldown, failures }) = transition {
+            tracing::warn!(
+                failures,
+                cooldown_secs = cooldown.as_secs(),
+                "trade circuit breaker opened: sending nothing until the cool-down is over"
+            );
+        }
+    }
+
+    /// A whole request was answered, even if the site rejected our query.
+    fn site_answered(&self) {
+        if self.breaker().success() == Some(Transition::Closed) {
+            tracing::info!("trade circuit breaker closed: the site answered the probe");
+        }
     }
 
     fn limiter(&self) -> std::sync::MutexGuard<'_, RateLimiter> {
@@ -141,13 +191,21 @@ impl PoeTradeClient {
         backoffs: &[Duration],
     ) -> Result<reqwest::Response, TradeError> {
         let mut failures = 0;
+        let mut last_failure: Option<TradeError> = None;
         loop {
             let again = request.try_clone();
-            match self.send_once(endpoint, request, max_wait).await {
+            let outcome = self.send_once(endpoint, request, max_wait).await;
+            // Requests did reach the site, so say how it failed them, not that we stopped.
+            if let (Err(TradeError::CircuitOpen { .. }), Some(failure)) = (&outcome, &last_failure)
+            {
+                return Err(failure.clone());
+            }
+            match outcome {
                 Err(TradeError::Unavailable(why)) if failures < backoffs.len() => {
                     let Some(next) = again else {
                         return Err(TradeError::Unavailable(why));
                     };
+                    last_failure = Some(TradeError::Unavailable(why.clone()));
                     let wait = with_jitter(backoffs[failures]);
                     failures += 1;
                     tracing::info!(%why, retry_in_ms = wait.as_millis(), attempt = failures, "trade site failed; retrying");
@@ -168,6 +226,9 @@ impl PoeTradeClient {
         request: reqwest::RequestBuilder,
         max_wait: Duration,
     ) -> Result<reqwest::Response, TradeError> {
+        if let Some(wait) = self.breaker().refusing_for(Instant::now()) {
+            return Err(Self::circuit_open(wait));
+        }
         let refused = |wait: Duration| TradeError::RateLimited {
             retry_after_secs: wait.as_secs().max(1),
         };
@@ -193,10 +254,18 @@ impl PoeTradeClient {
             *last = Some(sent_at);
             sent_at
         };
-        let response = request
-            .send()
-            .await
-            .map_err(|e| TradeError::Unavailable(e.to_string()))?;
+        // The breaker may have opened while this request waited for its turn. Its limiter slot is
+        // spent either way: refusing here, after the wait, keeps `admit` next to the send.
+        if let Admit::Refused { retry_after } = self.breaker().admit(Instant::now()) {
+            return Err(Self::circuit_open(retry_after));
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(e) => {
+                self.site_failed(None);
+                return Err(TradeError::Unavailable(e.to_string()));
+            }
+        };
         let too_many = response.status() == StatusCode::TOO_MANY_REQUESTS;
         let pause = self.limiter().observe(
             endpoint,
@@ -213,7 +282,16 @@ impl PoeTradeClient {
             );
         }
         if too_many {
-            return Err(refused(pause.unwrap_or(DEFAULT_RETRY)));
+            let wait = pause.unwrap_or(DEFAULT_RETRY);
+            // The item types have a policy and a backoff of their own (see the queue): their
+            // 429s must not stop the searches.
+            if matches!(endpoint, Endpoint::Items(_)) {
+                // Not counted, and not an answer either: a half-open probe is free again.
+                self.breaker().release_probe();
+            } else {
+                self.site_failed(Some(wait));
+            }
+            return Err(refused(wait));
         }
         // A block (the IP, the User-Agent) pauses the whole policy for long,
         // and is reported as a wait too long for the queue to hold and send
@@ -225,16 +303,43 @@ impl PoeTradeClient {
             tracing::warn!(status = %response.status(), ?endpoint, "trade site blocked a request; pausing");
             self.limiter()
                 .pause(endpoint, Instant::now(), BLOCKED_PAUSE);
+            self.site_failed(Some(BLOCKED_PAUSE));
             return Err(refused(BLOCKED_PAUSE));
         }
         if response.status().is_server_error() {
+            self.site_failed(None);
             return Err(TradeError::Unavailable(format!(
                 "{} returned {}",
                 response.url(),
                 response.status()
             )));
         }
+        // The request isn't done until its body is read: that decides whether the site answered.
+        self.breaker().release_probe();
         Ok(response)
+    }
+
+    /// The body of a 2xx response, read in full or not: a stall, a cut connection or a page that
+    /// isn't what the site sends (an HTML error page from a proxy) is the site failing.
+    fn read<T>(&self, body: Result<T, TradeError>) -> Result<T, TradeError> {
+        if matches!(
+            body,
+            Err(TradeError::Unavailable(_) | TradeError::InvalidResponse(_))
+        ) {
+            self.site_failed(None);
+        }
+        body
+    }
+
+    async fn body<T: serde::de::DeserializeOwned>(
+        &self,
+        response: reqwest::Response,
+    ) -> Result<T, TradeError> {
+        // A 4xx is the site answering that it dislikes our request.
+        if !response.status().is_success() {
+            return json_body(response).await;
+        }
+        self.read(json_body(response).await)
     }
 
     /// Fetch the first listings of a search, when it found any.
@@ -273,7 +378,7 @@ impl PoeTradeClient {
         let response = self
             .send(Endpoint::Fetch(realm), self.http.get(&url))
             .await?;
-        json_body(response).await.map(Some)
+        self.body(response).await.map(Some)
     }
 }
 
@@ -288,7 +393,8 @@ impl Upstream for PoeTradeClient {
         let response = self
             .send(Endpoint::Data(realm), self.http.get(&url))
             .await?;
-        let body: LeaguesResult = json_body(response).await?;
+        let body: LeaguesResult = self.body(response).await?;
+        self.site_answered();
         Ok(body.names())
     }
 
@@ -312,13 +418,14 @@ impl Upstream for PoeTradeClient {
                 response.url()
             )));
         }
-        let body = body_bytes(response, MAX_ITEMS_BYTES).await?;
+        let body = self.read(body_bytes(response, MAX_ITEMS_BYTES).await)?;
+        self.site_answered();
         tracing::info!(
             realm = realm.as_str(),
             bytes = body.len(),
             "item types downloaded"
         );
-        items::parse_items(&body).map(Arc::new)
+        self.read(items::parse_items(&body)).map(Arc::new)
     }
 
     fn sustained_searches_per_hour(&self) -> Option<f64> {
@@ -327,6 +434,14 @@ impl Upstream for PoeTradeClient {
             .into_iter()
             .filter_map(|realm| limiter.sustained_per_hour(Endpoint::Search(realm)))
             .min_by(f64::total_cmp)
+    }
+
+    fn breaker_state(&self) -> BreakerState {
+        self.breaker().state(Instant::now())
+    }
+
+    fn circuit_open(&self) -> Option<Duration> {
+        self.breaker().refusing_for(Instant::now())
     }
 
     fn limit_state(&self) -> Option<limits::LimitState> {
@@ -355,18 +470,25 @@ impl TradeSearch for PoeTradeClient {
         let response = self.send(Endpoint::Search(realm), request).await?;
         if response.status() == StatusCode::BAD_REQUEST {
             // The site no longer accepts the query, e.g. an unknown stat.
-            let body = body_bytes(response, MAX_BODY_BYTES)
-                .await
-                .unwrap_or_default();
+            let body = self.read(body_bytes(response, MAX_BODY_BYTES).await)?;
+            self.site_answered();
             let body = String::from_utf8_lossy(&body[..body.len().min(512)]).into_owned();
             tracing::info!(search = search.public_id_hex(), %body, "trade site rejected a search");
             return Err(TradeError::SearchExpired);
         }
-        let found: SearchResult = json_body(response).await?;
+        let found: SearchResult = self.body(response).await?;
         let listings = self
             .fetch_first(realm, &found)
-            .await?
+            .await
+            .map_err(|error| match error {
+                // The search went out, so the breaker opening is the site failing it.
+                TradeError::CircuitOpen { .. } => {
+                    TradeError::Unavailable("the trade site failed the fetch".into())
+                }
+                other => other,
+            })?
             .map_or_default(FetchResult::into_listings);
+        self.site_answered();
         Ok(SearchListings {
             total: found.total,
             listings,

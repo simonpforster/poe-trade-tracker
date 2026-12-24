@@ -40,6 +40,14 @@ struct State {
     /// The bodies of the searches.
     searches: Vec<Value>,
     over_limit: usize,
+    /// Every request that reached the site, answered or not.
+    arrived: usize,
+    /// Answer every request with this status, as a site that is down.
+    failing: Option<StatusCode>,
+    /// Answer only the fetches with this status.
+    failing_fetch: Option<StatusCode>,
+    /// Cut the connection in the middle of every fetch's body.
+    truncate_fetch: bool,
 }
 
 pub struct StubSite {
@@ -85,6 +93,26 @@ impl StubSite {
         self.state.lock().unwrap().over_limit
     }
 
+    /// Requests that reached the site, whatever it answered.
+    pub fn arrived(&self) -> usize {
+        self.state.lock().unwrap().arrived
+    }
+
+    /// Answer everything with `status` from now on, or with the normal answers again.
+    pub fn fail_with(&self, status: Option<StatusCode>) {
+        self.state.lock().unwrap().failing = status;
+    }
+
+    /// Answer only the fetches of listings with `status`; searches keep working.
+    pub fn fail_fetch_with(&self, status: Option<StatusCode>) {
+        self.state.lock().unwrap().failing_fetch = status;
+    }
+
+    /// Send the fetches' headers and the start of a body, then drop the connection.
+    pub fn truncate_fetches(&self, on: bool) {
+        self.state.lock().unwrap().truncate_fetch = on;
+    }
+
     pub fn served(&self) -> Vec<(String, String)> {
         self.state.lock().unwrap().served.clone()
     }
@@ -92,6 +120,34 @@ impl StubSite {
     pub fn searches(&self) -> Vec<Value> {
         self.state.lock().unwrap().searches.clone()
     }
+}
+
+/// Counts the request, and answers it as a broken site when a test asked for that.
+fn injected_failure(state: &Mutex<State>, kind: &str) -> Option<Response> {
+    let mut state = state.lock().unwrap();
+    state.arrived += 1;
+    if kind == "fetch" && state.truncate_fetch {
+        // The pause lets the headers and the first bytes reach the client before the cut.
+        let cut = futures_util::stream::unfold(0, |step| async move {
+            match step {
+                0 => Some((Ok(Bytes::from_static(b"{\"result\":[")), 1)),
+                1 => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Some((Err(std::io::Error::other("cut")), 2))
+                }
+                _ => None,
+            }
+        });
+        let mut response = Response::new(axum::body::Body::from_stream(cut));
+        response
+            .headers_mut()
+            .insert("content-type", HeaderValue::from_static("application/json"));
+        return Some(response);
+    }
+    state
+        .failing
+        .or(state.failing_fetch.filter(|_| kind == "fetch"))
+        .map(IntoResponse::into_response)
 }
 
 async fn handle(state: &Mutex<State>, policies: &Policies, req: Request) -> Response {
@@ -104,6 +160,9 @@ async fn handle(state: &Mutex<State>, policies: &Policies, req: Request) -> Resp
     let Some((realm, kind, rest)) = route(&path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if let Some(response) = injected_failure(state, kind) {
+        return response;
+    }
     let policy = match (realm, kind) {
         (_, "data") => &policies.data,
         (1, "search") => &policies.search_poe1,

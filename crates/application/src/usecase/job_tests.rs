@@ -231,6 +231,78 @@ async fn viewed_13_days_ago_stays_at_24_hours() {
 }
 
 #[tokio::test]
+async fn an_open_breaker_holds_the_schedule_without_a_send_or_a_failure() {
+    let r = rig(90.0);
+    r.searches.add(search(1, 0));
+    let due = r.searches.get(SearchId(1)).unwrap().next_due;
+    let open = || {
+        Err(PricingError::Trade(TradeError::CircuitOpen {
+            retry_after_secs: 42,
+        }))
+    };
+    r.pricing.script.lock().unwrap().extend([open(), open()]);
+    for _ in 0..2 {
+        assert_eq!(
+            r.scheduler.step().await,
+            Step::BreakerOpen {
+                pause: Duration::from_secs(42)
+            }
+        );
+    }
+    // Held searches keep their place, and no failure was counted: the first real failure
+    // backs off by the base.
+    assert_eq!(r.searches.get(SearchId(1)).unwrap().next_due, due);
+    r.pricing
+        .script
+        .lock()
+        .unwrap()
+        .push_back(Err(PricingError::Trade(TradeError::Unavailable(
+            "down".into(),
+        ))));
+    let Step::Retry { retry_in_s, .. } = r.scheduler.step().await else {
+        panic!("expected a retry");
+    };
+    assert_eq!(retry_in_s, 60);
+}
+
+#[tokio::test]
+async fn a_refused_slot_is_not_counted_as_sent() {
+    let clock = Arc::new(FixedClock::at(NOW));
+    let searches = Arc::new(MemSearches::default());
+    let report = Arc::new(SchedulerReport::default());
+    let pricing = Arc::new(RecordingPricing::new(searches.clone(), clock.clone()));
+    let scheduler = Scheduler::new(
+        searches.clone(),
+        pricing.clone(),
+        Arc::new(FixedBudget::of(90.0)),
+        clock.clone(),
+    )
+    .with_report(report.clone());
+    searches.add(search(1, 0));
+    pricing
+        .script
+        .lock()
+        .unwrap()
+        .push_back(Err(PricingError::Trade(TradeError::CircuitOpen {
+            retry_after_secs: 5,
+        })));
+    let sent = || {
+        StatusService::new(
+            Arc::new(FixedTradeStatus(TradeState::default())),
+            report.clone(),
+            clock.clone(),
+        )
+        .status()
+        .scheduler
+        .scheduled_last_hour
+    };
+    assert!(matches!(scheduler.step().await, Step::BreakerOpen { .. }));
+    assert_eq!(sent(), 0);
+    assert!(matches!(scheduler.step().await, Step::Priced(_)));
+    assert_eq!(sent(), 1);
+}
+
+#[tokio::test]
 async fn a_trade_failure_defers_with_a_growing_backoff() {
     let r = rig(90.0);
     r.searches.add(search(1, 0));

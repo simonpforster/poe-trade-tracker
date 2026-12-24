@@ -3,6 +3,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::outbound::trade::BreakerConfig;
+
 /// Every setting [`AppConfig::from_lookup`] reads, with its default.
 pub const SETTINGS: &[(&str, &str)] = &[
     ("DATABASE_PATH", "data/poe-trade-tracker.db"),
@@ -15,6 +17,9 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("TRADE_MIN_INTERVAL", "250ms"),
     ("TRADE_RATE_MARGIN", "10"),
     ("TRADE_QUEUE_SIZE", "200"),
+    ("TRADE_BREAKER_FAILURES", "5"),
+    ("TRADE_BREAKER_COOLDOWN_SECS", "30"),
+    ("TRADE_BREAKER_COOLDOWN_MAX_SECS", "900"),
     ("SCHEDULER_ENABLED", "true"),
     ("DEMAND_FLUSH_ENABLED", "true"),
     ("DEMAND_FLUSH_SECS", "60"),
@@ -247,6 +252,8 @@ pub struct TradeConfig {
     pub rate_margin_percent: u8,
     /// Requests that can wait for the site, across both lanes.
     pub queue_size: usize,
+    /// When to stop sending after the site keeps failing or refusing us.
+    pub breaker: BreakerConfig,
 }
 
 impl Default for AppConfig {
@@ -424,12 +431,51 @@ fn trade_config(
         ));
     }
 
+    let breaker = breaker_config(value, problems);
+
     Some(TradeConfig {
+        breaker: breaker?,
         url: url?,
         contact: get("TRADE_CONTACT").map(|c| c.trim().to_string()),
         min_interval: min_interval?,
         rate_margin_percent: rate_margin_percent?,
         queue_size: queue_size?,
+    })
+}
+
+/// The `TRADE_BREAKER_*` settings, noting each invalid one in `problems`.
+fn breaker_config(
+    value: &impl Fn(&str) -> String,
+    problems: &mut Vec<String>,
+) -> Option<BreakerConfig> {
+    let mut number = |name: &str, max: u64| {
+        let raw = value(name);
+        let parsed = raw
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=max).contains(n));
+        if parsed.is_none() {
+            problems.push(format!(
+                "{name} must be a whole number from 1 to {max}, got {raw:?}"
+            ));
+        }
+        parsed
+    };
+    let failures = number("TRADE_BREAKER_FAILURES", 1_000);
+    let cooldown = number("TRADE_BREAKER_COOLDOWN_SECS", MAX_JOB_SECS);
+    let max_cooldown = number("TRADE_BREAKER_COOLDOWN_MAX_SECS", MAX_JOB_SECS);
+    let (failures, cooldown, max_cooldown) = (failures?, cooldown?, max_cooldown?);
+    if max_cooldown < cooldown {
+        problems.push(
+            "TRADE_BREAKER_COOLDOWN_MAX_SECS must not be below TRADE_BREAKER_COOLDOWN_SECS".into(),
+        );
+        return None;
+    }
+    Some(BreakerConfig {
+        failures: u32::try_from(failures).ok()?,
+        cooldown: Duration::from_secs(cooldown),
+        max_cooldown: Duration::from_secs(max_cooldown),
     })
 }
 
@@ -735,6 +781,15 @@ mod tests {
         assert_eq!(trade.rate_margin_percent, 25);
         assert_eq!(trade.queue_size, 5);
         let zero = AppConfig::from_lookup(lookup(&[("TRADE_MIN_INTERVAL", "0ms")])).unwrap();
+        let tuned = AppConfig::from_lookup(lookup(&[
+            ("TRADE_BREAKER_FAILURES", "2"),
+            ("TRADE_BREAKER_COOLDOWN_SECS", "5"),
+            ("TRADE_BREAKER_COOLDOWN_MAX_SECS", "60"),
+        ]))
+        .unwrap();
+        assert_eq!(tuned.trade.breaker.failures, 2);
+        assert_eq!(tuned.trade.breaker.max_cooldown, Duration::from_secs(60));
+        assert_eq!(AppConfig::default().trade.breaker, BreakerConfig::default());
         assert_eq!(zero.trade.min_interval, Duration::ZERO);
     }
 
@@ -754,6 +809,10 @@ mod tests {
             ("TRADE_RATE_MARGIN", "2.5"),
             ("TRADE_QUEUE_SIZE", "0"),
             ("TRADE_QUEUE_SIZE", "many"),
+            ("TRADE_BREAKER_FAILURES", "0"),
+            ("TRADE_BREAKER_COOLDOWN_SECS", "soon"),
+            ("TRADE_BREAKER_COOLDOWN_MAX_SECS", "0"),
+            ("TRADE_BREAKER_COOLDOWN_MAX_SECS", "10"),
         ] {
             let err = AppConfig::from_lookup(lookup(&[(name, bad)])).unwrap_err();
             assert!(err.to_string().contains(name), "{name}={bad}: {err}");
