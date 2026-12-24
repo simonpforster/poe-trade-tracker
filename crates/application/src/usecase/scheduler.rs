@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use poe_trade_tracker_domain::refresh::MIN_REFRESH_GAP_S;
+
 use crate::port::RepoError;
 use crate::port::budget::TradeBudget;
 use crate::port::clock::Clock;
@@ -35,12 +37,12 @@ const BACKOFF_MAX_S: u64 = 3_600;
 /// An idle schedule reads its scores again on every this many slots.
 const IDLE_REREAD_EVERY: u64 = 10;
 const MAX_TRACKED_FAILURES: usize = 10_000;
+/// Searches held to the floor that one slot looks past before it gives up and reports one.
+const MAX_HELD_PER_SLOT: u32 = 100;
 
 /// How often a search is refreshed, from its demand score.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
-    Minutes15,
-    Hour1,
     Hours3,
     Hours6,
     Hours24,
@@ -50,8 +52,6 @@ impl Tier {
     #[must_use]
     pub fn interval_s(self) -> u32 {
         match self {
-            Self::Minutes15 => 900,
-            Self::Hour1 => 3_600,
             Self::Hours3 => 10_800,
             Self::Hours6 => 21_600,
             Self::Hours24 => 86_400,
@@ -59,7 +59,7 @@ impl Tier {
     }
 
     /// Thresholds are untuned starting points (ADR 0003). A score of 0 is still 24 h:
-    /// dormancy, not the tier, ends refreshing.
+    /// dormancy, not the tier, ends refreshing. 3 h is the fastest tier there is.
     #[must_use]
     pub fn for_score(score: i64) -> Self {
         FASTER_TIERS
@@ -79,12 +79,7 @@ pub fn demand_per_hour(scores: &[i64]) -> f64 {
 }
 
 /// The tiers above the slowest, fastest first, with the lowest score that earns each.
-pub const FASTER_TIERS: [(i64, Tier); 4] = [
-    (50, Tier::Minutes15),
-    (20, Tier::Hour1),
-    (10, Tier::Hours3),
-    (8, Tier::Hours6),
-];
+pub const FASTER_TIERS: [(i64, Tier); 2] = [(20, Tier::Hours3), (8, Tier::Hours6)];
 
 /// Scheduled refreshes an hour the budget allows right now.
 #[must_use]
@@ -107,10 +102,19 @@ pub fn stretch_factor(scores: &[i64], per_hour: f64) -> f64 {
 #[must_use]
 pub fn stretched_interval_s(tier: Tier, stretch: f64) -> u32 {
     let secs = (f64::from(tier.interval_s()) * stretch).ceil();
-    Duration::try_from_secs_f64(secs)
+    let secs = Duration::try_from_secs_f64(secs)
         .ok()
         .and_then(|d| u32::try_from(d.as_secs()).ok())
-        .unwrap_or(u32::MAX)
+        .unwrap_or(u32::MAX);
+    secs.max(MIN_REFRESH_GAP_S)
+}
+
+/// The budget figures one slot works from, read once per slot.
+#[derive(Debug, Clone, Copy)]
+struct SlotFigures {
+    stretch: f64,
+    demand_per_hour: f64,
+    share_per_hour: f64,
 }
 
 /// What one slot did.
@@ -128,6 +132,11 @@ pub enum Step {
         retry_in_s: u64,
         pause: Option<Duration>,
     },
+    /// The last snapshot is under the refresh floor old; the search was moved out to it
+    /// and the trade site was not searched.
+    Held(SearchId),
+    /// Another call was pricing the search; it was left as it was.
+    Busy(SearchId),
     /// A storage failure; nothing was priced.
     Failed,
 }
@@ -210,6 +219,10 @@ impl Scheduler {
 
     async fn step_inner(&self) -> Result<Step, RepoError> {
         let mut pages = 0;
+        let mut held = 0;
+        let mut figures = None;
+        // Searches another call is pricing: still due, so each page would offer them again.
+        let mut busy: Vec<SearchId> = Vec::new();
         loop {
             let due = self.searches.next_due(self.clock.now(), PAGE).await?;
             if due.is_empty() {
@@ -219,20 +232,38 @@ impl Scheduler {
                     if let Err(error) = self.observe_idle().await {
                         tracing::warn!(%error, "could not publish the idle slot");
                     }
-                    return Ok(Step::Idle);
+                    return Ok(busy.first().map_or(Step::Idle, |id| Step::Busy(*id)));
                 }
                 continue;
             }
+            let mut looked_at = false;
             for search in due {
+                if busy.contains(&search.id) {
+                    continue;
+                }
+                looked_at = true;
                 if self.clock.now().saturating_sub(search.last_view) > DORMANT_AFTER_S {
                     self.searches.set_dormant(search.id).await?;
                     tracing::info!(search = search.id.0, "search went dormant");
                     continue;
                 }
-                return self.price(search).await;
+                let step = self.price(search, &mut figures).await?;
+                // A held or busy search searched nothing: the slot goes on to the next one.
+                match step {
+                    Step::Held(_) if held < MAX_HELD_PER_SLOT => held += 1,
+                    Step::Busy(id) if held < MAX_HELD_PER_SLOT => {
+                        held += 1;
+                        busy.push(id);
+                    }
+                    step => return Ok(step),
+                }
             }
-            // A page of dormant searches: they left the due set, so look again.
-            pages = 0;
+            // Dormant and held searches left the due set, so look again; a page of nothing
+            // but busy ones counts as empty.
+            pages = if looked_at { 0 } else { pages + 1 };
+            if pages >= MAX_EMPTY_PAGES {
+                return Ok(busy.first().map_or(Step::Idle, |id| Step::Busy(*id)));
+            }
         }
     }
 
@@ -245,7 +276,8 @@ impl Scheduler {
             .latest()
             .filter(|_| !idle.is_multiple_of(IDLE_REREAD_EVERY));
         let Some(last) = last else {
-            self.observe(0, false).await?;
+            let figures = self.figures().await?;
+            self.publish(figures, 0, false);
             return Ok(());
         };
         self.report.record(
@@ -260,32 +292,57 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Publish this slot's figures and return the stretch factor.
-    /// `sent`: this slot is about to search the trade site.
-    async fn observe(&self, overdue_s: i64, sent: bool) -> Result<f64, RepoError> {
+    async fn figures(&self) -> Result<SlotFigures, RepoError> {
         let scores = self.searches.active_scores().await?;
         let share = self.scheduled_per_hour();
-        let stretch = stretch_factor(&scores, share);
+        Ok(SlotFigures {
+            stretch: stretch_factor(&scores, share),
+            demand_per_hour: demand_per_hour(&scores),
+            share_per_hour: share,
+        })
+    }
+
+    /// Publish a slot's figures; `sent`: the slot searched the trade site.
+    fn publish(&self, figures: SlotFigures, overdue_s: i64, sent: bool) {
         self.report.record(
             Observed {
-                stretch_factor: stretch,
-                demand_per_hour: demand_per_hour(&scores),
-                share_per_hour: share,
+                stretch_factor: figures.stretch,
+                demand_per_hour: figures.demand_per_hour,
+                share_per_hour: figures.share_per_hour,
                 overdue_s,
                 at: self.clock.now(),
             },
             sent,
         );
-        self.note_stretch(stretch);
-        Ok(stretch)
+        self.note_stretch(figures.stretch);
     }
 
-    async fn price(&self, mut search: DueSearch) -> Result<Step, RepoError> {
+    /// `figures` is read on the slot's first search and reused for the ones it looks past.
+    async fn price(
+        &self,
+        mut search: DueSearch,
+        figures: &mut Option<SlotFigures>,
+    ) -> Result<Step, RepoError> {
         let overdue_s = self.clock.now().saturating_sub(search.next_due).max(0);
-        let stretch = self.observe(overdue_s, true).await?;
-        search.interval_s = stretched_interval_s(Tier::for_score(search.demand_score), stretch);
+        let slot = if let Some(slot) = *figures {
+            slot
+        } else {
+            let slot = self.figures().await?;
+            *figures = Some(slot);
+            slot
+        };
+        search.interval_s =
+            stretched_interval_s(Tier::for_score(search.demand_score), slot.stretch);
         let id = search.id;
-        match self.pricing.price(&search, TradePriority::Background).await {
+        let priced = self.pricing.price(&search, TradePriority::Background).await;
+        // Held and busy searches never reached the site: no send, nothing to publish.
+        if !matches!(
+            priced,
+            Err(PricingError::TooSoon { .. } | PricingError::InFlight)
+        ) {
+            self.publish(slot, overdue_s, true);
+        }
+        match priced {
             Ok(_) => {
                 self.failures().remove(&id);
                 Ok(Step::Priced(id))
@@ -300,8 +357,14 @@ impl Scheduler {
                 self.searches.defer(id, at).await?;
                 Ok(Step::Duplicate(id))
             }
-            // The site was searched but the snapshot wasn't stored: wait, don't search
-            // again on the next slot.
+            Err(PricingError::InFlight) => Ok(Step::Busy(id)),
+            Err(PricingError::TooSoon { earliest }) => {
+                tracing::debug!(search = id.0, earliest, "held to the refresh floor");
+                self.searches.defer(id, earliest).await?;
+                Ok(Step::Held(id))
+            }
+            // The snapshot wasn't stored (the site was searched, or the floor check itself
+            // failed): wait, don't try again on the next slot.
             Err(PricingError::Repo(error)) => {
                 tracing::error!(search = id.0, %error, "a snapshot couldn't be stored");
                 self.retry_later(id, &error.to_string(), None).await

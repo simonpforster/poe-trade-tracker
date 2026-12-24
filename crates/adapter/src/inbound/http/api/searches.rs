@@ -14,6 +14,7 @@ use poe_trade_tracker_application::port::search_repo::{DueSearch, SearchRecord};
 use poe_trade_tracker_application::port::trade_search::{TradeError, TradePriority};
 use poe_trade_tracker_application::usecase::pricing::PricingError;
 use poe_trade_tracker_domain::league::League;
+use poe_trade_tracker_domain::refresh::MIN_REFRESH_GAP_S;
 use poe_trade_tracker_domain::search::Search;
 use poe_trade_tracker_domain::state::SearchState;
 
@@ -25,8 +26,9 @@ use super::error::{ApiError, Kind, Problem, json_position};
 use super::extract::{P, Params, Q, parse_id};
 use super::service::{MaybeService, ServiceName};
 
-/// A new search is refreshed hourly until demand sets its tier (ADR 0003).
-pub(super) const NEW_SEARCH_INTERVAL_S: u32 = 3_600;
+/// A new search is refreshed every 3 hours, the fastest there is, until demand sets its tier
+/// (ADR 0003).
+pub(super) const NEW_SEARCH_INTERVAL_S: u32 = MIN_REFRESH_GAP_S;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -219,6 +221,14 @@ pub async fn register_search(
         .await
         {
             Ok(Ok(_)) => {
+                if let Some(fresh) = state.searches.find(&search.public_id()).await? {
+                    record = fresh;
+                }
+            }
+            Ok(Err(PricingError::InFlight | PricingError::TooSoon { .. })) => {
+                // Nothing reached the site for this call: the scheduler is on it, or a
+                // snapshot is there already.
+                state.limits.refund_interactive(now);
                 if let Some(fresh) = state.searches.find(&search.public_id()).await? {
                     record = fresh;
                 }

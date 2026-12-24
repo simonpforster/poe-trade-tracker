@@ -1,11 +1,13 @@
 //! Price one search: ask the trade site, convert with the current rates, freeze the
 //! result on a snapshot (ADR 0002).
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 
 use poe_trade_tracker_domain::CurrencyId;
+use poe_trade_tracker_domain::refresh::{MIN_REFRESH_GAP_S, earliest_refresh};
 use poe_trade_tracker_domain::search::Search;
 use poe_trade_tracker_domain::snapshot::{HEADLINE_LISTINGS, Outcome, median};
 use poe_trade_tracker_domain::state::SearchState;
@@ -13,7 +15,7 @@ use poe_trade_tracker_domain::state::SearchState;
 use crate::port::RepoError;
 use crate::port::clock::Clock;
 use crate::port::rate_source::RateSource;
-use crate::port::search_repo::DueSearch;
+use crate::port::search_repo::{DueSearch, SearchId};
 use crate::port::snapshot_repo::{
     ListingToStore, SearchUpdate, SellerAccount, SnapshotId, SnapshotRepository, SnapshotToStore,
 };
@@ -38,6 +40,14 @@ pub enum PricingError {
     Trade(TradeError),
     #[error("{0}")]
     Repo(#[from] RepoError),
+    /// Another call is pricing this search now; nothing was searched and nothing about the
+    /// search should change.
+    #[error("already being priced")]
+    InFlight,
+    /// The search's last snapshot is under the refresh floor old (ADR 0003). Nothing was
+    /// searched; it may be priced again from `earliest`.
+    #[error("refreshed less than 3 hours ago; not before {earliest}")]
+    TooSoon { earliest: i64 },
 }
 
 /// The entry point the scheduler and the first-snapshot path call.
@@ -57,6 +67,21 @@ pub struct PricingService {
     rates: Arc<dyn RateSource>,
     snapshots: Arc<dyn SnapshotRepository>,
     clock: Arc<dyn Clock>,
+    /// Searches being priced now: the floor check and the store are not one step, so a second
+    /// call for the same search (a first snapshot and the scheduler) must wait out the first.
+    in_flight: Mutex<HashSet<SearchId>>,
+}
+
+/// Releases a search's claim when its pricing ends, however it ends.
+struct Claim<'a>(&'a Mutex<HashSet<SearchId>>, SearchId);
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.1);
+    }
 }
 
 impl PricingService {
@@ -72,6 +97,7 @@ impl PricingService {
             rates,
             snapshots,
             clock,
+            in_flight: Mutex::default(),
         }
     }
 
@@ -163,6 +189,27 @@ impl PriceSearch for PricingService {
         target: &DueSearch,
         priority: TradePriority,
     ) -> Result<PricedSnapshot, PricingError> {
+        // The one place every refresh passes (scheduler and first snapshot alike), so the
+        // floor holds whatever moved `next_due`. Checked before the site is searched.
+        let claimed = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(target.id);
+        if !claimed {
+            return Err(PricingError::InFlight);
+        }
+        let _claim = Claim(&self.in_flight, target.id);
+        let last = self
+            .snapshots
+            .latest_many(&[target.id])
+            .await?
+            .get(&target.id)
+            .map(|latest| latest.taken_at);
+        let earliest = earliest_refresh(last);
+        if self.clock.now() < earliest {
+            return Err(PricingError::TooSoon { earliest });
+        }
         let computed = match self.trade.listings(&target.search, priority).await {
             Ok(found) => {
                 self.compute(&target.search, found.total, found.listings)
@@ -245,7 +292,8 @@ impl PricingService {
                 },
                 SearchUpdate {
                     state,
-                    next_due: taken_at.saturating_add(i64::from(target.interval_s)),
+                    next_due: taken_at
+                        .saturating_add(i64::from(target.interval_s.max(MIN_REFRESH_GAP_S))),
                 },
             )
             .await?;
@@ -359,7 +407,8 @@ mod tests {
         assert_eq!(stored.base_per_divine, Some(300.0));
         assert_eq!(stored.taken_at, NOW);
         assert_eq!(update.state, SearchState::Active);
-        assert_eq!(update.next_due, NOW + 900);
+        // The target's 15 minute interval is under the floor.
+        assert_eq!(update.next_due, NOW + 10_800);
     }
 
     #[tokio::test]
@@ -486,6 +535,87 @@ mod tests {
         let appended = snapshots.appended.lock().unwrap();
         assert_eq!(appended[0].1.state, SearchState::Expired);
         assert_eq!(appended[0].0.base_per_divine, None);
+    }
+
+    fn stored_at(taken_at: i64) -> SnapshotToStore {
+        SnapshotToStore {
+            search: target().id,
+            taken_at,
+            outcome: Outcome::NoListings,
+            total: 0,
+            median: None,
+            cheapest: None,
+            base_per_divine: None,
+            unconverted: 0,
+            listings: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_refreshed_under_3_hours_ago_is_refused_before_the_site_is_searched() {
+        let update = SearchUpdate {
+            state: SearchState::Active,
+            next_due: NOW,
+        };
+        for (age, allowed) in [(0, false), (1, false), (10_799, false), (10_800, true)] {
+            let (service, snapshots, trade) = service(vec![found!(0, vec![])], rates());
+            snapshots
+                .append(&stored_at(NOW - age), update)
+                .await
+                .unwrap();
+            let result = service.price(&target(), TradePriority::Background).await;
+            if allowed {
+                assert!(result.is_ok(), "{age}: {result:?}");
+            } else {
+                assert_eq!(
+                    result,
+                    Err(PricingError::TooSoon {
+                        earliest: NOW - age + 10_800
+                    }),
+                    "{age}"
+                );
+                assert!(
+                    trade.priorities.lock().unwrap().is_empty(),
+                    "no search sent"
+                );
+                assert_eq!(snapshots.appended.lock().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_already_being_priced_is_refused_and_the_claim_is_released() {
+        let (service, snapshots, trade) = service(vec![found!(0, vec![])], rates());
+        service.in_flight.lock().unwrap().insert(target().id);
+        let result = service.price(&target(), TradePriority::Background).await;
+        assert_eq!(result, Err(PricingError::InFlight));
+        assert!(trade.priorities.lock().unwrap().is_empty());
+        // The refused call leaves the first one's claim alone; a finished call frees its own.
+        service.in_flight.lock().unwrap().clear();
+        service
+            .price(&target(), TradePriority::Background)
+            .await
+            .unwrap();
+        assert!(service.in_flight.lock().unwrap().is_empty());
+        assert_eq!(snapshots.appended.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_floor_is_per_search() {
+        let (service, snapshots, _) = service(vec![found!(0, vec![])], rates());
+        let mut other = stored_at(NOW - 60);
+        other.search = SearchId(99);
+        let update = SearchUpdate {
+            state: SearchState::Active,
+            next_due: NOW,
+        };
+        snapshots.append(&other, update).await.unwrap();
+        assert!(
+            service
+                .price(&target(), TradePriority::Background)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

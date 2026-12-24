@@ -7,6 +7,7 @@ pub mod items;
 pub mod league;
 pub mod rates;
 pub mod realm;
+pub mod refresh;
 pub mod search;
 pub mod snapshot;
 pub mod state;

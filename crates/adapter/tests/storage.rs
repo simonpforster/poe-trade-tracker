@@ -209,9 +209,10 @@ async fn pricing_stores_a_snapshot_and_moves_the_search_on() {
 
     let record = f.searches.find(&s.public_id()).await.unwrap().unwrap();
     assert_eq!(record.state, SearchState::Active);
-    assert_eq!(record.next_due, T0 + 5 + 900);
-    assert_eq!(f.searches.next_due(T0 + 904, 10).await.unwrap().len(), 0);
-    assert_eq!(f.searches.next_due(T0 + 905, 10).await.unwrap().len(), 1);
+    // The search's own interval is 15 minutes; the floor holds it out to 3 hours.
+    assert_eq!(record.next_due, T0 + 5 + 10_800);
+    assert_eq!(f.searches.next_due(T0 + 10_804, 10).await.unwrap().len(), 0);
+    assert_eq!(f.searches.next_due(T0 + 10_805, 10).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -229,7 +230,7 @@ async fn a_repeated_listing_is_stored_once_across_snapshots() {
         .price(&due[0], TradePriority::Background)
         .await
         .unwrap();
-    clock.set(T0 + 900);
+    clock.set(T0 + 10_800);
     service
         .price(&due[0], TradePriority::Background)
         .await
@@ -262,7 +263,7 @@ async fn no_rates_and_no_listings_and_expired_snapshots_round_trip() {
     assert_eq!((none.outcome, none.total), (Outcome::NoListings, 0));
     assert_eq!(f.snapshots.latest_listings(id).await.unwrap().len(), 0);
 
-    clock.set(T0 + 900);
+    clock.set(T0 + 10_800);
     let gone = service
         .price(&due[0], TradePriority::Background)
         .await
@@ -290,7 +291,7 @@ async fn no_rates_and_no_listings_and_expired_snapshots_round_trip() {
         )])])),
         Arc::new(StubRateSource::with(Realm::Poe2, 300.0, &[])),
         f.snapshots.clone(),
-        Arc::new(FixedClock::at(T0 + 1_800)),
+        Arc::new(FixedClock::at(T0 + 21_600)),
     );
     let gap = no_rates
         .price(&due[0], TradePriority::Background)
@@ -863,15 +864,7 @@ async fn a_search_that_gained_demand_is_pulled_to_its_new_tier_and_never_pushed_
     let f = fixture().await;
     let bands = [
         TierBand {
-            min_score: 50,
-            interval_s: 900,
-        },
-        TierBand {
             min_score: 20,
-            interval_s: 3_600,
-        },
-        TierBand {
-            min_score: 10,
             interval_s: 10_800,
         },
         TierBand {
@@ -940,9 +933,9 @@ async fn a_search_that_gained_demand_is_pulled_to_its_new_tier_and_never_pushed_
 
     ids.extend([backoff, pending, SearchId(9_999)]);
     f.searches.pull_forward(&bands, &ids).await.unwrap();
-    assert_eq!(f.next_due(hot).await, T0 + 900);
-    assert_eq!(f.next_due(warm).await, T0 + 3_600);
-    assert_eq!(f.next_due(cool).await, T0 + 10_800);
+    assert_eq!(f.next_due(hot).await, T0 + 10_800);
+    assert_eq!(f.next_due(warm).await, T0 + 10_800);
+    assert_eq!(f.next_due(cool).await, T0 + 21_600);
     assert_eq!(f.next_due(cold).await, T0 + 21_600);
     assert_eq!(f.next_due(soon).await, T0 + 300, "never later");
     assert_eq!(
@@ -962,7 +955,17 @@ async fn a_search_that_gained_demand_is_pulled_to_its_new_tier_and_never_pushed_
     f.searches.pull_forward(&bands, &ids).await.unwrap();
     set_score(&f, hot, 8).await;
     f.searches.pull_forward(&bands, &ids).await.unwrap();
-    assert_eq!(f.next_due(hot).await, T0 + 900);
+    assert_eq!(f.next_due(hot).await, T0 + 10_800);
+
+    // A band under the floor can't pull a search below it.
+    let low = [TierBand {
+        min_score: 1,
+        interval_s: 900,
+    }];
+    f.searches.pull_forward(&low, &[fresh]).await.unwrap();
+    set_score(&f, fresh, 5).await;
+    f.searches.pull_forward(&low, &[fresh]).await.unwrap();
+    assert_eq!(f.next_due(fresh).await, T0 + 10_800);
     f.searches.pull_forward(&[], &ids).await.unwrap();
 }
 
@@ -1216,7 +1219,7 @@ async fn big_batches_commit_in_chunks_and_stay_cheap_on_a_populated_file() {
     let ids: Vec<SearchId> = (1..=450).map(SearchId).collect();
     let bands = [TierBand {
         min_score: 50,
-        interval_s: 900,
+        interval_s: 10_800,
     }];
 
     let started = std::time::Instant::now();
@@ -1231,7 +1234,7 @@ async fn big_batches_commit_in_chunks_and_stay_cheap_on_a_populated_file() {
         .await
         .unwrap();
     assert_eq!(touched, 450, "every chunk was written");
-    assert_eq!(f.next_due(SearchId(450)).await, T0 + 900);
+    assert_eq!(f.next_due(SearchId(450)).await, T0 + 10_800);
     assert_eq!(
         f.next_due(SearchId(451)).await,
         T0 + 86_400,

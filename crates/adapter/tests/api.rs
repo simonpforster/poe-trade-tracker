@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use poe_trade_tracker_adapter::config::{ApiConfig, AppConfig, Cidr, ServiceToken};
 use poe_trade_tracker_adapter::inbound::http::api::{API_VERSION, router, spec_json};
+use poe_trade_tracker_adapter::outbound::persistence::SqliteSnapshotRepository;
 use poe_trade_tracker_application::port::demand::ClientKey;
 use poe_trade_tracker_application::port::league_repo::LeagueRepository;
 use poe_trade_tracker_application::port::search_repo::{
@@ -101,6 +102,67 @@ impl PriceSearch for Hang {
     ) -> Result<PricedSnapshot, PricingError> {
         std::future::pending().await
     }
+}
+
+/// Pricing that is refused because the scheduler is on the search: it stores that snapshot
+/// meanwhile, as the scheduler would, and answers `InFlight`.
+struct SchedulerGotThere {
+    snapshots: Arc<SqliteSnapshotRepository>,
+    calls: std::sync::atomic::AtomicU32,
+}
+
+#[async_trait]
+impl PriceSearch for SchedulerGotThere {
+    async fn price(
+        &self,
+        target: &DueSearch,
+        _priority: TradePriority,
+    ) -> Result<PricedSnapshot, PricingError> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let snapshot = SnapshotToStore {
+            search: target.id,
+            taken_at: T0,
+            outcome: Outcome::NoListings,
+            total: 0,
+            median: None,
+            cheapest: None,
+            base_per_divine: None,
+            unconverted: 0,
+            listings: Vec::new(),
+        };
+        let update = SearchUpdate {
+            state: SearchState::Active,
+            next_due: T0 + 10_800,
+        };
+        self.snapshots.append(&snapshot, update).await?;
+        Err(PricingError::InFlight)
+    }
+}
+
+#[tokio::test]
+async fn a_registration_refused_as_in_flight_returns_the_fresh_record_and_its_interactive_slot() {
+    let stack = Stack::open(vec![]).await;
+    let clock = Arc::new(FixedClock::at(T0));
+    let pricing = Arc::new(SchedulerGotThere {
+        snapshots: stack.snapshots.clone(),
+        calls: std::sync::atomic::AtomicU32::new(0),
+    });
+    let mut config = AppConfig::default().api;
+    config.interactive_per_hour = 1;
+    let state = stack.api_state(pricing.clone(), clock, &config);
+    let api = Api {
+        base: stack::serve(router(state)).await,
+        http: reqwest::Client::new(),
+        stack,
+    };
+    let first = api.register_query("One").await;
+    assert_eq!(first.status, StatusCode::CREATED);
+    assert_eq!(first.json()["state"], "active", "the record is read again");
+    // With a cap of one, a second registration reaches pricing only if the first gave its
+    // slot back.
+    api.register_query("Two").await;
+    assert_eq!(pricing.calls.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
 async fn build(
@@ -253,7 +315,7 @@ async fn registering_creates_then_finds_and_prices_through_the_interactive_lane(
     assert_eq!(body["league"], "Standard");
     assert_eq!(body["label"], "Divine Orb");
     assert_eq!(body["state"], "active");
-    assert_eq!(body["tier"], "1h");
+    assert_eq!(body["tier"], "3h");
     assert_eq!(body["latest"]["outcome"], "priced");
     assert_eq!(body["latest"]["median"], 600.0);
     assert_eq!(body["latest"]["cheapest"], 500.0);
@@ -358,7 +420,7 @@ async fn the_interactive_cap_and_trade_failures_leave_a_pending_search() {
     let body = capped.json();
     assert_eq!(body["state"], "pending");
     assert!(body["latest"].is_null());
-    assert_eq!(body["tier"], "1h");
+    assert_eq!(body["tier"], "3h");
     assert_eq!(body["next_refresh_at"], T0);
     assert_eq!(
         api.trade.priorities.lock().unwrap().len(),

@@ -162,7 +162,7 @@ impl RateSource for StubRateSource {
     }
 }
 
-/// Remembers what was appended; reads are not modelled.
+/// Remembers what was appended; only `latest_many` reads it back.
 #[derive(Default)]
 pub struct MemSnapshots {
     pub appended: Mutex<Vec<(SnapshotToStore, SearchUpdate)>>,
@@ -205,11 +205,37 @@ impl SnapshotRepository for MemSnapshots {
         Ok(HashMap::new())
     }
 
+    /// Only what was appended, and only the time and outcome of it.
     async fn latest_many(
         &self,
-        _searches: &[SearchId],
+        searches: &[SearchId],
     ) -> Result<HashMap<SearchId, LatestSnapshot>, RepoError> {
-        Ok(HashMap::new())
+        let mut latest: HashMap<SearchId, LatestSnapshot> = HashMap::new();
+        for (snapshot, _) in lock(&self.appended).iter() {
+            if !searches.contains(&snapshot.search) {
+                continue;
+            }
+            if latest
+                .get(&snapshot.search)
+                .is_none_or(|l| l.taken_at < snapshot.taken_at)
+            {
+                latest.insert(
+                    snapshot.search,
+                    LatestSnapshot {
+                        id: SnapshotId(0),
+                        taken_at: snapshot.taken_at,
+                        outcome: snapshot.outcome,
+                        total: snapshot.total,
+                        median: snapshot.median,
+                        cheapest: snapshot.cheapest,
+                        base_per_divine: snapshot.base_per_divine,
+                        unconverted: snapshot.unconverted,
+                        cheapest_item: None,
+                    },
+                );
+            }
+        }
+        Ok(latest)
     }
 
     async fn latest_listings(&self, _search: SearchId) -> Result<Vec<StoredListing>, RepoError> {

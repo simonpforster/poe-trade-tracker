@@ -116,10 +116,6 @@ impl From<Outcome> for OutcomeName {
 /// How often a search is refreshed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 pub enum Tier {
-    #[serde(rename = "15m")]
-    Minutes15,
-    #[serde(rename = "1h")]
-    Hour1,
     #[serde(rename = "3h")]
     Hours3,
     #[serde(rename = "6h")]
@@ -132,9 +128,8 @@ impl Tier {
     #[must_use]
     pub fn of_interval(seconds: u32) -> Option<Self> {
         match seconds {
-            900 => Some(Self::Minutes15),
-            3_600 => Some(Self::Hour1),
-            10_800 => Some(Self::Hours3),
+            // Intervals stored before the 3 h floor read as the fastest tier now.
+            1..=10_800 => Some(Self::Hours3),
             21_600 => Some(Self::Hours6),
             86_400 => Some(Self::Hours24),
             _ => None,
