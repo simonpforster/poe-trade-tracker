@@ -6,7 +6,7 @@ source .githooks/lib.sh
 
 # Milliseconds and needs no docker, so it runs first, only when either file is staged.
 if git diff --cached --name-only --diff-filter=ACMR \
-   | grep -qxE '\.env\.example|deploy/\.env\.prod\.example'; then
+   | grep -qxE '\.env\.example|deploy/\.env\.prod\.example|scripts/check-env-coverage\.sh'; then
   step "env coverage" scripts/check-env-coverage.sh
 fi
 
