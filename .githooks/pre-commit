@@ -4,15 +4,15 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 source .githooks/lib.sh
 
-# Milliseconds and needs no docker, so it runs first, only when either file is staged.
+# Milliseconds and needs no docker, so it runs first, only when either file or the script is staged.
 if git diff --cached --name-only --diff-filter=ACMR \
-   | grep -qxE '\.env\.example|deploy/\.env\.prod\.example|scripts/check-env-coverage\.sh'; then
+   | grep -xE '\.env\.example|deploy/\.env\.prod\.example|scripts/check-env-coverage\.sh' >/dev/null; then
   step "env coverage" scripts/check-env-coverage.sh
 fi
 
 # Nothing Rust-related staged: skip the toolchain entirely.
 if ! git diff --cached --name-only --diff-filter=ACMR \
-     | grep -qE '\.rs$|Cargo\.(toml|lock)$|^templates/|^migrations/'; then
+     | grep -E '\.rs$|Cargo\.(toml|lock)$|^templates/|^migrations/' >/dev/null; then
   exit 0
 fi
 
