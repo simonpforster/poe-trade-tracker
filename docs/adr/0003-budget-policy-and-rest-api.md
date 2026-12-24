@@ -4,7 +4,7 @@
 
 **Part 1 (budget policy): Decided by the owner on 2026-12-22**: option C (rank by demand), with tiers from 15 minutes to 24 hours and the per-IP limits. The numbers (thresholds, per-IP limits, shares) are **Proposed**, to be tuned against real traffic.
 
-**Part 2 (REST API v1):** the endpoints are **Proposed**, a sketch to build from. That the API publishes an OpenAPI 3.1 spec generated from the code is **Decided** (owner requirement, 2026-12-22); the tools and rules used to do it are **Proposed**. poe-queue integration is **Decided** (owner, 2026-12-23): a static service token, delegated views and keepalives, no pins. See "poe-queue integration" under Part 1.
+**Part 2 (REST API v1):** built; the spec (`openapi.json`) is the contract. That the API publishes an OpenAPI 3.1 spec generated from the code is **Decided** (owner requirement, 2026-12-22); the tools and rules used to do it are **Proposed**. poe-queue integration is **Decided** (owner, 2026-12-23): a static service token, delegated views and keepalives, no pins. See "poe-queue integration" under Part 1.
 
 ## Context
 
@@ -83,72 +83,20 @@ poe-queue stops calling the trade site and reads prices from this service. Its u
   - The spec gains shared responses (304, 404, 405, 429) and headers (ETag, Cache-Control, Vary, Retry-After, Allow), the id pattern, and the maxima of `ids` (100), `limit` (100) and `spark` (48). A 429 promises no body: the service's own limit is problem JSON, but a CDN's may be anything.
   - The SQLite pool waits up to 30 s for a connection (it was 5 s, and host IO stalls failed whole scheduler slots with `PoolTimedOut`); sqlx still logs acquires over 2 s.
 
+- **Unknown ids and registration docs** (API 1.8.0). `POST /views` also answers `not_found`, the ids it does not track (each once, sorted, `[]` when none), so a client can register them again; `accepted` and `unknown` are unchanged. Documentation only, no behaviour change: the spec says a single `POST /searches` may wait up to the first-snapshot timeout (15 s) and then answer 201 `pending`; that it wakes a tracked dormant search while `POST /searches/batch` never does (approved: bulk pre-registration is not interest in the prices); and that the origin sends 429 only for registration, since reads are limited at the CDN edge.
+- **Breaking-change check** (built). CI job `api-compat` compares `openapi.json` with the base branch's using `oasdiff breaking --fail-on ERR` (pinned version and checksum in `ci.yml`), on pull requests only.
+
 ### Still open
 
 - The exact thresholds, shares and per-IP numbers above; they are starting points.
 
-## Part 2: REST API v1 (sketch)
+## Part 2: REST API v1
 
-JSON over HTTPS, `/api/v1`. A search's id is the hex of the first 16 bytes of its hash (32 characters); that is the only form. Realm and league are in the data, not the path, except where noted. Prices are returned in the requested `unit` (`base`, which is exalted on PoE2 and chaos on PoE1, or `divine`, from the rate frozen on each snapshot) and also as listed where it makes sense. **Seller names never appear.** Everything is public and read-only except registration. The OpenAPI document is generated from the code (next section).
+The contract is the generated spec, not this ADR: read [`openapi.json`](../../openapi.json) (committed, attached to each release) or `/api/v1/docs` on a running server. The original sketch of the endpoints (version 1.0.0, `/exports`, a 503 at capacity, `?at=`) is gone because it no longer matched what was built; "As built" above records where the build departed from it and why.
 
-```yaml
-openapi: 3.1.0
-info: { title: poe-trade-tracker, version: 1.0.0 }
-paths:
-  /api/v1/searches:
-    post:                       # register, idempotent. poe-queue
-      summary: Register a search from a link or a query object
-      requestBody:
-        content:
-          application/json:
-            schema:
-              oneOf:                          # exactly one; each branch has additionalProperties: false,
-                - required: [link]            # so a body with both link and query is rejected (400)
-                  additionalProperties: false
-                  properties: { link: { type: string } }
-                - required: [realm, league, query]
-                  additionalProperties: false
-                  properties:
-                    realm:  { enum: [poe1, poe2] }
-                    league: { type: string }
-                    query:  { type: object }
-      responses:
-        '201': { description: new search; body is Search }
-        '200': { description: already tracked (also at capacity, and not counted against limits); body is Search }
-        '400': { description: not a trade search, id not decodable, account filter in the query, or unknown league }
-        '429': { description: per-IP registration limit }
-        '503': { description: at capacity, new searches only }
-  /api/v1/searches/{id}:
-    get: { summary: A search, its state and its latest price }
-  /api/v1/searches/{id}/history:
-    get:                        # chart data
-      parameters:
-        - { name: from,       in: query, schema: { type: integer }, description: unix seconds, bucket aligned }
-        - { name: to,         in: query, schema: { type: integer } }
-        - { name: resolution, in: query, schema: { enum: [15m, 1h, 6h, 1d] }, description: archived leagues serve 1h, 6h and 1d; 15m is answered at 1h and the response says so }
-        - { name: unit,       in: query, schema: { enum: [base, divine] } }
-      responses:
-        '200':
-          description: points with median, low, high, listing total; gaps marked by outcome
-  /api/v1/searches/{id}/listings:
-    get: { summary: The listings of the latest snapshot, or ?at=, without sellers }
-  /api/v1/latest:
-    get:                        # batch latest + sparkline for a board or watch list
-      parameters:
-        - { name: ids,   in: query, schema: { type: string }, description: up to 100, comma separated }
-        - { name: spark, in: query, schema: { type: integer, maximum: 48 }, description: last N hourly buckets }
-        - { name: unit,  in: query, schema: { enum: [base, divine] } }
-  /api/v1/leagues:
-    get: { summary: Leagues of both realms with state (running, ended, archived) }
-  /api/v1/leagues/{realm}/{league}/searches:
-    get: { summary: Browse, sort=popular|recent, keyset paged on (sort key, id), public fields only }
-  /api/v1/exports:
-    get: { summary: Finished leagues and their Parquet download URLs on R2 }
-  /api/v1/status:
-    get: { summary: Budget use per share, queue depth, tier stretch factor, paused state (a ban or restriction) }
-```
+What stays decided: JSON over HTTPS under `/api/v1`; a search's id is the hex of the first 16 bytes of its hash (32 characters); realm and league are in the data, not the path, except where noted; prices come in the requested `unit` (`base`, exalted on PoE2 and chaos on PoE1, or `divine`, from the rate frozen on each snapshot); **seller names never appear**; everything is public and read-only except registration. The API is for the public site's users first; poe-queue is one client with a service token (ADR 0001, decision 0).
 
-Added for poe-queue (API 1.2.0): `POST /views` and a bearer `serviceToken` security scheme (see "poe-queue integration"); `POST /searches` takes an optional `client` with a token. `POST /searches/batch` (API 1.4.0, see "As built"). Not built: pins.
+Added for service tokens: `POST /views` and a bearer `serviceToken` security scheme (see "poe-queue integration"); `POST /searches` takes an optional `client` with a token; `POST /searches/batch` (API 1.4.0). Not built: pins.
 
 ### The published spec
 
