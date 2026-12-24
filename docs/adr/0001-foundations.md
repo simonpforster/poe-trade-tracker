@@ -6,7 +6,7 @@ The decisions 1 to 11 below were made by the project owner on 2026-12-22 and are
 
 ## Context
 
-poe-trade-tracker is a public service that records the listing prices of Path of Exile trade searches over time and serves them through a REST API and a chart-heavy web UI. It grows out of the sibling project poe-queue (`../poe-queue`), which prices queue entries from their trade link and keeps a small history (poe-queue ADRs 0011, 0012, 0015, 0016). That code works, but it is one app's side feature, limited to PoE2 and to the links of open queue entries.
+poe-trade-tracker is a public data site: it records the listing prices of Path of Exile trade searches over time for the players who watch them, and serves them through a REST API and a chart-heavy web UI. It grows out of the sibling project poe-queue (`../poe-queue`), which prices queue entries from their trade link and keeps a small history (poe-queue ADRs 0011, 0012, 0015, 0016). That code works, but it is one app's side feature, limited to PoE2 and to the links of open queue entries.
 
 Facts from poe-queue that shape this ADR (read from its ADRs, checked 2026-12-22):
 
@@ -15,6 +15,10 @@ Facts from poe-queue that shape this ADR (read from its ADRs, checked 2026-12-22
 - The trade endpoints are not in GGG's developer docs. Using them depends on tolerance, not permission (poe-queue ADR 0015).
 
 ## Decision
+
+### 0. Purpose: a public data site first (owner, 2026-12-24)
+
+The tracker serves the public. poe-queue is one API client among others, using a service token (ADR 0003); it is not a co-purpose. Features are not added or changed solely for poe-queue: a request from it is weighed by what it does for the public site. This answers the 2026-12-24 review's question whether the purpose had split. Sellers stay stored indefinitely and are never exposed (decision 6, reaffirmed the same day).
 
 ### 1. One gateway to the trade site
 

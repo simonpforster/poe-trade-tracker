@@ -1717,12 +1717,16 @@ async fn views_are_counted_per_delegated_key_and_unknown_ids_are_reported() {
                 {"id": id, "client": USER_A},
                 {"id": id, "client": USER_B, "kind": "view"},
                 {"id": missing, "client": USER_A},
+                {"id": missing, "client": USER_B},
                 {"id": id, "kind": "keepalive"},
             ]}),
         )
         .await;
     assert_eq!(reply.status, StatusCode::ACCEPTED);
-    assert_eq!(reply.json(), json!({"accepted": 3, "unknown": 1}));
+    assert_eq!(
+        reply.json(),
+        json!({"accepted": 3, "unknown": 2, "not_found": [missing]})
+    );
 
     let views = api.demand.views.lock().unwrap().clone();
     let name: Arc<str> = "queue".into();

@@ -4,7 +4,7 @@
 
 **Part 1 (budget policy): Decided by the owner on 2026-12-22**: option C (rank by demand), with tiers from 15 minutes to 24 hours and the per-IP limits. The numbers (thresholds, per-IP limits, shares) are **Proposed**, to be tuned against real traffic.
 
-**Part 2 (REST API v1):** the endpoints are **Proposed**, a sketch to build from. That the API publishes an OpenAPI 3.1 spec generated from the code is **Decided** (owner requirement, 2026-12-22); the tools and rules used to do it are **Proposed**. poe-queue integration is **Decided** (owner, 2026-12-23): a static service token, delegated views and keepalives, no pins. See "poe-queue integration" under Part 1.
+**Part 2 (REST API v1):** built; the spec (`openapi.json`) is the contract. That the API publishes an OpenAPI 3.1 spec generated from the code is **Decided** (owner requirement, 2026-12-22); the tools and rules used to do it are **Proposed**. poe-queue integration is **Decided** (owner, 2026-12-23): a static service token, delegated views and keepalives, no pins. See "poe-queue integration" under Part 1.
 
 ## Context
 
@@ -70,7 +70,7 @@ poe-queue stops calling the trade site and reads prices from this service. Its u
 
 - A `POST /searches` for a tracked **dormant** search wakes it, as decision 4 says (it is recorded like a view, so an anonymous caller stays under the per-client wake limit and the global cap; a service token is exempt from both). Before the service token work it didn't.
 - **Tier pull-forward.** The interval is stored when a snapshot is written, so new demand would wait out the old one (up to 24 h). The demand flush now also moves, for the searches whose count grew in that flush (a quiet flush does nothing), `next_due` to `min(next_due, last snapshot + the new tier's interval)` for active searches whose score earns a tier faster than 24 h, with the current stretch factor applied; it never moves a search later, and leaves a `next_due` that a retry backoff set (`retry_due`, migration 005) alone. One set-based `UPDATE` per chunk of 200 ids (`SqliteSearchRepository::pull_forward`), checked by a plan test; touches are chunked the same way, so a big batch never holds the write lock long.
-- **Not built:** `GET /api/v1/exports` and the "at capacity" 503 of decision 7 (the `503` and `/exports` in the sketch below are not in the API or the spec). Past the ceiling the scheduler only stretches every interval (decision 3); registration is never refused for capacity.
+- **Not built:** `GET /api/v1/exports` and the "at capacity" 503 of decision 7 (the original Part 2 sketch listed the `503` and `/exports`; neither is in the API or the spec). Past the ceiling the scheduler only stretches every interval (decision 3); registration is never refused for capacity.
 - `GET /api/v1/status` (API 1.1.0) serves the stretch factor as well as logging it, with: the sustained searches an hour, the interactive cap and its use in the last hour, the public share and the demand `sum(1/interval)` asked of it, the trade queue depth per lane, and whether the trade client is held off searches (a 429, a restriction or a block on the search policy; holds on listings or the league list don't count) and until when. The scheduler publishes its figures on each slot that prices a search and on each idle one, so they are as old as that slot (`observed_at`), and with the scheduler off `running` is false and the factor 1. The public share is absent until the limits are known (the scheduler paces at an assumed rate until then). Cached for 15 seconds without stale-while-revalidate, never a view. Searches by state are not served: no index covers `state`, so a count would scan the table.
 - **Batch registration** (API 1.4.0, owner-approved 2026-12-23). `POST /api/v1/searches/batch`, service token only (401 otherwise). Body `{"searches": [...]}`, at most 200 items, each a link or a query as for `POST /searches` but with no `client` (a batch is no user's view; one is an item problem). A malformed body (not JSON, no `searches` array) or more than 200 items is a 400 `invalid-body`; a body over 2 MiB a 413 problem+json `body-too-large`. The answer is 200 with `{"results": [{index, result: created|existing|invalid, id, state, problem}]}` in request order; fields are always present and null when empty (an invalid item has a null id and state, a valid one a null problem), and `problem` is the API's `Problem` as the single registration would answer it (same `type`, `status` 400, never echoing the request). A non-object item, one with both link and query, or one with `client` is invalid on its own. A new search is `pending`, `next_due = now`, so it sits behind anything already overdue; it never takes a snapshot and never touches the interactive lane. A dormant search is reported `existing` and **not woken**: waking stays with views, keepalives and single registrations. Idempotent by content: a duplicate inside the batch is `existing` with the same id. Exempt from the per-IP limits like any token registration. Storage: `SearchRepository::find_many` reads the known ones (no write for a repeat batch), `register_many` inserts the rest in transactions of 20, so the write lock is never held for a whole batch.
 - **Item details** (API 1.7.0, owner-approved 2026-12-23, so that poe-queue can tell a spirit gem from a skill gem). An item is `{name, type_line, base_type, rarity, icon, properties: [{name, values}]}`, every field always present (null when empty, `properties` `[]`). It is an allowlist: nothing else from the trade site's item (mods, note, ids, seller) is read, stored or served. `rarity` is the site's frame type as a lowercase word (`normal`, `magic`, `rare`, `unique`, `gem`, `currency`, `divination`, `quest`, `prophecy`, `relic` today); it is a plain string in the spec, an open set, and clients must tolerate values they don't know. `icon` is kept only for an https URL on `web.poecdn.com`, else null. Property `values` are display strings with the site's `{0}` placeholders filled in. Caps: strings 128 bytes (cut at a character boundary; text with a control character is dropped), 16 properties, 8 values each; **icons are capped at 512 bytes instead**, because the site's icon URLs run to 200 bytes or more and 128 would have nulled most of them. A bad item loses only its item fields, never the listing or its price. Where: `latest.cheapest_item` on `GET /searches/{id}` (and the register answer), from rank 1 of the latest snapshot, null without listings or for a snapshot from before items were kept; `item` on each entry of `GET /searches/{id}/listings`, null for such listings. **The batch `GET /latest` and browse omit `properties`**, and the spec says so with their own schemas rather than a prose caveat: `ItemSummary` (five keys) inside `LatestSummary`, which `LatestItem` and browse's `SearchSummary` use, while `Item` (six keys) is in `Latest` and `ListingEntry`. A test pins each DTO's keys, and a property test and the `trade_response` fuzz target check that nothing outside the allowlist passes through a hostile item. Browse and the batch `latest` now name their schemas `SearchSummary` and `LatestSummary` in the spec (the wire format of the existing fields is unchanged). The search page shows the cheapest item's icon and name when the snapshot has a cheapest price.
@@ -83,72 +83,20 @@ poe-queue stops calling the trade site and reads prices from this service. Its u
   - The spec gains shared responses (304, 404, 405, 429) and headers (ETag, Cache-Control, Vary, Retry-After, Allow), the id pattern, and the maxima of `ids` (100), `limit` (100) and `spark` (48). A 429 promises no body: the service's own limit is problem JSON, but a CDN's may be anything.
   - The SQLite pool waits up to 30 s for a connection (it was 5 s, and host IO stalls failed whole scheduler slots with `PoolTimedOut`); sqlx still logs acquires over 2 s.
 
+- **Unknown ids and documentation** (API 1.8.0). `POST /views` also answers `not_found`, the ids it does not track (each once, sorted, `[]` when none), so a client can register them again; `accepted` and `unknown` are unchanged. `not_found` is the only change in behaviour; the rest is documentation. The spec says a single `POST /searches` may wait up to the first-snapshot timeout (15 s) and then answer 201 `pending`; that it wakes a tracked dormant search while `POST /searches/batch` never does (approved: bulk pre-registration is not interest in the prices); and that the origin sends 429 only for registration, since reads are limited at the CDN edge.
+- **Breaking-change check** (built). CI job `api-compat` compares `openapi.json` with the base branch's using `oasdiff breaking --fail-on ERR` (pinned version and checksum in `ci.yml`), on pull requests only.
+
 ### Still open
 
 - The exact thresholds, shares and per-IP numbers above; they are starting points.
 
-## Part 2: REST API v1 (sketch)
+## Part 2: REST API v1
 
-JSON over HTTPS, `/api/v1`. A search's id is the hex of the first 16 bytes of its hash (32 characters); that is the only form. Realm and league are in the data, not the path, except where noted. Prices are returned in the requested `unit` (`base`, which is exalted on PoE2 and chaos on PoE1, or `divine`, from the rate frozen on each snapshot) and also as listed where it makes sense. **Seller names never appear.** Everything is public and read-only except registration. The OpenAPI document is generated from the code (next section).
+The contract is the generated spec, not this ADR: read [`openapi.json`](../../openapi.json) (committed, attached to each release) or `/api/v1/docs` on a running server. The original sketch of the endpoints (version 1.0.0, `/exports`, a 503 at capacity, `?at=`) is gone because it no longer matched what was built; "As built" above records where the build departed from it and why.
 
-```yaml
-openapi: 3.1.0
-info: { title: poe-trade-tracker, version: 1.0.0 }
-paths:
-  /api/v1/searches:
-    post:                       # register, idempotent. poe-queue
-      summary: Register a search from a link or a query object
-      requestBody:
-        content:
-          application/json:
-            schema:
-              oneOf:                          # exactly one; each branch has additionalProperties: false,
-                - required: [link]            # so a body with both link and query is rejected (400)
-                  additionalProperties: false
-                  properties: { link: { type: string } }
-                - required: [realm, league, query]
-                  additionalProperties: false
-                  properties:
-                    realm:  { enum: [poe1, poe2] }
-                    league: { type: string }
-                    query:  { type: object }
-      responses:
-        '201': { description: new search; body is Search }
-        '200': { description: already tracked (also at capacity, and not counted against limits); body is Search }
-        '400': { description: not a trade search, id not decodable, account filter in the query, or unknown league }
-        '429': { description: per-IP registration limit }
-        '503': { description: at capacity, new searches only }
-  /api/v1/searches/{id}:
-    get: { summary: A search, its state and its latest price }
-  /api/v1/searches/{id}/history:
-    get:                        # chart data
-      parameters:
-        - { name: from,       in: query, schema: { type: integer }, description: unix seconds, bucket aligned }
-        - { name: to,         in: query, schema: { type: integer } }
-        - { name: resolution, in: query, schema: { enum: [15m, 1h, 6h, 1d] }, description: archived leagues serve 1h, 6h and 1d; 15m is answered at 1h and the response says so }
-        - { name: unit,       in: query, schema: { enum: [base, divine] } }
-      responses:
-        '200':
-          description: points with median, low, high, listing total; gaps marked by outcome
-  /api/v1/searches/{id}/listings:
-    get: { summary: The listings of the latest snapshot, or ?at=, without sellers }
-  /api/v1/latest:
-    get:                        # batch latest + sparkline for a board or watch list
-      parameters:
-        - { name: ids,   in: query, schema: { type: string }, description: up to 100, comma separated }
-        - { name: spark, in: query, schema: { type: integer, maximum: 48 }, description: last N hourly buckets }
-        - { name: unit,  in: query, schema: { enum: [base, divine] } }
-  /api/v1/leagues:
-    get: { summary: Leagues of both realms with state (running, ended, archived) }
-  /api/v1/leagues/{realm}/{league}/searches:
-    get: { summary: Browse, sort=popular|recent, keyset paged on (sort key, id), public fields only }
-  /api/v1/exports:
-    get: { summary: Finished leagues and their Parquet download URLs on R2 }
-  /api/v1/status:
-    get: { summary: Budget use per share, queue depth, tier stretch factor, paused state (a ban or restriction) }
-```
+What stays decided: JSON over HTTPS under `/api/v1`; a search's id is the hex of the first 16 bytes of its hash (32 characters); realm and league are in the data, not the path, except where noted; prices come in the requested `unit` (`base`, exalted on PoE2 and chaos on PoE1, or `divine`, from the rate frozen on each snapshot); **seller names never appear**; everything is public and read-only except registration. The API is for the public site's users first; poe-queue is one client with a service token (ADR 0001, decision 0).
 
-Added for poe-queue (API 1.2.0): `POST /views` and a bearer `serviceToken` security scheme (see "poe-queue integration"); `POST /searches` takes an optional `client` with a token. `POST /searches/batch` (API 1.4.0, see "As built"). Not built: pins.
+Added for service tokens: `POST /views` and a bearer `serviceToken` security scheme (see "poe-queue integration"); `POST /searches` takes an optional `client` with a token; `POST /searches/batch` (API 1.4.0). Not built: pins.
 
 ### The published spec
 

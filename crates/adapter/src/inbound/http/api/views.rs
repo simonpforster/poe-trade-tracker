@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use poe_trade_tracker_application::port::demand::ClientKey;
 
 use super::ApiState;
-use super::dto::{ViewItem, ViewKind, ViewsAccepted, ViewsRequest};
+use super::dto::{ViewItem, ViewKind, ViewsAccepted, ViewsRequest, hex};
 use super::error::{ApiError, Kind, Problem, json_position};
 use super::extract::parse_id;
 use super::service::Service;
@@ -25,6 +25,8 @@ pub const MAX_VIEWS: usize = 500;
 /// search's dormancy clock and wakes a dormant search, and adds nothing to its demand score.
 /// Neither is limited per user or per hour. The effects are written in the next batch flush,
 /// not before the answer. A bad item refuses the whole batch.
+///
+/// `not_found` names the ids that are not tracked, once each, so a client can register them.
 #[utoipa::path(
     post,
     path = "/api/v1/views",
@@ -80,7 +82,15 @@ pub async fn report(
     }
     Ok((
         StatusCode::ACCEPTED,
-        Json(ViewsAccepted { accepted, unknown }),
+        Json(ViewsAccepted {
+            accepted,
+            unknown,
+            not_found: distinct
+                .iter()
+                .filter(|search| !known.contains_key(*search))
+                .map(|search| hex(search))
+                .collect(),
+        }),
     )
         .into_response())
 }
