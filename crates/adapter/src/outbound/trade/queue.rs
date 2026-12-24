@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use poe_trade_tracker_application::port::budget::TradeBudget;
 use poe_trade_tracker_application::port::items::TradeItems;
 use poe_trade_tracker_application::port::league_source::TradeLeagues;
-use poe_trade_tracker_application::port::status::{TradeState, TradeStatus};
+use poe_trade_tracker_application::port::status::{BreakerState, TradeState, TradeStatus};
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority, TradeSearch,
 };
@@ -69,6 +69,14 @@ pub trait Upstream: Send + Sync + 'static {
         Err(TradeError::Unavailable(
             "item names aren't supported".into(),
         ))
+    }
+    /// The circuit breaker's state, for the status.
+    fn breaker_state(&self) -> BreakerState {
+        BreakerState::default()
+    }
+    /// How much longer the breaker refuses everything, when it does.
+    fn circuit_open(&self) -> Option<Duration> {
+        None
     }
     /// The fullest rate-limit window, for logs.
     fn limit_state(&self) -> Option<LimitState>;
@@ -234,6 +242,11 @@ impl<U: Upstream> QueuedTradeSearch<U> {
             let mut state = shared.state();
             if state.stopped {
                 return stopped();
+            }
+            if let Some(wait) = shared.upstream.circuit_open() {
+                return Err(TradeError::CircuitOpen {
+                    retry_after_secs: wait.as_secs() + u64::from(wait.subsec_nanos() > 0),
+                });
             }
             let (tx, rx) = oneshot::channel();
             // Background requests leave a quarter of the queue to people.
@@ -540,7 +553,8 @@ impl<U: Upstream> TradeStatus for QueuedTradeSearch<U> {
                 .map(|until| until.saturating_duration_since(Instant::now()));
             (in_lane(Lane::Interactive), in_lane(Lane::Background), held)
         };
-        let paused_for = [held, self.shared.upstream.paused_for()]
+        let breaker = self.shared.upstream.breaker_state();
+        let paused_for = [held, self.shared.upstream.paused_for(), breaker.retry_in]
             .into_iter()
             .flatten()
             .filter(|left| !left.is_zero())
@@ -550,6 +564,7 @@ impl<U: Upstream> TradeStatus for QueuedTradeSearch<U> {
             queued_interactive,
             queued_background,
             paused_for,
+            breaker,
         }
     }
 }

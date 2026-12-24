@@ -137,6 +137,11 @@ pub enum Step {
     Held(SearchId),
     /// Another call was pricing the search; it was left as it was.
     Busy(SearchId),
+    /// The trade site's breaker is open: nothing was sent and the search keeps its place.
+    /// The loop waits `pause` for the breaker to reopen.
+    BreakerOpen {
+        pause: Duration,
+    },
     /// A storage failure; nothing was priced.
     Failed,
 }
@@ -146,7 +151,7 @@ impl Step {
     #[must_use]
     pub fn pause(&self) -> Duration {
         match self {
-            Self::Retry { pause: Some(p), .. } => *p,
+            Self::Retry { pause: Some(p), .. } | Self::BreakerOpen { pause: p } => *p,
             _ => Duration::ZERO,
         }
     }
@@ -335,10 +340,13 @@ impl Scheduler {
             stretched_interval_s(Tier::for_score(search.demand_score), slot.stretch);
         let id = search.id;
         let priced = self.pricing.price(&search, TradePriority::Background).await;
-        // Held and busy searches never reached the site: no send, nothing to publish.
+        // Held, busy and breaker-refused searches never reached the site: no send, nothing to
+        // publish.
         if !matches!(
             priced,
-            Err(PricingError::TooSoon { .. } | PricingError::InFlight)
+            Err(PricingError::TooSoon { .. }
+                | PricingError::InFlight
+                | PricingError::Trade(TradeError::CircuitOpen { .. }))
         ) {
             self.publish(slot, overdue_s, true);
         }
@@ -368,6 +376,16 @@ impl Scheduler {
             Err(PricingError::Repo(error)) => {
                 tracing::error!(search = id.0, %error, "a snapshot couldn't be stored");
                 self.retry_later(id, &error.to_string(), None).await
+            }
+            Err(PricingError::Trade(TradeError::CircuitOpen { retry_after_secs })) => {
+                // Not a send and not this search's failure: it never left the process.
+                let pause = Duration::from_secs(retry_after_secs.max(1));
+                tracing::debug!(
+                    search = id.0,
+                    ?pause,
+                    "trade breaker open; holding the schedule"
+                );
+                Ok(Step::BreakerOpen { pause })
             }
             Err(PricingError::Trade(error)) => {
                 let limited = match error {

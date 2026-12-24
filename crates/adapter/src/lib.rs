@@ -148,7 +148,8 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
             config.trade.contact.as_deref(),
             config.trade.min_interval,
             config.trade.rate_margin_percent,
-        )?,
+        )?
+        .with_breaker(config.trade.breaker),
         config.trade.queue_size,
     ));
     // Four missed refreshes in a row and the rates are treated as unknown.

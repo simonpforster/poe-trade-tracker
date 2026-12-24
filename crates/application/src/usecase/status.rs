@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::port::clock::Clock;
-use crate::port::status::{TradeState, TradeStatus};
+use crate::port::status::{BreakerPhase, TradeState, TradeStatus};
 use crate::usecase::scheduler::HEADROOM_SHARE;
 
 /// What the scheduler saw on its latest slot that priced a search.
@@ -146,6 +146,8 @@ pub struct Status {
     pub trade: TradeState,
     /// Unix seconds the client holds off the site until.
     pub paused_until: Option<i64>,
+    /// Unix seconds an open breaker stays open until.
+    pub breaker_open_until: Option<i64>,
 }
 
 impl Status {
@@ -156,7 +158,10 @@ impl Status {
     #[must_use]
     pub fn interactive_room(&self, now: i64) -> Option<u32> {
         // A client held off the site has no room: registrations would wait on its queue.
-        if self.paused_until.is_some() || !self.scheduler.has_slack(now) {
+        if self.paused_until.is_some()
+            || self.trade.breaker.phase != BreakerPhase::Closed
+            || !self.scheduler.has_slack(now)
+        {
             return None;
         }
         // The count of the scheduler's sends lives in memory: before a whole hour has been
@@ -221,6 +226,10 @@ impl ReadStatus for StatusService {
             },
             trade,
             paused_until,
+            breaker_open_until: trade
+                .breaker
+                .retry_in
+                .map(|d| self.clock.now().saturating_add(ceil_secs(d))),
         }
     }
 }
@@ -309,6 +318,7 @@ mod tests {
                 ..TradeState::default()
             },
             paused_until: None,
+            breaker_open_until: None,
         }
     }
 
@@ -357,6 +367,15 @@ mod tests {
         let slack = state(true, Some(observed(1.0, 0, 1_000)));
         let mut status = status_of(slack, Some(90.0));
         status.paused_until = Some(1_300);
+        assert_eq!(status.interactive_room(1_000), None);
+    }
+
+    #[test]
+    fn a_client_with_a_tripped_breaker_has_no_room() {
+        let slack = state(true, Some(observed(1.0, 0, 1_000)));
+        let mut status = status_of(slack, Some(90.0));
+        assert!(status.interactive_room(1_000).is_some());
+        status.trade.breaker.phase = BreakerPhase::HalfOpen;
         assert_eq!(status.interactive_room(1_000), None);
     }
 

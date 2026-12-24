@@ -234,9 +234,12 @@ pub async fn register_search(
                 }
             }
             Ok(Err(error)) => {
-                // Only a full queue is known never to have reached the site: a rate limit may
-                // be a 429 it saw, and a timeout below may still be sent later.
-                if matches!(error, PricingError::Trade(TradeError::QueueFull)) {
+                // Only a full queue or an open breaker is known never to have reached the site:
+                // a rate limit may be a 429 it saw, and a timeout below may still be sent later.
+                if matches!(
+                    error,
+                    PricingError::Trade(TradeError::QueueFull | TradeError::CircuitOpen { .. })
+                ) {
                     state.limits.refund_interactive(now);
                 }
                 tracing::warn!(%error, "first snapshot failed; the search stays pending");

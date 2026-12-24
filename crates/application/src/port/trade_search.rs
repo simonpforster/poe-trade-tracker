@@ -58,6 +58,10 @@ pub enum TradeError {
     /// Too many requests are already waiting for the trade site.
     #[error("too many trade requests are waiting")]
     QueueFull,
+    /// The breaker is open: the site kept failing, so nothing is sent for a while. The
+    /// request never reached the network.
+    #[error("trade site circuit open for {retry_after_secs}s")]
+    CircuitOpen { retry_after_secs: u64 },
     #[error("trade site unavailable: {0}")]
     Unavailable(String),
     #[error("unexpected response from trade site: {0}")]

@@ -4,17 +4,20 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 
+use poe_trade_tracker_application::port::status::BreakerPhase as BreakerPort;
 use poe_trade_tracker_application::usecase::status::Status as Figures;
 
 use super::ApiState;
 use super::cache::{self, Cache};
 use super::dto::{
-    BudgetStatus, InteractiveBudget, QueueStatus, ScheduledBudget, SchedulerStatus, Status,
+    BreakerPhase, BreakerStatus, BudgetStatus, InteractiveBudget, QueueStatus, ScheduledBudget,
+    SchedulerStatus, Status,
 };
 use super::error::{ApiError, Problem};
 use super::limits::InteractiveUse;
 
-/// Budget use, trade queue depth, the tier stretch factor and whether the trade client is held back.
+/// Budget use, trade queue depth, the tier stretch factor, whether the trade client is held back
+/// and the state of its circuit breaker.
 ///
 /// Not a view of anything: it never feeds demand.
 #[utoipa::path(
@@ -68,5 +71,14 @@ fn view(figures: &Figures, interactive: InteractiveUse, now: i64) -> Status {
         },
         paused: figures.paused_until.is_some(),
         paused_until: figures.paused_until,
+        breaker: BreakerStatus {
+            state: match figures.trade.breaker.phase {
+                BreakerPort::Closed => BreakerPhase::Closed,
+                BreakerPort::Open => BreakerPhase::Open,
+                BreakerPort::HalfOpen => BreakerPhase::HalfOpen,
+            },
+            consecutive_failures: figures.trade.breaker.consecutive_failures,
+            open_until: figures.breaker_open_until,
+        },
     }
 }

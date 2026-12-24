@@ -19,6 +19,7 @@ use reqwest::StatusCode;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
+use poe_trade_tracker_application::port::status::BreakerState;
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority, TradeSearch,
 };
@@ -26,6 +27,7 @@ use poe_trade_tracker_domain::items::ItemList;
 use poe_trade_tracker_domain::realm::Realm;
 use poe_trade_tracker_domain::search::Search;
 
+mod breaker;
 mod codec;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
@@ -34,6 +36,8 @@ mod limits;
 mod listings;
 mod queue;
 
+pub use breaker::BreakerConfig;
+use breaker::{Admit, Breaker, Transition};
 use codec::{encode_component, fetch_path, items_path, leagues_path, search_body, search_path};
 use limits::{DEFAULT_RETRY, RateLimiter};
 use listings::{FetchResult, LeaguesResult, SearchResult};
@@ -82,6 +86,7 @@ pub struct PoeTradeClient {
     last_request: Mutex<Option<Instant>>,
     limiter: std::sync::Mutex<RateLimiter>,
     retry_backoffs: [Duration; 2],
+    breaker: std::sync::Mutex<Breaker>,
 }
 
 impl PoeTradeClient {
@@ -114,7 +119,52 @@ impl PoeTradeClient {
             last_request: Mutex::new(None),
             limiter: std::sync::Mutex::new(RateLimiter::new(rate_margin_percent)),
             retry_backoffs: RETRY_BACKOFFS,
+            breaker: std::sync::Mutex::new(Breaker::new(BreakerConfig::default())),
         })
+    }
+
+    /// Wait these long before sending a failed request again (jitter is added).
+    #[must_use]
+    pub fn with_retry_backoffs(mut self, backoffs: [Duration; 2]) -> Self {
+        self.retry_backoffs = backoffs;
+        self
+    }
+
+    /// Replace the breaker's settings (it starts closed).
+    #[must_use]
+    pub fn with_breaker(mut self, config: BreakerConfig) -> Self {
+        self.breaker = std::sync::Mutex::new(Breaker::new(config));
+        self
+    }
+
+    fn breaker(&self) -> std::sync::MutexGuard<'_, Breaker> {
+        self.breaker.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The error for a request the open breaker refuses, which never reaches the network.
+    fn circuit_open(wait: Duration) -> TradeError {
+        TradeError::CircuitOpen {
+            retry_after_secs: wait.as_secs() + u64::from(wait.subsec_nanos() > 0),
+        }
+    }
+
+    /// The site failed or refused a request: count it, and say so when the breaker opens.
+    fn site_failed(&self, hint: Option<Duration>) {
+        let transition = self.breaker().failure(Instant::now(), hint);
+        if let Some(Transition::Opened { cooldown, failures }) = transition {
+            tracing::warn!(
+                failures,
+                cooldown_secs = cooldown.as_secs(),
+                "trade circuit breaker opened: sending nothing until the cool-down is over"
+            );
+        }
+    }
+
+    /// The site answered, even if it rejected our query.
+    fn site_answered(&self) {
+        if self.breaker().success() == Some(Transition::Closed) {
+            tracing::info!("trade circuit breaker closed: the site answered the probe");
+        }
     }
 
     fn limiter(&self) -> std::sync::MutexGuard<'_, RateLimiter> {
@@ -168,6 +218,9 @@ impl PoeTradeClient {
         request: reqwest::RequestBuilder,
         max_wait: Duration,
     ) -> Result<reqwest::Response, TradeError> {
+        if let Some(wait) = self.breaker().refusing_for(Instant::now()) {
+            return Err(Self::circuit_open(wait));
+        }
         let refused = |wait: Duration| TradeError::RateLimited {
             retry_after_secs: wait.as_secs().max(1),
         };
@@ -193,10 +246,17 @@ impl PoeTradeClient {
             *last = Some(sent_at);
             sent_at
         };
-        let response = request
-            .send()
-            .await
-            .map_err(|e| TradeError::Unavailable(e.to_string()))?;
+        // The breaker may have opened while this request waited for its turn.
+        if let Admit::Refused { retry_after } = self.breaker().admit(Instant::now()) {
+            return Err(Self::circuit_open(retry_after));
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(e) => {
+                self.site_failed(None);
+                return Err(TradeError::Unavailable(e.to_string()));
+            }
+        };
         let too_many = response.status() == StatusCode::TOO_MANY_REQUESTS;
         let pause = self.limiter().observe(
             endpoint,
@@ -213,7 +273,9 @@ impl PoeTradeClient {
             );
         }
         if too_many {
-            return Err(refused(pause.unwrap_or(DEFAULT_RETRY)));
+            let wait = pause.unwrap_or(DEFAULT_RETRY);
+            self.site_failed(Some(wait));
+            return Err(refused(wait));
         }
         // A block (the IP, the User-Agent) pauses the whole policy for long,
         // and is reported as a wait too long for the queue to hold and send
@@ -225,15 +287,18 @@ impl PoeTradeClient {
             tracing::warn!(status = %response.status(), ?endpoint, "trade site blocked a request; pausing");
             self.limiter()
                 .pause(endpoint, Instant::now(), BLOCKED_PAUSE);
+            self.site_failed(Some(BLOCKED_PAUSE));
             return Err(refused(BLOCKED_PAUSE));
         }
         if response.status().is_server_error() {
+            self.site_failed(None);
             return Err(TradeError::Unavailable(format!(
                 "{} returned {}",
                 response.url(),
                 response.status()
             )));
         }
+        self.site_answered();
         Ok(response)
     }
 
@@ -327,6 +392,14 @@ impl Upstream for PoeTradeClient {
             .into_iter()
             .filter_map(|realm| limiter.sustained_per_hour(Endpoint::Search(realm)))
             .min_by(f64::total_cmp)
+    }
+
+    fn breaker_state(&self) -> BreakerState {
+        self.breaker().state(Instant::now())
+    }
+
+    fn circuit_open(&self) -> Option<Duration> {
+        self.breaker().refusing_for(Instant::now())
     }
 
     fn limit_state(&self) -> Option<limits::LimitState> {

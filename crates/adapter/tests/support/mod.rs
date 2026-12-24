@@ -40,6 +40,10 @@ struct State {
     /// The bodies of the searches.
     searches: Vec<Value>,
     over_limit: usize,
+    /// Every request that reached the site, answered or not.
+    arrived: usize,
+    /// Answer every request with this status, as a site that is down.
+    failing: Option<StatusCode>,
 }
 
 pub struct StubSite {
@@ -85,6 +89,16 @@ impl StubSite {
         self.state.lock().unwrap().over_limit
     }
 
+    /// Requests that reached the site, whatever it answered.
+    pub fn arrived(&self) -> usize {
+        self.state.lock().unwrap().arrived
+    }
+
+    /// Answer everything with `status` from now on, or with the normal answers again.
+    pub fn fail_with(&self, status: Option<StatusCode>) {
+        self.state.lock().unwrap().failing = status;
+    }
+
     pub fn served(&self) -> Vec<(String, String)> {
         self.state.lock().unwrap().served.clone()
     }
@@ -104,6 +118,13 @@ async fn handle(state: &Mutex<State>, policies: &Policies, req: Request) -> Resp
     let Some((realm, kind, rest)) = route(&path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    {
+        let mut state = state.lock().unwrap();
+        state.arrived += 1;
+        if let Some(status) = state.failing {
+            return status.into_response();
+        }
+    }
     let policy = match (realm, kind) {
         (_, "data") => &policies.data,
         (1, "search") => &policies.search_poe1,

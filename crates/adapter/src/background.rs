@@ -167,7 +167,9 @@ pub async fn run_item_types_sync(
                 let mut backoff = ITEMS_RETRY_FIRST
                     .saturating_mul(1_u32 << (failures - 1).min(16))
                     .min(ITEMS_RETRY_MAX);
-                if let TradeError::RateLimited { retry_after_secs } = error {
+                if let TradeError::RateLimited { retry_after_secs }
+                | TradeError::CircuitOpen { retry_after_secs } = error
+                {
                     backoff = backoff.max(Duration::from_secs(retry_after_secs));
                 }
                 let retry_in_s = backoff.as_secs();

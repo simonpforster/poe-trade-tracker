@@ -5,7 +5,15 @@ mod support;
 
 use poe_trade_tracker_adapter::config::AppConfig;
 use poe_trade_tracker_adapter::{App, build_app, connect_database};
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use poe_trade_tracker_adapter::outbound::trade::{
+    BreakerConfig, PoeTradeClient, QueuedTradeSearch,
+};
 use poe_trade_tracker_application::port::items::TradeItems;
+use poe_trade_tracker_application::port::league_source::TradeLeagues;
+use poe_trade_tracker_application::port::status::{BreakerPhase, TradeStatus};
 use poe_trade_tracker_application::port::trade_search::{TradeError, TradePriority, TradeSearch};
 use poe_trade_tracker_domain::league::League;
 use poe_trade_tracker_domain::realm::Realm;
@@ -212,4 +220,95 @@ async fn a_429_on_item_types_is_kept_to_its_own_key_and_does_not_hold_searches()
         started.elapsed()
     );
     assert_eq!(site.over_limit(), 1);
+}
+
+/// A queue in front of `site` whose breaker opens after three failures in a row.
+fn queue_with_breaker(site: &StubSite) -> QueuedTradeSearch {
+    let ms = Duration::from_millis;
+    let client = PoeTradeClient::new(&site.url, None, Duration::ZERO, 10)
+        .unwrap()
+        .with_retry_backoffs([ms(5), ms(5)])
+        .with_breaker(BreakerConfig {
+            failures: 3,
+            cooldown: ms(300),
+            max_cooldown: ms(600),
+        });
+    QueuedTradeSearch::new(client, 10)
+}
+
+fn is_open(result: &Result<impl std::fmt::Debug, TradeError>) -> bool {
+    matches!(result, Err(TradeError::CircuitOpen { .. }))
+}
+
+#[tokio::test]
+async fn a_failing_site_opens_the_breaker_and_nothing_is_sent_until_a_probe_recovers() {
+    let site = StubSite::start(shared()).await;
+    let trade = queue_with_breaker(&site);
+    let search = Search::from_link(POE2_LINK).unwrap();
+    site.fail_with(Some(StatusCode::SERVICE_UNAVAILABLE));
+
+    // One search is tried three times, and the third failure opens the breaker.
+    let failed = trade.listings(&search, TradePriority::Background).await;
+    assert!(
+        matches!(failed, Err(TradeError::Unavailable(_))),
+        "{failed:?}"
+    );
+    assert_eq!(site.arrived(), 3);
+    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Open);
+
+    // Every caller is refused at once, in either lane and for the other requests too.
+    for priority in [TradePriority::Background, TradePriority::Interactive] {
+        assert!(is_open(&trade.listings(&search, priority).await));
+    }
+    assert!(is_open(&trade.items(Realm::Poe2).await));
+    assert!(is_open(&trade.leagues(Realm::Poe1).await));
+    assert_eq!(
+        site.arrived(),
+        3,
+        "nothing reached the site while it was open"
+    );
+
+    // After the cool-down one probe goes out. It fails, so the breaker opens again.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::HalfOpen);
+    let probe = trade.listings(&search, TradePriority::Background).await;
+    assert!(is_open(&probe), "its retry was refused: {probe:?}");
+    assert_eq!(site.arrived(), 4, "exactly one probe");
+    assert!(is_open(
+        &trade.listings(&search, TradePriority::Background).await
+    ));
+    assert_eq!(site.arrived(), 4);
+
+    // The site is back: the next probe closes the breaker and searches flow again.
+    site.fail_with(None);
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let found = trade
+        .listings(&search, TradePriority::Background)
+        .await
+        .unwrap();
+    assert_eq!(found.total, 345);
+    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Closed);
+    trade
+        .listings(&search, TradePriority::Background)
+        .await
+        .unwrap();
+    trade.shutdown();
+}
+
+#[tokio::test]
+async fn a_search_the_site_rejects_does_not_count_against_the_breaker() {
+    let site = StubSite::start(shared()).await;
+    let trade = queue_with_breaker(&site);
+    site.fail_with(Some(StatusCode::BAD_REQUEST));
+    let search = Search::from_link(POE2_LINK).unwrap();
+    for _ in 0..5 {
+        let expired = trade.listings(&search, TradePriority::Background).await;
+        assert!(
+            matches!(expired, Err(TradeError::SearchExpired)),
+            "{expired:?}"
+        );
+    }
+    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Closed);
+    assert_eq!(trade.trade_status().breaker.consecutive_failures, 0);
+    trade.shutdown();
 }

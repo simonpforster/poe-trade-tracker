@@ -580,11 +580,36 @@ pub struct Status {
     /// Requests waiting for the trade site (or running), per lane.
     pub queue: QueueStatus,
     /// The trade client is holding off searches: a rate limit, a restriction or a block on the
-    /// search policy. Holds on other trade endpoints (listings, league list) don't count.
+    /// search policy, or its circuit breaker is open. Holds on other trade endpoints (listings,
+    /// league list) don't count.
     pub paused: bool,
     /// Unix seconds the hold ends. Always present: null when not `paused`.
     #[schema(required = true, nullable = true)]
     pub paused_until: Option<i64>,
+    pub breaker: BreakerStatus,
+}
+
+/// The circuit breaker in front of the trade site: after repeated failures or refusals it stops
+/// sending for a cool-down that grows while the site keeps failing, then lets one request through.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BreakerStatus {
+    pub state: BreakerPhase,
+    /// Failures in a row counted since the last success.
+    pub consecutive_failures: u32,
+    /// Unix seconds an open breaker lets a request through again. Always present: null unless `open`.
+    #[schema(required = true, nullable = true)]
+    pub open_until: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakerPhase {
+    /// Requests go out.
+    Closed,
+    /// Nothing is sent until `open_until`. While it is open, `paused` is true.
+    Open,
+    /// The cool-down is over; the next request is the one that tests the site.
+    HalfOpen,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
