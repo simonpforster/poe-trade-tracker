@@ -1,16 +1,28 @@
-//! A circuit breaker for the trade site as a whole. The limiter keeps each rate-limit policy
-//! apart; this protects the site from a client that keeps failing across all of them, since
-//! GGG restricts applications that send many invalid requests.
+//! A circuit breaker: a state machine that stops a client from sending to a dependency that keeps
+//! failing. It holds no lock and no clock; the caller passes `now` (a [`tokio::time::Instant`], so
+//! tests can use paused time) and wraps the breaker in whatever synchronisation it needs.
 //!
-//! Closed counts consecutive failures; at the threshold it opens and refuses everything
-//! without touching the network for a cool-down. After it, one probe goes through: a success
-//! closes the breaker, a failure opens it again with a longer cool-down.
+//! # States
+//!
+//! - **Closed**: requests go out. Consecutive failures are counted and any success resets the
+//!   count. At [`BreakerConfig::failures`] in a row the breaker opens.
+//! - **Open**: every request is refused without touching the dependency. The cool-down starts at
+//!   [`BreakerConfig::cooldown`] and doubles on each open in a row, up to
+//!   [`BreakerConfig::max_cooldown`]. A `hint` passed to [`Breaker::failure`] (a `Retry-After`
+//!   from the dependency) wins when it is longer, even past the cap.
+//! - **Half-open**: once the cool-down is over, exactly one logical call (a "probe") is admitted;
+//!   the others are refused. The probe ends in one of two ways:
+//!   [`Breaker::success`] closes the breaker and resets the growth, while [`Breaker::failure`]
+//!   opens it again with the next, longer cool-down. [`Breaker::release_probe`] ends it without a
+//!   verdict (its answer isn't complete yet, or told nothing about the dependency), so the next
+//!   caller may probe. A probe that never reports at all is replaced after a minute.
+//!
+//! A late answer for a request sent before the breaker opened changes nothing: only the probe
+//! closes or reopens it.
 
 use std::time::Duration;
 
 use tokio::time::Instant;
-
-use poe_trade_tracker_application::port::status::{BreakerPhase, BreakerState};
 
 /// How long a refused caller is told to wait while the probe is in flight.
 const PROBE_WAIT: Duration = Duration::from_secs(5);
@@ -36,8 +48,30 @@ impl Default for BreakerConfig {
     }
 }
 
+/// Where the breaker is, as a caller sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Phase {
+    /// Requests go out.
+    #[default]
+    Closed,
+    /// Nothing is sent until the cool-down ends.
+    Open,
+    /// The cool-down is over: one request tests the dependency.
+    HalfOpen,
+}
+
+/// A snapshot for status reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct State {
+    pub phase: Phase,
+    /// Failures in a row that the breaker has counted.
+    pub consecutive_failures: u32,
+    /// How much longer it stays open; only when `Open`.
+    pub retry_in: Option<Duration>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
+enum Stage {
     Closed,
     Open { until: Instant },
     HalfOpen { probe_since: Option<Instant> },
@@ -47,7 +81,7 @@ enum Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admit {
     Go,
-    /// The one request that tests whether the site is back.
+    /// The one request that tests whether the dependency is back.
     Probe,
     Refused {
         retry_after: Duration,
@@ -64,7 +98,7 @@ pub enum Transition {
 #[derive(Debug)]
 pub struct Breaker {
     config: BreakerConfig,
-    phase: Phase,
+    stage: Stage,
     consecutive: u32,
     /// Opens since the last close, for the cool-down's growth.
     opens: u32,
@@ -78,7 +112,7 @@ impl Breaker {
                 failures: config.failures.max(1),
                 ..config
             },
-            phase: Phase::Closed,
+            stage: Stage::Closed,
             consecutive: 0,
             opens: 0,
         }
@@ -87,13 +121,13 @@ impl Breaker {
     /// How long a request is refused for right now, without claiming anything.
     #[must_use]
     pub fn refusing_for(&self, now: Instant) -> Option<Duration> {
-        match self.phase {
-            Phase::Closed => None,
-            Phase::Open { until } => {
+        match self.stage {
+            Stage::Closed => None,
+            Stage::Open { until } => {
                 let left = until.saturating_duration_since(now);
                 (!left.is_zero()).then_some(left)
             }
-            Phase::HalfOpen { probe_since } => {
+            Stage::HalfOpen { probe_since } => {
                 probe_since.filter(|at| now.duration_since(*at) < STALE_PROBE)?;
                 Some(PROBE_WAIT)
             }
@@ -102,69 +136,69 @@ impl Breaker {
 
     /// Ask to send a request. A `Probe` must be followed by `success` or `failure`.
     pub fn admit(&mut self, now: Instant) -> Admit {
-        if let Phase::Open { until } = self.phase {
+        if let Stage::Open { until } = self.stage {
             if now < until {
                 return Admit::Refused {
                     retry_after: until.duration_since(now),
                 };
             }
-            self.phase = Phase::HalfOpen { probe_since: None };
+            self.stage = Stage::HalfOpen { probe_since: None };
         }
-        match self.phase {
-            Phase::Closed => Admit::Go,
-            Phase::HalfOpen { .. } => {
+        match self.stage {
+            Stage::Closed => Admit::Go,
+            Stage::HalfOpen { .. } => {
                 if let Some(retry_after) = self.refusing_for(now) {
                     return Admit::Refused { retry_after };
                 }
-                self.phase = Phase::HalfOpen {
+                self.stage = Stage::HalfOpen {
                     probe_since: Some(now),
                 };
                 Admit::Probe
             }
-            Phase::Open { .. } => unreachable!("an open breaker was half-opened above"),
+            Stage::Open { .. } => unreachable!("an open breaker was half-opened above"),
         }
     }
 
     /// A response arrived but its request isn't done (the body is still to come), or the
-    /// request told us nothing about the site: a half-open breaker may take another probe.
+    /// request told us nothing about the dependency: a half-open breaker may take another probe.
     pub fn release_probe(&mut self) {
-        if let Phase::HalfOpen { probe_since } = &mut self.phase {
+        if let Stage::HalfOpen { probe_since } = &mut self.stage {
             *probe_since = None;
         }
     }
 
-    /// A whole request was answered, body included, whatever the answer said about our query.
-    /// Only this resets the count: a search that goes through and a fetch that fails, over and
-    /// over, is a site that fails.
+    /// A whole request was answered, whatever the answer said about our query. Only this
+    /// resets the count: a first step that succeeds and a second that fails, over and over, is a
+    /// dependency that fails.
     pub fn success(&mut self) -> Option<Transition> {
-        match self.phase {
-            Phase::Closed => {
+        match self.stage {
+            Stage::Closed => {
                 self.consecutive = 0;
                 None
             }
-            Phase::HalfOpen { .. } => {
-                self.phase = Phase::Closed;
+            Stage::HalfOpen { .. } => {
+                self.stage = Stage::Closed;
                 self.consecutive = 0;
                 self.opens = 0;
                 Some(Transition::Closed)
             }
             // A request sent before the breaker opened: only the probe closes it.
-            Phase::Open { .. } => None,
+            Stage::Open { .. } => None,
         }
     }
 
-    /// The site failed or refused a request. `hint` is how long it asked us to wait.
+    /// The dependency failed or refused a request. `hint` is how long it asked us to wait.
     pub fn failure(&mut self, now: Instant, hint: Option<Duration>) -> Option<Transition> {
-        match self.phase {
-            Phase::Closed => {
+        match self.stage {
+            Stage::Closed => {
                 self.consecutive = self.consecutive.saturating_add(1);
                 (self.consecutive >= self.config.failures).then(|| self.open(now, hint))
             }
-            Phase::HalfOpen { .. } => {
+            Stage::HalfOpen { .. } => {
                 self.consecutive = self.consecutive.saturating_add(1);
                 Some(self.open(now, hint))
             }
-            Phase::Open { .. } => None,
+            Stage::Open { .. } => None,
         }
     }
 
@@ -175,9 +209,9 @@ impl Breaker {
             .cooldown
             .saturating_mul(1_u32 << (self.opens - 1).min(16))
             .min(self.config.max_cooldown);
-        // The site's own word is honoured even past the cap.
+        // The dependency's own word is honoured even past the cap.
         let cooldown = grown.max(hint.unwrap_or_default());
-        self.phase = Phase::Open {
+        self.stage = Stage::Open {
             until: now.checked_add(cooldown).unwrap_or(now),
         };
         Transition::Opened {
@@ -187,20 +221,20 @@ impl Breaker {
     }
 
     #[must_use]
-    pub fn state(&self, now: Instant) -> BreakerState {
-        let (phase, retry_in) = match self.phase {
-            Phase::Closed => (BreakerPhase::Closed, None),
-            Phase::Open { until } => {
+    pub fn state(&self, now: Instant) -> State {
+        let (phase, retry_in) = match self.stage {
+            Stage::Closed => (Phase::Closed, None),
+            Stage::Open { until } => {
                 let left = until.saturating_duration_since(now);
                 if left.is_zero() {
-                    (BreakerPhase::HalfOpen, None)
+                    (Phase::HalfOpen, None)
                 } else {
-                    (BreakerPhase::Open, Some(left))
+                    (Phase::Open, Some(left))
                 }
             }
-            Phase::HalfOpen { .. } => (BreakerPhase::HalfOpen, None),
+            Stage::HalfOpen { .. } => (Phase::HalfOpen, None),
         };
-        BreakerState {
+        State {
             phase,
             consecutive_failures: self.consecutive,
             retry_in,
@@ -251,7 +285,7 @@ mod tests {
                 retry_after: Duration::from_secs(6)
             }
         );
-        assert_eq!(b.state(now).phase, BreakerPhase::Open);
+        assert_eq!(b.state(now).phase, Phase::Open);
         assert_eq!(b.admit(now + COOLDOWN), Admit::Probe);
     }
 
@@ -267,7 +301,7 @@ mod tests {
                 retry_after: PROBE_WAIT
             }
         );
-        assert_eq!(b.state(later).phase, BreakerPhase::HalfOpen);
+        assert_eq!(b.state(later).phase, Phase::HalfOpen);
         assert_eq!(b.success(), Some(Transition::Closed));
         assert_eq!(b.admit(later), Admit::Go);
         assert_eq!(b.state(later).consecutive_failures, 0);
@@ -324,7 +358,7 @@ mod tests {
         fail(&mut b, now, 3);
         assert_eq!(b.success(), None);
         assert_eq!(b.failure(now, None), None);
-        assert_eq!(b.state(now).phase, BreakerPhase::Open);
+        assert_eq!(b.state(now).phase, Phase::Open);
     }
 
     #[test]
@@ -334,7 +368,7 @@ mod tests {
         let probe = now + COOLDOWN;
         assert_eq!(b.admit(probe), Admit::Probe);
         b.release_probe();
-        assert_eq!(b.state(probe).phase, BreakerPhase::HalfOpen);
+        assert_eq!(b.state(probe).phase, Phase::HalfOpen);
         assert_eq!(b.admit(probe), Admit::Probe);
     }
 

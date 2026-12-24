@@ -4,13 +4,14 @@ Public service that tracks listing prices of Path of Exile (PoE1 and PoE2) trade
 
 ## Architecture
 
-DDD + Hexagonal Architecture (Ports & Adapters). Three crates in a Cargo workspace:
+DDD + Hexagonal Architecture (Ports & Adapters). Three crates in a Cargo workspace, plus a leaf utility:
 
 - `crates/domain/` — Pure business logic, zero infra deps.
 - `crates/application/` — Use case traits (inbound ports) and repository/service traits (outbound ports). Depends only on domain.
 - `crates/adapter/` — All infrastructure: Axum HTTP handlers, SQLite repos, trade site client. Config in `config.rs`, composition root in `lib.rs` (`build_app`), runner in `main.rs`.
+- `crates/circuit-breaker/` — A generic circuit breaker (tokio `time` only, no app types): a leaf utility outside the hexagon that only the adapter depends on. Our own reusable implementations go into crates like this one inside the workspace, not a shared repo (ADR 0001, decision 2).
 
-Dependencies always point inward: adapter → application → domain. Add the path dependency between crates when the first code needs it.
+Dependencies always point inward: adapter → application → domain (the adapter also uses the leaf crate). Add the path dependency between crates when the first code needs it.
 
 ## Tech Stack
 
@@ -27,7 +28,8 @@ Dependencies always point inward: adapter → application → domain. Add the pa
 - `crates/application/src/testing.rs` — stub `TradeSearch`, `RateSource`, `Clock` and an in-memory snapshot repo (public, so adapter tests use them)
 - `crates/application/src/port/trade_search.rs` — the `TradeSearch` port (listings, total, `TradeError`; `TradePriority` picks the queue lane); `port/items.rs` — `TradeItems` (the site's item names, background lane); `port/league_source.rs` — `TradeLeagues` (queue, Background lane) and `CurrentLeagues` (Scout); `port/demand.rs` — `DemandRecorder` (`record_view`, `record_keepalive`), `ClientKey` (an IP or `Delegated(token name, 16-byte key)`, redacted `Debug`, never equal across kinds)
 - `crates/adapter/src/outbound/rates/` — `Poe2ScoutClient` (PoE2 Scout for both realms: API realm `poe2` and `pc`; refuses stale leagues) and `CachedRateSource` (in-memory current rates, refreshed by a task `build_app` starts; `App::shutdown` stops it)
-- `crates/adapter/src/outbound/trade.rs` and `trade/` — trade site client (`/api/trade/*` and `/api/trade2/*`), `limits.rs` (rate limiter by `X-Rate-Limit-Policy`), `breaker.rs` (circuit breaker over the whole site: `TRADE_BREAKER_*` consecutive 5xx, timeouts, connection errors and 429s open it for an exponential cool-down, then one probe; a 400 is the site answering and counts as a success; refused requests are `TradeError::CircuitOpen`, never sent; the scheduler answers `Step::BreakerOpen { pause }` without publishing a send or counting a failure; a request counts as done only once its body is read, a 2xx that is cut, stalled or not JSON is a failure, a 4xx is an answer; half-open admits one logical call, search plus fetch), `listings.rs`, `codec.rs`, `queue.rs` (one worker, interactive and background lanes, dedup, bounds, shutdown)
+- `crates/adapter/src/outbound/trade.rs` and `trade/` — trade site client (`/api/trade/*` and `/api/trade2/*`), `limits.rs` (rate limiter by `X-Rate-Limit-Policy`), the circuit breaker over the whole site (state machine in `crates/circuit-breaker`; `trade.rs` maps its `State` to the port's `BreakerState`: `TRADE_BREAKER_*` consecutive 5xx, timeouts, connection errors and 429s open it for an exponential cool-down, then one probe; a 400 is the site answering and counts as a success; refused requests are `TradeError::CircuitOpen`, never sent; the scheduler answers `Step::BreakerOpen { pause }` without publishing a send or counting a failure; a request counts as done only once its body is read, a 2xx that is cut, stalled or not JSON is a failure, a 4xx is an answer; half-open admits one logical call, search plus fetch), `listings.rs`, `codec.rs`, `queue.rs` (one worker, interactive and background lanes, dedup, bounds, shutdown)
+- `crates/circuit-breaker/src/lib.rs` — `Breaker`, `BreakerConfig`, `Admit`, `Transition`, `Phase`/`State` (snapshot); the clock is passed in as a `tokio::time::Instant`. The crate doc explains the states. The application port keeps its own `BreakerPhase`/`BreakerState` so application takes no tokio dependency
 - `crates/adapter/tests/trade_site.rs` and `tests/support/` — queue against a stub site that enforces its rate limits and counts its 429s
 - `scripts/live-probe.sh` — the one live check of ADR 0001 (needs the owner's approval; not run by tests)
 - `crates/adapter/src/background.rs` — the loops around the use cases (`run_scheduler`, `every`, flush, fill, league sync, `run_item_types_sync` per realm with backoff), started by `build_app` from `config.jobs` and stopped by `App::shutdown`. `AppConfig::default()` switches every job off (tests, e2e); the `SETTINGS` defaults have them on

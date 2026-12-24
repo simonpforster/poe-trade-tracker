@@ -19,7 +19,7 @@ use reqwest::StatusCode;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use poe_trade_tracker_application::port::status::BreakerState;
+use poe_trade_tracker_application::port::status::{BreakerPhase, BreakerState};
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority, TradeSearch,
 };
@@ -27,7 +27,6 @@ use poe_trade_tracker_domain::items::ItemList;
 use poe_trade_tracker_domain::realm::Realm;
 use poe_trade_tracker_domain::search::Search;
 
-mod breaker;
 mod codec;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
@@ -36,11 +35,11 @@ mod limits;
 mod listings;
 mod queue;
 
-pub use breaker::BreakerConfig;
-use breaker::{Admit, Breaker, Transition};
 use codec::{encode_component, fetch_path, items_path, leagues_path, search_body, search_path};
 use limits::{DEFAULT_RETRY, RateLimiter};
 use listings::{FetchResult, LeaguesResult, SearchResult};
+pub use poe_trade_tracker_circuit_breaker::BreakerConfig;
+use poe_trade_tracker_circuit_breaker::{Admit, Breaker, Phase, Transition};
 pub use queue::QueuedTradeSearch;
 use queue::Upstream;
 
@@ -437,7 +436,16 @@ impl Upstream for PoeTradeClient {
     }
 
     fn breaker_state(&self) -> BreakerState {
-        self.breaker().state(Instant::now())
+        let state = self.breaker().state(Instant::now());
+        BreakerState {
+            phase: match state.phase {
+                Phase::Closed => BreakerPhase::Closed,
+                Phase::Open => BreakerPhase::Open,
+                Phase::HalfOpen => BreakerPhase::HalfOpen,
+            },
+            consecutive_failures: state.consecutive_failures,
+            retry_in: state.retry_in,
+        }
     }
 
     fn circuit_open(&self) -> Option<Duration> {

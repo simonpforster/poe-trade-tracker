@@ -4,6 +4,7 @@ members = [
     "crates/domain",
     "crates/application",
     "crates/adapter",
+    "crates/circuit-breaker",
 ]
 # cargo-fuzz needs nightly: its own crate, own toolchain.
 exclude = ["fuzz"]
