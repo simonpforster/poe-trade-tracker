@@ -225,8 +225,9 @@ pub async fn register_search(
                     record = fresh;
                 }
             }
-            Ok(Err(PricingError::InFlight)) => {
-                // The scheduler is on it: nothing reached the site for this call.
+            Ok(Err(PricingError::InFlight | PricingError::TooSoon { .. })) => {
+                // Nothing reached the site for this call: the scheduler is on it, or a
+                // snapshot is there already.
                 state.limits.refund_interactive(now);
                 if let Some(fresh) = state.searches.find(&search.public_id()).await? {
                     record = fresh;

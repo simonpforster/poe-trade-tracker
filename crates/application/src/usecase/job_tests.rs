@@ -322,6 +322,37 @@ async fn a_search_under_the_floor_is_held_out_and_the_slot_goes_on_to_the_next()
 }
 
 #[tokio::test]
+async fn a_slot_looks_past_a_busy_search_and_gives_up_after_many_held_ones() {
+    let r = rig(90.0);
+    r.searches.add(search(1, 0));
+    r.searches.add(search(2, 0));
+    r.pricing
+        .script
+        .lock()
+        .unwrap()
+        .push_back(Err(PricingError::InFlight));
+    assert_eq!(r.scheduler.step().await, Step::Priced(SearchId(1)));
+    let busy = r.searches.get(SearchId(2)).unwrap();
+    assert_eq!(busy.next_due, NOW - 20, "left as it was");
+
+    let r = rig(90.0);
+    for n in 1..=105 {
+        r.searches.add(search(n, 0));
+        r.pricing
+            .script
+            .lock()
+            .unwrap()
+            .push_back(Err(PricingError::TooSoon { earliest: NOW + 99 }));
+    }
+    assert!(matches!(r.scheduler.step().await, Step::Held(_)));
+    assert_eq!(
+        r.pricing.calls.lock().unwrap().len(),
+        101,
+        "100 looked past, then one"
+    );
+}
+
+#[tokio::test]
 async fn a_held_or_busy_search_is_no_send_and_a_busy_one_is_left_alone() {
     let clock = Arc::new(FixedClock::at(NOW));
     let searches = Arc::new(MemSearches::default());

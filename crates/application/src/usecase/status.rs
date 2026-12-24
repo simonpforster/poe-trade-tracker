@@ -98,15 +98,6 @@ impl SchedulerReport {
         r.observed = Some(observed);
     }
 
-    /// A slot searched the trade site at `at`, which it only knows once pricing got that far.
-    pub(crate) fn record_send(&self, at: i64) {
-        let mut r = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
-        if r.sent.len() >= MAX_SENT {
-            r.sent.pop_front();
-        }
-        r.sent.push_back(at);
-    }
-
     /// The latest observation, if a slot has recorded one.
     pub(crate) fn latest(&self) -> Option<Observed> {
         self.reported
