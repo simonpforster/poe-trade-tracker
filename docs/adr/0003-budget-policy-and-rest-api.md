@@ -96,6 +96,18 @@ poe-queue stops calling the trade site and reads prices from this service. Its u
 
 ## Part 2: REST API v1
 
+### API principles
+
+**Decided (owner, 2026-12-24).** The coordinator is the gate for what goes into the API and judges every addition against these:
+
+1. **Public price-history data first.** The API serves the public site's data: searches, snapshots, history, listings without sellers. A service-token client (poe-queue today) gets fair access, but nothing is added or changed solely for one client's convenience ([ADR 0001, decision 0](0001-foundations.md#0-purpose-a-public-data-site-first-owner-2026-12-24)).
+2. **Publish only what only we have:** price history over time, not mirrors of data GGG or others already publish ([decision 11](0001-foundations.md#11-dont-duplicate-what-others-already-publish)).
+3. **Never expose sellers**, in any endpoint, export, label or log line served to anyone ([decision 6](0001-foundations.md#6-raw-listings-are-kept)).
+4. **The trade-site budget is the scarce resource.** Nothing spends it for one client's convenience; no search refreshes more often than every 3 hours; the circuit breaker protects the site (Part 1).
+5. **A stable, standard contract.** REST conventions, problem+json errors, fields always present and `null` when empty, additive changes within v1, clients tolerate unknown enum values, breaking changes caught in CI (`api-compat`). See "Versioning and deprecation".
+6. **Reads are cheap and cacheable, writes are few.** Registration is the only public write, limited per IP; views and keepalives are token-only.
+7. **Every addition is justified against these.** A new endpoint or field states which principle it serves, in this ADR under "As built", with the owner's approval.
+
 The contract is the generated spec, not this ADR: read [`openapi.json`](../../openapi.json) (committed, attached to each release) or `/api/v1/docs` on a running server. The original sketch of the endpoints (version 1.0.0, `/exports`, a 503 at capacity, `?at=`) is gone because it no longer matched what was built; "As built" above records where the build departed from it and why.
 
 What stays decided: JSON over HTTPS under `/api/v1`; a search's id is the hex of the first 16 bytes of its hash (32 characters); realm and league are in the data, not the path, except where noted; prices come in the requested `unit` (`base`, exalted on PoE2 and chaos on PoE1, or `divine`, from the rate frozen on each snapshot); **seller names never appear**; everything is public and read-only except registration. The API is for the public site's users first; poe-queue is one client with a service token (ADR 0001, decision 0).
