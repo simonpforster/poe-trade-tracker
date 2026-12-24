@@ -74,8 +74,8 @@ Gates run cheapest first. Enable the git hooks once per clone with
 | 0 | `commit-msg` hook, CI | Conventional Commit message (CI also checks the PR title) |
 | 1 | `pre-commit` hook, CI | `cargo fmt --check`, then `cargo clippy -D warnings` with `clippy::pedantic` workspace-wide and no `allow` exceptions (hook skips when no Rust files are staged) |
 | 1 | CI | `cargo deny check` against `deny.toml` (advisories, licences, bans, sources) |
-| 2 | `pre-push` hook, CI | `cargo test --workspace` (includes the `openapi.json` drift check; the regen is not in pre-commit because it needs a full binary build) |
 | 1 | CI (PRs) | `api-compat`: `oasdiff breaking` of `openapi.json` against the base branch, pinned version and checksum |
+| 2 | `pre-push` hook, CI | `cargo test --workspace` (includes the `openapi.json` drift check; the regen is not in pre-commit because it needs a full binary build) |
 | 1 | CI | `scripts/check-deploy.sh` (needs docker): prod compose renders, Litestream parses its config, `.env.prod.example` covers `.env.example` |
 | 3 | CI | Docker image builds (not pushed) |
 | – | CI (`fuzz.yml`, not gating) | cargo-fuzz smoke per target on PRs, a longer run weekly |
