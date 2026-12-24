@@ -179,7 +179,7 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
         snapshots.clone(),
         clock.clone(),
     ));
-    let demand = Arc::new(DemandCounter::new(clock.clone()));
+    let demand = Arc::new(DemandCounter::new());
     let report = Arc::new(SchedulerReport::default());
     let status: Arc<dyn ReadStatus> = Arc::new(StatusService::new(
         trade.clone(),
@@ -265,13 +265,8 @@ fn spawn_jobs(config: &AppConfig, s: &Services, stop: &watch::Sender<()>) -> Vec
     let mut handles = Vec::new();
     if jobs.scheduler {
         let scheduler = Arc::new(
-            Scheduler::new(
-                s.searches.clone(),
-                s.pricing.clone(),
-                s.trade.clone(),
-                s.clock.clone(),
-            )
-            .with_report(s.report.clone()),
+            Scheduler::new(s.searches.clone(), s.pricing.clone(), s.clock.clone())
+                .with_report(s.report.clone()),
         );
         handles.push(background::supervise(
             "scheduler",
@@ -284,7 +279,6 @@ fn spawn_jobs(config: &AppConfig, s: &Services, stop: &watch::Sender<()>) -> Vec
             s.demand.clone(),
             s.searches.clone(),
             s.clock.clone(),
-            s.trade.clone(),
         ));
         handles.push(background::supervise(
             "demand flush",

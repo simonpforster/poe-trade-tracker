@@ -8,7 +8,7 @@ Built as a single Rust binary backed by SQLite.
 
 ## What to expect
 
-- **Freshness is not promised.** The trade site allows roughly 90 searches an hour from one IP, shared by every search anyone registers. The scheduler spends that budget by demand: searches people look at refresh more often, and when demand outgrows the budget every interval stretches. Searches nobody views go dormant. See [ADR 0003](docs/adr/0003-budget-policy-and-rest-api.md).
+- **Freshness is not promised.** The trade site allows roughly 90 searches an hour from one IP, shared by every search anyone registers. Searches people look at refresh every 3 hours; the longer since anyone looked, the slower (6, 12, then 24 hours), and a search nobody views for 14 days goes dormant. The trade queue's rate limiter sets the pace, and when more searches are due than the budget allows, every search's data gets staler evenly. See [ADR 0003](docs/adr/0003-budget-policy-and-rest-api.md).
 - **Seller names are never exposed.** The site and the API show prices and items, not who listed them. Sellers are stored, indefinitely and privately, and never leave the service ([ADR 0001](docs/adr/0001-foundations.md), [ADR 0002](docs/adr/0002-storage-and-data-model.md)).
 - **Only instant-buyout listings** are tracked; the headline price is the median of the 5 cheapest.
 

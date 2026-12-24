@@ -32,6 +32,9 @@ const MAX_LIMIT_HOLDS: u32 = 3;
 /// penalty of minutes or hours) is reported to the caller instead, who tries
 /// again later, as nobody should wait that long behind it.
 const MAX_HOLD: Duration = Duration::from_secs(120);
+/// How far back the background sends are counted, and the most remembered.
+const SENT_WINDOW: Duration = Duration::from_secs(3_600);
+const MAX_SENT: usize = 10_000;
 /// How often queue statistics are logged, while requests keep coming.
 const STATS_EVERY: Duration = Duration::from_secs(60);
 
@@ -58,6 +61,10 @@ type Answer = Result<Found, TradeError>;
 #[async_trait]
 pub trait Upstream: Send + Sync + 'static {
     async fn run(&self, request: &Search) -> Reply;
+    /// How many requests have left for the site so far, to tell a send from a refusal.
+    fn requests_sent(&self) -> u64 {
+        0
+    }
     /// The site's league list for a realm.
     async fn leagues(&self, _realm: Realm) -> Result<Vec<String>, TradeError> {
         Err(TradeError::Unavailable(
@@ -128,11 +135,15 @@ struct State {
     pending: HashMap<Request, Pending>,
     paused_until: Option<Instant>,
     waited_ms: Vec<u64>,
+    /// When background searches went to the site, oldest first: what the interactive lane's
+    /// adaptive allowance subtracts.
+    background_sent: VecDeque<Instant>,
     stopped: bool,
 }
 
 struct Shared<U> {
     upstream: U,
+    started: Instant,
     capacity: usize,
     state: Mutex<State>,
     wake: Notify,
@@ -211,6 +222,7 @@ impl<U: Upstream> QueuedTradeSearch<U> {
     pub fn with_upstream(upstream: U, capacity: usize) -> Self {
         let shared = Arc::new(Shared {
             upstream,
+            started: Instant::now(),
             capacity: capacity.max(1),
             state: Mutex::new(State::default()),
             wake: Notify::new(),
@@ -443,11 +455,19 @@ fn report<U>(shared: &Shared<U>) {
 async fn send<U: Upstream>(shared: &Shared<U>, request: &Request, lane: Lane) -> Option<Answer> {
     let mut holds = 0;
     loop {
+        let sent_before = shared.upstream.requests_sent();
         let reply = match request {
             Request::Search(search) => shared.upstream.run(search).await.map(Found::Listings),
             Request::Leagues(realm) => shared.upstream.leagues(*realm).await.map(Found::Leagues),
             Request::Items(realm) => shared.upstream.items(*realm).await.map(Found::Items),
         };
+        // A refusal by the breaker or the limiter never reached the site; a 429 did.
+        if lane == Lane::Background
+            && matches!(request, Request::Search(_))
+            && shared.upstream.requests_sent() > sent_before
+        {
+            note_background_send(shared);
+        }
         if nobody_waits(shared, request) {
             return None;
         }
@@ -466,6 +486,20 @@ async fn send<U: Upstream>(shared: &Shared<U>, request: &Request, lane: Lane) ->
             reply => return Some(reply),
         }
     }
+}
+
+fn note_background_send<U>(shared: &Shared<U>) {
+    let now = Instant::now();
+    let mut state = shared.state();
+    while state
+        .background_sent
+        .front()
+        .is_some_and(|t| now.duration_since(*t) >= SENT_WINDOW)
+        || state.background_sent.len() >= MAX_SENT
+    {
+        state.background_sent.pop_front();
+    }
+    state.background_sent.push_back(now);
 }
 
 /// Hold the whole queue until a rate limit lifts.
@@ -545,13 +579,24 @@ impl<U: Upstream> TradeBudget for QueuedTradeSearch<U> {
 
 impl<U: Upstream> TradeStatus for QueuedTradeSearch<U> {
     fn trade_status(&self) -> TradeState {
-        let (queued_interactive, queued_background, held) = {
+        let now = Instant::now();
+        let (queued_interactive, queued_background, held, sent) = {
             let state = self.shared.state();
+            let sent = state
+                .background_sent
+                .iter()
+                .filter(|t| now.duration_since(**t) < SENT_WINDOW)
+                .count();
             let in_lane = |lane| state.pending.values().filter(|p| p.lane == lane).count();
             let held = state
                 .paused_until
                 .map(|until| until.saturating_duration_since(Instant::now()));
-            (in_lane(Lane::Interactive), in_lane(Lane::Background), held)
+            (
+                in_lane(Lane::Interactive),
+                in_lane(Lane::Background),
+                held,
+                sent,
+            )
         };
         let breaker = self.shared.upstream.breaker_state();
         let paused_for = [held, self.shared.upstream.paused_for(), breaker.retry_in]
@@ -565,6 +610,8 @@ impl<U: Upstream> TradeStatus for QueuedTradeSearch<U> {
             queued_background,
             paused_for,
             breaker,
+            background_sent_last_hour: u32::try_from(sent).unwrap_or(u32::MAX),
+            sent_history_complete: now.duration_since(self.shared.started) >= SENT_WINDOW,
         }
     }
 }

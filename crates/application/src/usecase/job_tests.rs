@@ -1,47 +1,49 @@
-//! The scheduler, demand flush, fill and league sync against in-memory stand-ins.
+//! The scheduler, view flush, fill and league sync against in-memory stand-ins.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
-use poe_trade_tracker_domain::refresh::MIN_REFRESH_GAP_S;
+use poe_trade_tracker_domain::refresh::DORMANT_AFTER_S;
 use poe_trade_tracker_domain::search::Search;
 use poe_trade_tracker_domain::state::SearchState;
 use serde_json::json;
 
-use super::demand::{DemandCounter, DemandFlush, MAX_CLIENTS_PER_SEARCH};
+use super::demand::{DemandCounter, DemandFlush};
 use super::fill::{FillConfig, NoRatesFill};
 use super::league_sync::LeagueSync;
-use super::scheduler::{
-    DORMANT_AFTER_S, SCHEDULED_SHARE, Scheduler, Step, Tier, stretch_factor, stretched_interval_s,
-};
+use super::pricing::{PriceSearch, PricedSnapshot};
+use super::scheduler::{Scheduler, Step};
 use crate::port::RepoError;
 use crate::port::clock::Clock;
-use crate::port::demand::{ClientKey, DemandRecorder};
+use crate::port::demand::DemandRecorder;
 use crate::port::search_repo::{DueSearch, SearchId, SearchRepository};
 use crate::port::snapshot_repo::{SnapshotId, StoredListing, UnpricedSnapshot};
 use crate::port::status::TradeState;
 use crate::port::trade_search::{TradeError, TradePriority};
 use crate::testing::{
-    FixedBudget, FixedClock, FixedTradeStatus, MemLeagues, MemSearches, MemSnapshots,
-    RecordingPricing, StubLeagues, StubRateSource,
+    FixedClock, FixedTradeStatus, MemLeagues, MemSearches, MemSnapshots, RecordingPricing,
+    StubLeagues, StubRateSource,
 };
 use crate::usecase::pricing::PricingError;
 use crate::usecase::status::{ReadStatus, SchedulerReport, StatusService};
 
 const NOW: i64 = 1_800_000_000;
+const HOUR: i64 = 3_600;
+const DAY: i64 = 86_400;
 
-fn search(n: i64, score: i64) -> DueSearch {
+/// A search viewed `idle_s` seconds ago.
+fn search(n: i64, idle_s: i64) -> DueSearch {
     let query = json!({"query": {"type": format!("Orb {n}")}});
     DueSearch {
         id: SearchId(n),
         search: Search::new(Realm::Poe2, League::new("Fate").unwrap(), query).unwrap(),
         state: SearchState::Active,
-        interval_s: 86_400,
+        interval_s: 10_800,
         next_due: NOW - 10 * n,
-        last_view: NOW - 3_600,
-        demand_score: score,
+        last_view: NOW - idle_s,
     }
 }
 
@@ -52,16 +54,11 @@ struct Rig {
     scheduler: Scheduler,
 }
 
-fn rig(per_hour: f64) -> Rig {
+fn rig() -> Rig {
     let clock = Arc::new(FixedClock::at(NOW));
     let searches = Arc::new(MemSearches::default());
     let pricing = Arc::new(RecordingPricing::new(searches.clone(), clock.clone()));
-    let scheduler = Scheduler::new(
-        searches.clone(),
-        pricing.clone(),
-        Arc::new(FixedBudget::of(per_hour)),
-        clock.clone(),
-    );
+    let scheduler = Scheduler::new(searches.clone(), pricing.clone(), clock.clone());
     Rig {
         searches,
         pricing,
@@ -70,124 +67,27 @@ fn rig(per_hour: f64) -> Rig {
     }
 }
 
-#[test]
-fn tiers_follow_the_demand_score() {
-    let tiers: Vec<_> = [100, 20, 19, 10, 8, 7, 1, 0]
-        .map(|s| Tier::for_score(s).interval_s())
-        .to_vec();
-    assert_eq!(
-        tiers,
-        [
-            10_800, 10_800, 21_600, 21_600, 21_600, 86_400, 86_400, 86_400
-        ]
-    );
-}
-
-#[test]
-fn no_score_earns_an_interval_under_the_floor() {
-    for score in (-5..1_000).chain([i64::MAX]) {
-        assert!(Tier::for_score(score).interval_s() >= MIN_REFRESH_GAP_S);
-    }
-    // A stretch under 1 can't happen, but must not break the floor if it did.
-    assert_eq!(stretched_interval_s(Tier::Hours3, 0.5), MIN_REFRESH_GAP_S);
-    assert_eq!(stretched_interval_s(Tier::Hours3, 0.0), MIN_REFRESH_GAP_S);
-}
-
-#[test]
-fn the_stretch_is_one_until_demand_exceeds_the_share() {
-    // 66.7 an hour: 100 at 3 h (33.3), 100 at 6 h (16.7), 400 at 24 h (16.7).
-    let mut scores = vec![20; 100];
-    scores.extend([8; 100]);
-    scores.extend([1; 400]);
-    assert!((stretch_factor(&scores, 67.5) - 1.0).abs() < 1e-9);
-    // Twice the searches at every tier: twice the intervals, the same ratios.
-    let doubled: Vec<i64> = scores.iter().chain(&scores).copied().collect();
-    let stretch = stretch_factor(&doubled, 67.5);
-    assert!((stretch - 2.0 * 66.67 / 67.5).abs() < 0.05, "{stretch}");
-    assert_eq!(stretched_interval_s(Tier::Hours3, 2.0), 21_600);
-    assert_eq!(stretched_interval_s(Tier::Hours24, 1.0), 86_400);
-}
-
 #[tokio::test]
-async fn pace_is_the_scheduled_share_of_the_budget() {
-    let r = rig(90.0);
-    let pace = r.scheduler.pace().as_secs_f64();
-    assert!(
-        (pace - 3_600.0 / (90.0 * SCHEDULED_SHARE)).abs() < 1e-6,
-        "{pace}"
-    );
-    // Unknown limits: a conservative fallback, not a burst.
-    let unknown = Scheduler::new(
-        r.searches.clone(),
-        r.pricing.clone(),
-        Arc::new(FixedBudget(std::sync::Mutex::new(None))),
-        r.clock.clone(),
-    );
-    assert!(unknown.pace() >= Duration::from_secs(60));
-}
-
-#[tokio::test]
-async fn prices_the_longest_overdue_in_the_background_lane_with_its_tier() {
-    let r = rig(90.0);
-    r.searches.add(search(1, 0));
-    r.searches.add(search(2, 60));
-    r.searches.add(search(3, 0));
+async fn prices_the_longest_overdue_in_the_background_lane_at_the_interval_its_last_view_earns() {
+    let r = rig();
+    r.searches.add(search(1, HOUR));
+    r.searches.add(search(2, 2 * DAY));
+    r.searches.add(search(3, 13 * DAY));
     // Longest overdue is the one with the highest id here (next_due = NOW - 10n).
     assert_eq!(r.scheduler.step().await, Step::Priced(SearchId(3)));
     assert_eq!(r.scheduler.step().await, Step::Priced(SearchId(2)));
+    assert_eq!(r.scheduler.step().await, Step::Priced(SearchId(1)));
     let calls = r.pricing.calls.lock().unwrap().clone();
-    assert_eq!(calls[0].1, 86_400);
-    assert_eq!(calls[1].1, 10_800, "a score of 60 is the 3 hour tier");
+    let hours: Vec<_> = calls.iter().map(|c| c.1 / 3_600).collect();
+    assert_eq!(hours, [24, 6, 3]);
     assert!(calls.iter().all(|c| c.2 == TradePriority::Background));
-    assert_eq!(r.searches.get(SearchId(2)).unwrap().next_due, NOW + 10_800);
-}
-
-#[tokio::test]
-async fn stretches_every_interval_when_demand_exceeds_the_budget() {
-    // 12 searches at 3 h is 4 an hour against the smallest share, 1.
-    let r = rig(1.0);
-    for n in 1..=12 {
-        r.searches.add(search(n, 50));
-    }
-    r.scheduler.step().await;
-    let interval = r.pricing.calls.lock().unwrap()[0].1;
-    assert!((43_200..=43_201).contains(&interval), "{interval}");
-}
-
-#[tokio::test]
-async fn publishes_the_stretch_it_priced_with() {
-    let clock = Arc::new(FixedClock::at(NOW));
-    let searches = Arc::new(MemSearches::default());
-    let report = Arc::new(SchedulerReport::default());
-    let scheduler = Scheduler::new(
-        searches.clone(),
-        Arc::new(RecordingPricing::new(searches.clone(), clock.clone())),
-        Arc::new(FixedBudget::of(1.0)),
-        clock,
-    )
-    .with_report(report.clone());
-    for n in 1..=12 {
-        searches.add(search(n, 50));
-    }
-    scheduler.step().await;
-    let status = StatusService::new(
-        Arc::new(FixedTradeStatus(TradeState::default())),
-        report,
-        Arc::new(FixedClock::at(NOW)),
-    )
-    .status();
-    let seen = status.scheduler.observed.unwrap();
-    assert!(status.scheduler.running);
-    assert!((seen.demand_per_hour - 4.0).abs() < 1e-9);
-    assert!((seen.share_per_hour - 1.0).abs() < 1e-9);
-    assert!((seen.stretch_factor - 4.0).abs() < 1e-9);
-    assert_eq!(seen.at, NOW);
+    assert_eq!(r.searches.get(SearchId(2)).unwrap().next_due, NOW + 21_600);
 }
 
 #[tokio::test]
 async fn idle_when_nothing_is_due() {
-    let r = rig(90.0);
-    let mut later = search(1, 0);
+    let r = rig();
+    let mut later = search(1, HOUR);
     later.next_due = NOW + 5;
     r.searches.add(later);
     assert_eq!(r.scheduler.step().await, Step::Idle);
@@ -196,8 +96,8 @@ async fn idle_when_nothing_is_due() {
 
 #[tokio::test]
 async fn a_short_page_does_not_mean_nothing_is_due() {
-    let r = rig(90.0);
-    r.searches.add(search(1, 0));
+    let r = rig();
+    r.searches.add(search(1, HOUR));
     // The repository skipped bad rows and returned nothing for two pages.
     *r.searches.hidden_pages.lock().unwrap() = 2;
     assert_eq!(r.scheduler.step().await, Step::Priced(SearchId(1)));
@@ -205,12 +105,11 @@ async fn a_short_page_does_not_mean_nothing_is_due() {
 
 #[tokio::test]
 async fn a_search_unviewed_for_14_days_goes_dormant_and_costs_no_slot() {
-    let r = rig(90.0);
-    let mut old = search(1, 0);
-    old.last_view = NOW - DORMANT_AFTER_S - 1;
+    let r = rig();
+    let mut old = search(1, DORMANT_AFTER_S + 1);
     old.next_due = NOW - 1_000;
     r.searches.add(old);
-    r.searches.add(search(2, 0));
+    r.searches.add(search(2, HOUR));
     assert_eq!(r.scheduler.step().await, Step::Priced(SearchId(2)));
     assert_eq!(
         r.searches.get(SearchId(1)).unwrap().state,
@@ -221,37 +120,40 @@ async fn a_search_unviewed_for_14_days_goes_dormant_and_costs_no_slot() {
 }
 
 #[tokio::test]
-async fn viewed_13_days_ago_stays_at_24_hours() {
-    let r = rig(90.0);
-    let mut s = search(1, 0);
-    s.last_view = NOW - 13 * 86_400;
-    r.searches.add(s);
+async fn viewed_13_days_ago_is_still_refreshed_daily() {
+    let r = rig();
+    r.searches.add(search(1, 13 * DAY));
     assert_eq!(r.scheduler.step().await, Step::Priced(SearchId(1)));
     assert_eq!(r.pricing.calls.lock().unwrap()[0].1, 86_400);
 }
 
 #[tokio::test]
-async fn an_open_breaker_holds_the_schedule_without_a_send_or_a_failure() {
-    let r = rig(90.0);
-    r.searches.add(search(1, 0));
+async fn an_open_breaker_holds_every_loop_without_a_send_or_a_failure() {
+    let r = rig();
+    r.searches.add(search(1, HOUR));
     let due = r.searches.get(SearchId(1)).unwrap().next_due;
-    let open = || {
-        Err(PricingError::Trade(TradeError::CircuitOpen {
+    r.pricing
+        .script
+        .lock()
+        .unwrap()
+        .push_back(Err(PricingError::Trade(TradeError::CircuitOpen {
             retry_after_secs: 42,
-        }))
+        })));
+    assert_eq!(
+        r.scheduler.step().await,
+        Step::BreakerOpen {
+            pause: Duration::from_secs(42)
+        }
+    );
+    // Another loop asking now waits, and the search was not touched.
+    let Step::RateLimited { pause } = r.scheduler.step().await else {
+        panic!("expected the hold");
     };
-    r.pricing.script.lock().unwrap().extend([open(), open()]);
-    for _ in 0..2 {
-        assert_eq!(
-            r.scheduler.step().await,
-            Step::BreakerOpen {
-                pause: Duration::from_secs(42)
-            }
-        );
-    }
-    // Held searches keep their place, and no failure was counted: the first real failure
-    // backs off by the base.
+    assert_eq!(pause, Duration::from_secs(42));
+    assert_eq!(r.pricing.calls.lock().unwrap().len(), 1);
     assert_eq!(r.searches.get(SearchId(1)).unwrap().next_due, due);
+    // No failure was counted: the first real failure backs off by the base.
+    r.clock.set(NOW + 42);
     r.pricing
         .script
         .lock()
@@ -266,46 +168,49 @@ async fn an_open_breaker_holds_the_schedule_without_a_send_or_a_failure() {
 }
 
 #[tokio::test]
-async fn a_refused_slot_is_not_counted_as_sent() {
-    let clock = Arc::new(FixedClock::at(NOW));
-    let searches = Arc::new(MemSearches::default());
-    let report = Arc::new(SchedulerReport::default());
-    let pricing = Arc::new(RecordingPricing::new(searches.clone(), clock.clone()));
-    let scheduler = Scheduler::new(
-        searches.clone(),
-        pricing.clone(),
-        Arc::new(FixedBudget::of(90.0)),
-        clock.clone(),
-    )
-    .with_report(report.clone());
-    searches.add(search(1, 0));
-    pricing
+async fn a_rate_limit_holds_the_loops_and_is_not_the_searchs_failure() {
+    let r = rig();
+    r.searches.add(search(1, HOUR));
+    let due = r.searches.get(SearchId(1)).unwrap().next_due;
+    for _ in 0..3 {
+        r.pricing
+            .script
+            .lock()
+            .unwrap()
+            .push_back(Err(PricingError::Trade(TradeError::RateLimited {
+                retry_after_secs: 900,
+            })));
+        let step = r.scheduler.step().await;
+        assert_eq!(
+            step,
+            Step::RateLimited {
+                pause: Duration::from_mins(15)
+            }
+        );
+        r.clock.set(r.clock.now() + 900);
+    }
+    assert_eq!(
+        r.searches.get(SearchId(1)).unwrap().next_due,
+        due,
+        "kept its place"
+    );
+    r.pricing
         .script
         .lock()
         .unwrap()
-        .push_back(Err(PricingError::Trade(TradeError::CircuitOpen {
-            retry_after_secs: 5,
-        })));
-    let sent = || {
-        StatusService::new(
-            Arc::new(FixedTradeStatus(TradeState::default())),
-            report.clone(),
-            clock.clone(),
-        )
-        .status()
-        .scheduler
-        .scheduled_last_hour
+        .push_back(Err(PricingError::Trade(TradeError::Unavailable(
+            "x".into(),
+        ))));
+    let Step::Retry { retry_in_s, .. } = r.scheduler.step().await else {
+        panic!("expected a retry");
     };
-    assert!(matches!(scheduler.step().await, Step::BreakerOpen { .. }));
-    assert_eq!(sent(), 0);
-    assert!(matches!(scheduler.step().await, Step::Priced(_)));
-    assert_eq!(sent(), 1);
+    assert_eq!(retry_in_s, 60, "no failures were counted for the limits");
 }
 
 #[tokio::test]
 async fn a_trade_failure_defers_with_a_growing_backoff() {
-    let r = rig(90.0);
-    r.searches.add(search(1, 0));
+    let r = rig();
+    r.searches.add(search(1, HOUR));
     let down = || Err(PricingError::Trade(TradeError::Unavailable("down".into())));
     r.pricing
         .script
@@ -314,13 +219,9 @@ async fn a_trade_failure_defers_with_a_growing_backoff() {
         .extend([down(), down(), down()]);
     let mut waits = Vec::new();
     for _ in 0..3 {
-        let Step::Retry {
-            retry_in_s, pause, ..
-        } = r.scheduler.step().await
-        else {
+        let Step::Retry { retry_in_s, .. } = r.scheduler.step().await else {
             panic!("expected a retry");
         };
-        assert_eq!(pause, None);
         let due = r.searches.get(SearchId(1)).unwrap().next_due;
         assert_eq!(due, r.clock.now() + i64::try_from(retry_in_s).unwrap());
         waits.push(retry_in_s);
@@ -342,45 +243,23 @@ async fn a_trade_failure_defers_with_a_growing_backoff() {
 }
 
 #[tokio::test]
-async fn a_rate_limit_holds_the_whole_loop() {
-    let r = rig(90.0);
-    r.searches.add(search(1, 0));
-    r.pricing
-        .script
-        .lock()
-        .unwrap()
-        .push_back(Err(PricingError::Trade(TradeError::RateLimited {
-            retry_after_secs: 900,
-        })));
-    let step = r.scheduler.step().await;
-    assert_eq!(step.pause(), Duration::from_mins(15));
-    assert!(matches!(
-        step,
-        Step::Retry {
-            retry_in_s: 900,
-            ..
-        }
-    ));
-}
-
-#[tokio::test]
 async fn a_duplicate_snapshot_is_ignored() {
-    let r = rig(90.0);
-    r.searches.add(search(1, 0));
+    let r = rig();
+    r.searches.add(search(1, HOUR));
     r.pricing
         .script
         .lock()
         .unwrap()
         .push_back(Err(PricingError::Repo(RepoError::Duplicate("x".into()))));
     assert_eq!(r.scheduler.step().await, Step::Duplicate(SearchId(1)));
-    assert_eq!(r.searches.get(SearchId(1)).unwrap().next_due, NOW + 86_400);
+    assert_eq!(r.searches.get(SearchId(1)).unwrap().next_due, NOW + 10_800);
 }
 
 #[tokio::test]
 async fn a_search_under_the_floor_is_held_out_and_the_slot_goes_on_to_the_next() {
-    let r = rig(90.0);
-    r.searches.add(search(1, 0));
-    r.searches.add(search(2, 0));
+    let r = rig();
+    r.searches.add(search(1, HOUR));
+    r.searches.add(search(2, HOUR));
     let earliest = NOW + 5_000;
     // Search 2 is the longest overdue, so it is tried first.
     r.pricing
@@ -395,9 +274,9 @@ async fn a_search_under_the_floor_is_held_out_and_the_slot_goes_on_to_the_next()
 
 #[tokio::test]
 async fn a_slot_looks_past_a_busy_search_and_gives_up_after_many_held_ones() {
-    let r = rig(90.0);
-    r.searches.add(search(1, 0));
-    r.searches.add(search(2, 0));
+    let r = rig();
+    r.searches.add(search(1, HOUR));
+    r.searches.add(search(2, HOUR));
     r.pricing
         .script
         .lock()
@@ -407,9 +286,9 @@ async fn a_slot_looks_past_a_busy_search_and_gives_up_after_many_held_ones() {
     let busy = r.searches.get(SearchId(2)).unwrap();
     assert_eq!(busy.next_due, NOW - 20, "left as it was");
 
-    let r = rig(90.0);
+    let r = rig();
     for n in 1..=105 {
-        r.searches.add(search(n, 0));
+        r.searches.add(search(n, HOUR));
         r.pricing
             .script
             .lock()
@@ -424,269 +303,148 @@ async fn a_slot_looks_past_a_busy_search_and_gives_up_after_many_held_ones() {
     );
 }
 
+/// Pricing that lets other tasks run mid-call, like a request waiting in the trade queue.
+struct Slow(Arc<RecordingPricing>);
+
+#[async_trait]
+impl PriceSearch for Slow {
+    async fn price(
+        &self,
+        target: &DueSearch,
+        priority: TradePriority,
+    ) -> Result<PricedSnapshot, PricingError> {
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        self.0.price(target, priority).await
+    }
+}
+
 #[tokio::test]
-async fn a_held_or_busy_search_is_no_send_and_a_busy_one_is_left_alone() {
+async fn two_loops_never_price_the_same_search_at_once() {
+    let clock = Arc::new(FixedClock::at(NOW));
+    let searches = Arc::new(MemSearches::default());
+    let recording = Arc::new(RecordingPricing::new(searches.clone(), clock.clone()));
+    let scheduler = Scheduler::new(searches.clone(), Arc::new(Slow(recording.clone())), clock);
+    for n in 1..=3 {
+        searches.add(search(n, HOUR));
+    }
+    let (a, b) = tokio::join!(scheduler.step(), scheduler.step());
+    let mut priced = [a, b].map(|s| match s {
+        Step::Priced(id) => id.0,
+        other => panic!("{other:?}"),
+    });
+    priced.sort_unstable();
+    assert_eq!(priced, [2, 3], "the two longest overdue, once each");
+}
+
+#[tokio::test]
+async fn a_slot_publishes_how_far_behind_the_schedule_is() {
+    let clock = Arc::new(FixedClock::at(NOW));
+    let searches = Arc::new(MemSearches::default());
+    let report = Arc::new(SchedulerReport::default());
+    let scheduler = Scheduler::new(
+        searches.clone(),
+        Arc::new(RecordingPricing::new(searches.clone(), clock.clone())),
+        clock,
+    )
+    .with_report(report.clone());
+    for n in 1..=4 {
+        searches.add(search(n, HOUR));
+    }
+    scheduler.step().await;
+    let status = StatusService::new(
+        Arc::new(FixedTradeStatus(TradeState::default())),
+        report,
+        Arc::new(FixedClock::at(NOW)),
+    )
+    .status();
+    let seen = status.scheduler.observed.unwrap();
+    assert!(status.scheduler.running);
+    // Search 4 was taken (40 s overdue); it is no longer due, three still are.
+    assert_eq!((seen.due_now, seen.overdue_s, seen.at), (3, 40, NOW));
+}
+
+#[tokio::test]
+async fn a_held_or_busy_search_publishes_nothing() {
     let clock = Arc::new(FixedClock::at(NOW));
     let searches = Arc::new(MemSearches::default());
     let report = Arc::new(SchedulerReport::default());
     let pricing = Arc::new(RecordingPricing::new(searches.clone(), clock.clone()));
-    let scheduler = Scheduler::new(
-        searches.clone(),
-        pricing.clone(),
-        Arc::new(FixedBudget::of(90.0)),
-        clock,
-    )
-    .with_report(report.clone());
-    let sends = || {
-        StatusService::new(
-            Arc::new(FixedTradeStatus(TradeState::default())),
-            report.clone(),
-            Arc::new(FixedClock::at(NOW)),
-        )
-        .status()
-        .scheduler
-        .scheduled_last_hour
-    };
-    searches.add(search(1, 0));
+    let scheduler =
+        Scheduler::new(searches.clone(), pricing.clone(), clock).with_report(report.clone());
+    searches.add(search(1, HOUR));
     pricing
         .script
         .lock()
         .unwrap()
         .push_back(Err(PricingError::TooSoon { earliest: NOW + 99 }));
+    // The held search left the due set, so the slot found nothing and published the idle slot.
     assert_eq!(scheduler.step().await, Step::Idle);
-    assert_eq!(sends(), 0, "held: nothing reached the site");
-
-    searches.add(search(2, 0));
-    let before = searches.get(SearchId(2)).unwrap().next_due;
-    pricing
-        .script
-        .lock()
+    let seen = |r: &Arc<SchedulerReport>| {
+        StatusService::new(
+            Arc::new(FixedTradeStatus(TradeState::default())),
+            r.clone(),
+            Arc::new(FixedClock::at(NOW)),
+        )
+        .status()
+        .scheduler
+        .observed
         .unwrap()
-        .push_back(Err(PricingError::InFlight));
-    assert_eq!(scheduler.step().await, Step::Busy(SearchId(2)));
-    assert_eq!(searches.get(SearchId(2)).unwrap().next_due, before);
-    assert_eq!(sends(), 0, "busy: nothing reached the site");
-
-    assert_eq!(scheduler.step().await, Step::Priced(SearchId(2)));
-    assert_eq!(sends(), 1);
+    };
+    assert_eq!((seen(&report).due_now, seen(&report).overdue_s), (0, 0));
 }
 
 #[tokio::test]
-async fn views_count_once_per_client_and_day_and_flush_as_growth() {
+async fn views_are_noted_once_and_flushed_in_one_write() {
     let clock = Arc::new(FixedClock::at(NOW));
-    let counter = Arc::new(DemandCounter::new(clock.clone()));
-    let a = ClientKey::from_ip("192.0.2.1".parse().unwrap());
-    let b = ClientKey::from_ip("192.0.2.2".parse().unwrap());
+    let counter = Arc::new(DemandCounter::new());
+    let repo = Arc::new(MemSearches::default());
+    let flush = DemandFlush::new(counter.clone(), repo.clone(), clock);
     for _ in 0..5 {
-        counter.record_view(SearchId(1), a.clone());
+        counter.record_view(SearchId(1));
     }
-    counter.record_view(SearchId(1), b.clone());
-    counter.record_view(SearchId(2), a.clone());
-    let mut changes = counter.take_changes();
-    assert_eq!(changes.len(), 1);
-    changes[0].1.sort_by_key(|d| d.search);
-    let counts: Vec<_> = changes[0]
-        .1
-        .iter()
-        .map(|d| (d.search.0, d.clients))
-        .collect();
-    assert_eq!(counts, [(1, 2), (2, 1)]);
-    assert!(counter.take_changes().is_empty(), "nothing grew");
-    counter.record_view(SearchId(2), b.clone());
-    let again = counter.take_changes();
-    assert_eq!(again[0].1.len(), 1);
-    assert_eq!(again[0].1[0].clients, 2);
-    // A new day starts a new count.
-    clock.set(NOW + 86_400);
-    counter.record_view(SearchId(1), a.clone());
-    let next = counter.take_changes();
-    assert_eq!(next[0].0, (NOW + 86_400).div_euclid(86_400));
-    assert_eq!(next[0].1[0].clients, 1);
+    counter.record_view(SearchId(2));
+    flush.flush().await.unwrap();
+    let mut written = repo.views.lock().unwrap().clone();
+    written[0].sort();
+    assert_eq!(written, [vec![SearchId(1), SearchId(2)]]);
+    // Nothing new: nothing written.
+    flush.flush().await.unwrap();
+    assert_eq!(repo.views.lock().unwrap().len(), 1);
 }
 
-#[test]
-fn clients_are_capped_per_search() {
-    let counter = DemandCounter::new(Arc::new(FixedClock::at(NOW)));
-    for n in 0..u32::try_from(MAX_CLIENTS_PER_SEARCH + 50).unwrap() {
-        counter.record_view(
-            SearchId(1),
-            ClientKey::from_ip(std::net::Ipv4Addr::from(n).into()),
-        );
-    }
+#[tokio::test]
+async fn a_failed_flush_gives_the_views_back() {
+    let clock = Arc::new(FixedClock::at(NOW));
+    let counter = Arc::new(DemandCounter::new());
+    let repo = Arc::new(MemSearches::default());
+    let flush = DemandFlush::new(counter.clone(), repo.clone(), clock);
+    counter.record_view(SearchId(4));
+    *repo.fail_views.lock().unwrap() = true;
+    assert!(flush.flush().await.is_err());
+    counter.record_view(SearchId(5));
+    *repo.fail_views.lock().unwrap() = false;
+    flush.flush().await.unwrap();
+    let mut written = repo.views.lock().unwrap().clone();
+    written[0].sort();
     assert_eq!(
-        counter.take_changes()[0].1[0].clients as usize,
-        MAX_CLIENTS_PER_SEARCH
+        written,
+        [vec![SearchId(4), SearchId(5)]],
+        "once, after the retry"
     );
-}
-
-#[tokio::test]
-async fn the_flush_writes_growth_and_retries_what_failed() {
-    let clock = Arc::new(FixedClock::at(NOW));
-    let counter = Arc::new(DemandCounter::new(clock.clone()));
-    let repo = Arc::new(MemSearches::default());
-    let flush = DemandFlush::new(
-        counter.clone(),
-        repo.clone(),
-        clock.clone(),
-        Arc::new(FixedBudget::of(90.0)),
-    );
-    let day = NOW.div_euclid(86_400);
-
-    counter.record_view(
-        SearchId(1),
-        ClientKey::from_ip("192.0.2.1".parse().unwrap()),
-    );
-    *repo.fail_demand.lock().unwrap() = true;
-    assert!(flush.flush().await.is_err());
-    *repo.fail_demand.lock().unwrap() = false;
     flush.flush().await.unwrap();
-    // Nothing new: still called, with no counts, so scores age.
-    flush.flush().await.unwrap();
-    let calls = repo.demand.lock().unwrap().clone();
-    assert_eq!(calls, [(day, vec![(1, 1)]), (day, vec![])]);
-}
-
-#[test]
-fn a_delegated_view_and_a_keepalive_touch_a_search_and_an_ip_view_does_not() {
-    let demand = DemandCounter::new(Arc::new(FixedClock::at(NOW)));
-    let service: Arc<str> = Arc::from("queue");
-    let ip = ClientKey::from_ip("192.0.2.1".parse().unwrap());
-    demand.record_view(SearchId(1), ip);
-    assert_eq!(demand.take_touches().len(), 0);
-    demand.record_view(SearchId(2), ClientKey::delegated(&service, [1; 16]));
-    demand.record_keepalive(SearchId(3));
-    let mut touched: Vec<_> = demand
-        .take_touches()
-        .into_iter()
-        .map(|(_, id)| id.0)
-        .collect();
-    touched.sort_unstable();
-    assert_eq!(touched, [2, 3]);
-    assert_eq!(demand.take_touches().len(), 0, "taken once");
-    // A keepalive alone is no visitor; the delegated view is one.
-    let changes = demand.take_changes();
-    let counted: Vec<_> = changes[0]
-        .1
-        .iter()
-        .map(|d| (d.search.0, d.clients))
-        .collect();
-    assert!(counted.contains(&(1, 1)) && counted.contains(&(2, 1)));
-    assert!(!counted.iter().any(|(id, _)| *id == 3));
-    // The same user twice is one visitor; two services' users don't collide.
-    let other: Arc<str> = Arc::from("other");
-    demand.record_view(SearchId(2), ClientKey::delegated(&service, [1; 16]));
-    demand.record_view(SearchId(2), ClientKey::delegated(&other, [1; 16]));
-    assert_eq!(demand.take_changes()[0].1[0].clients, 2);
-}
-
-#[tokio::test]
-async fn the_flush_writes_touches_first_and_gives_them_back_when_writing_fails() {
-    let clock = Arc::new(FixedClock::at(NOW));
-    let counter = Arc::new(DemandCounter::new(clock.clone()));
-    let repo = Arc::new(MemSearches::default());
-    let flush = DemandFlush::new(
-        counter.clone(),
-        repo.clone(),
-        clock,
-        Arc::new(FixedBudget::of(90.0)),
-    );
-    counter.record_keepalive(SearchId(4));
-    counter.record_view(
-        SearchId(5),
-        ClientKey::from_ip("192.0.2.9".parse().unwrap()),
-    );
-    *repo.fail_touches.lock().unwrap() = true;
-    assert!(flush.flush().await.is_err());
-    // The views were still written; the touches wait.
-    let written = repo.demand.lock().unwrap().clone();
-    assert_eq!(written, [(NOW.div_euclid(86_400), vec![(5, 1)])]);
-    *repo.fail_touches.lock().unwrap() = false;
-    flush.flush().await.unwrap();
-    flush.flush().await.unwrap();
-    let touches = repo.touches.lock().unwrap().clone();
-    assert_eq!(touches, [vec![SearchId(4)]], "once, after the retry");
-}
-
-#[tokio::test]
-async fn a_failed_pull_forward_is_retried_by_the_next_flush() {
-    let clock = Arc::new(FixedClock::at(NOW));
-    let counter = Arc::new(DemandCounter::new(clock.clone()));
-    let repo = Arc::new(MemSearches::default());
-    let flush = DemandFlush::new(
-        counter.clone(),
-        repo.clone(),
-        clock,
-        Arc::new(FixedBudget::of(90.0)),
-    );
-    counter.record_view(
-        SearchId(7),
-        ClientKey::from_ip("192.0.2.9".parse().unwrap()),
-    );
-    *repo.fail_pulls.lock().unwrap() = 1;
-    flush.flush().await.unwrap();
-    assert_eq!(repo.pulls.lock().unwrap().len(), 0);
-    // Nothing new grew, yet the search is tried again.
-    flush.flush().await.unwrap();
-    let pulls = repo.pulls.lock().unwrap().clone();
-    assert_eq!(pulls.len(), 1);
-    assert_eq!(pulls[0].1, [SearchId(7)]);
-    flush.flush().await.unwrap();
-    assert_eq!(repo.pulls.lock().unwrap().len(), 1, "and then not again");
+    assert_eq!(repo.views.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn ids_of_resolves_against_the_rows() {
     let repo = MemSearches::default();
-    repo.add(search(1, 0));
-    let known = search(1, 0).search.public_id();
+    repo.add(search(1, HOUR));
+    let known = search(1, HOUR).search.public_id();
     let found = repo.ids_of(&[known, [0; 16]]).await.unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[&known], SearchId(1));
-}
-
-#[tokio::test]
-async fn the_flush_pulls_forward_with_the_tiers_stretched_by_the_load() {
-    let clock = Arc::new(FixedClock::at(NOW));
-    let counter = Arc::new(DemandCounter::new(clock.clone()));
-    let repo = Arc::new(MemSearches::default());
-    // 67.5 an hour scheduled, and 100 searches at 3 hours: 33 an hour, no stretch.
-    let flush = DemandFlush::new(
-        counter.clone(),
-        repo.clone(),
-        clock.clone(),
-        Arc::new(FixedBudget::of(90.0)),
-    );
-    for n in 0..100 {
-        repo.add(search(n, 60));
-    }
-    // Nothing grew: no pull, so a quiet flush never takes the write lock for it.
-    flush.flush().await.unwrap();
-    assert_eq!(repo.pulls.lock().unwrap().len(), 0);
-    let viewer = ClientKey::from_ip("192.0.2.1".parse().unwrap());
-    counter.record_view(SearchId(3), viewer.clone());
-    flush.flush().await.unwrap();
-    let pulls = repo.pulls.lock().unwrap().clone();
-    assert_eq!(pulls[0].1, [SearchId(3)], "only the search that grew");
-    let intervals: Vec<(i64, u32)> = pulls[0]
-        .0
-        .iter()
-        .map(|b| (b.min_score, b.interval_s))
-        .collect();
-    assert_eq!(intervals, [(20, 10_800), (8, 21_600)]);
-
-    // More load than the budget holds: every interval stretches.
-    let busy = DemandFlush::new(
-        counter.clone(),
-        repo.clone(),
-        clock,
-        Arc::new(FixedBudget::of(30.0)),
-    );
-    counter.record_view(SearchId(4), viewer);
-    busy.flush().await.unwrap();
-    let pulls = repo.pulls.lock().unwrap().clone();
-    let expected = stretched_interval_s(Tier::Hours3, (100.0 / 3.0) / 22.5);
-    assert!(pulls[1].0[0].interval_s.abs_diff(expected) <= 1);
-    assert!(pulls[1].0[0].interval_s > 10_800, "stretched, not floored");
 }
 
 fn unpriced(listings: &[(f64, &str, Option<f64>)]) -> UnpricedSnapshot {
@@ -938,7 +696,7 @@ async fn an_unrated_listing_among_the_sites_first_five_keeps_the_gap() {
 
 #[tokio::test]
 async fn a_storage_failure_after_the_search_defers_it_too() {
-    let r = rig(90.0);
+    let r = rig();
     r.searches.add(search(1, 0));
     r.pricing
         .script

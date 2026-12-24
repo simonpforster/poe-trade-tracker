@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
 use poe_trade_tracker_application::port::trade_search::TradeError;
@@ -14,7 +14,9 @@ use poe_trade_tracker_application::usecase::demand::DemandFlush;
 use poe_trade_tracker_application::usecase::fill::NoRatesFill;
 use poe_trade_tracker_application::usecase::items::ItemSync;
 use poe_trade_tracker_application::usecase::league_sync::LeagueSync;
-use poe_trade_tracker_application::usecase::scheduler::Scheduler;
+use poe_trade_tracker_application::usecase::scheduler::{
+    IDLE_POLL, SCHEDULER_INFLIGHT, Scheduler, Step,
+};
 use poe_trade_tracker_domain::Realm;
 
 /// How long a loop that panicked waits before it starts again.
@@ -49,18 +51,40 @@ where
     })
 }
 
-/// One search per slot, a slot every `pace` (the budget's pace, re-read each time),
-/// longer after a rate limit. Never more than one in a row to catch up on idle time.
-pub async fn run_scheduler(scheduler: Arc<Scheduler>, mut stop: watch::Receiver<()>) {
-    let mut extra = Duration::ZERO;
-    loop {
-        tokio::select! {
-            () = sleep(scheduler.pace().max(extra)) => {}
-            _ = stop.changed() => return,
+/// [`SCHEDULER_INFLIGHT`] loops hand the longest overdue searches to the trade queue and
+/// wait for it. The queue's rate limiter sets the pace, so nothing sleeps between slots, but
+/// for an idle schedule and a pause the site or the breaker asked for.
+pub async fn run_scheduler(scheduler: Arc<Scheduler>, stop: watch::Receiver<()>) {
+    // Dropping the set (a panic below, or this task being cancelled) aborts the other loops.
+    let mut loops = JoinSet::new();
+    for _ in 0..SCHEDULER_INFLIGHT {
+        loops.spawn(scheduler_loop(scheduler.clone(), stop.clone()));
+    }
+    while let Some(done) = loops.join_next().await {
+        // A panic ends the whole job, which `supervise` restarts.
+        if let Err(error) = done
+            && error.is_panic()
+        {
+            std::panic::resume_unwind(error.into_panic());
         }
-        tokio::select! {
-            done = scheduler.step() => extra = done.pause(),
-            _ = stop.changed() => return,
+    }
+}
+
+async fn scheduler_loop(scheduler: Arc<Scheduler>, mut quit: watch::Receiver<()>) {
+    loop {
+        let step = tokio::select! {
+            step = scheduler.step() => step,
+            _ = quit.changed() => return,
+        };
+        let wait = match step {
+            Step::Idle | Step::Busy(_) | Step::Failed => IDLE_POLL,
+            step => step.pause(),
+        };
+        if !wait.is_zero() {
+            tokio::select! {
+                () = sleep(wait) => {}
+                _ = quit.changed() => return,
+            }
         }
     }
 }

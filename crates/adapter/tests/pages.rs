@@ -170,6 +170,7 @@ impl Site {
             let next = SearchUpdate {
                 state: SearchState::Active,
                 next_due: now() + 3_600,
+                interval_s: 10_800,
             };
             self.snapshots.append(&snapshot, next).await.unwrap();
         }
@@ -568,9 +569,9 @@ async fn browse_pages_by_keyset_and_sorts() {
     assert!(recent.contains("Item 14"), "newest first");
     assert_eq!(site.get(&format!("{base}?sort=best")).await.0, 400);
     assert_eq!(site.get(&format!("{base}?after=zz")).await.0, 400);
-    let popular_token = next.split("after=").nth(1).unwrap();
+    let viewed_token = next.split("after=").nth(1).unwrap();
     assert_eq!(
-        site.get(&format!("{base}?sort=recent&after={popular_token}"))
+        site.get(&format!("{base}?sort=recent&after={viewed_token}"))
             .await
             .0,
         400,

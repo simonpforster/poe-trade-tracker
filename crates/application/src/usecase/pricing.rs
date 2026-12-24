@@ -294,6 +294,7 @@ impl PricingService {
                     state,
                     next_due: taken_at
                         .saturating_add(i64::from(target.interval_s.max(MIN_REFRESH_GAP_S))),
+                    interval_s: target.interval_s.max(MIN_REFRESH_GAP_S),
                 },
             )
             .await?;
@@ -334,7 +335,6 @@ mod tests {
             interval_s: 900,
             next_due: NOW,
             last_view: NOW,
-            demand_score: 0,
         }
     }
 
@@ -556,6 +556,7 @@ mod tests {
         let update = SearchUpdate {
             state: SearchState::Active,
             next_due: NOW,
+            interval_s: 10_800,
         };
         for (age, allowed) in [(0, false), (1, false), (10_799, false), (10_800, true)] {
             let (service, snapshots, trade) = service(vec![found!(0, vec![])], rates());
@@ -608,6 +609,7 @@ mod tests {
         let update = SearchUpdate {
             state: SearchState::Active,
             next_due: NOW,
+            interval_s: 10_800,
         };
         snapshots.append(&other, update).await.unwrap();
         assert!(

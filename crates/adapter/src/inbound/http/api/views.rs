@@ -7,10 +7,8 @@ use axum::extract::rejection::BytesRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use poe_trade_tracker_application::port::demand::ClientKey;
-
 use super::ApiState;
-use super::dto::{ViewItem, ViewKind, ViewsAccepted, ViewsRequest, hex};
+use super::dto::{ViewItem, ViewsAccepted, ViewsRequest, hex};
 use super::error::{ApiError, Kind, Problem, json_position};
 use super::extract::parse_id;
 use super::service::Service;
@@ -20,11 +18,11 @@ pub const MAX_VIEWS: usize = 500;
 
 /// Report views and keepalives for a batch of searches.
 ///
-/// Needs a service token. A `view` counts the user (`client`) as a visitor of the search that
-/// day, as a direct visit would: once a day per user and search. A `keepalive` resets the
-/// search's dormancy clock and wakes a dormant search, and adds nothing to its demand score.
-/// Neither is limited per user or per hour. The effects are written in the next batch flush,
-/// not before the answer. A bad item refuses the whole batch.
+/// Needs a service token. A `view` and a `keepalive` have the same effect: the search counts as
+/// viewed now, so it is refreshed every 3 hours again (a search refreshed less often is brought
+/// back to the 3 hour interval, a dormant one wakes), and the dormancy clock restarts. Nothing is
+/// counted per user: `client` is accepted and ignored. Neither is limited. The effects are written
+/// in the next batch flush, not before the answer. A bad item refuses the whole batch.
 ///
 /// `not_found` names the ids that are not tracked, once each, so a client can register them.
 #[utoipa::path(
@@ -36,7 +34,7 @@ pub const MAX_VIEWS: usize = 500;
     security(("serviceToken" = [])),
     responses(
         (status = 202, description = "Taken, to be written with the next flush.", body = ViewsAccepted),
-        (status = 400, description = "Not the shape above, an id or client that is not 32 lowercase hex characters, a view without a client, or more than 500 items. A malformed `Authorization` header (a Bearer token with characters a token can't have, or more than one header) is `malformed-authorization`.", body = Problem, content_type = "application/problem+json",
+        (status = 400, description = "Not the shape above, an id that is not 32 lowercase hex characters, or more than 500 items. A malformed `Authorization` header (a Bearer token with characters a token can't have, or more than one header) is `malformed-authorization`.", body = Problem, content_type = "application/problem+json",
             headers(("WWW-Authenticate" = String, description = "`Bearer error=\"invalid_request\"`, only for a malformed `Authorization` header (RFC 6750 section 3.1)."))),
         (status = 401, description = "No token, another scheme, or a Bearer token that is not known.", body = Problem, content_type = "application/problem+json",
             headers(("WWW-Authenticate" = String, description = "`Bearer`, or `Bearer error=\"invalid_token\"` for a token that is not known (RFC 6750 section 3)."))),
@@ -48,7 +46,7 @@ pub const MAX_VIEWS: usize = 500;
 )]
 pub async fn report(
     State(state): State<ApiState>,
-    Service(service): Service,
+    Service(_): Service,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
     let body = body.map_err(|rejection| match rejection.status() {
@@ -61,24 +59,19 @@ pub async fn report(
 
     // One query per chunk of distinct searches: a batch is mostly a few searches seen by
     // many users.
-    let mut distinct: Vec<[u8; 16]> = items.iter().map(|item| item.search).collect();
+    let mut distinct = items.clone();
     distinct.sort_unstable();
     distinct.dedup();
     let known = state.searches.ids_of(&distinct).await?;
     let mut accepted = 0_u32;
     let mut unknown = 0_u32;
-    for item in &items {
-        let Some(id) = known.get(&item.search).copied() else {
+    for search in &items {
+        let Some(id) = known.get(search).copied() else {
             unknown += 1;
             continue;
         };
         accepted += 1;
-        match item.what {
-            What::View(client) => state
-                .demand
-                .record_view(id, ClientKey::delegated(&service, client)),
-            What::Keepalive => state.demand.record_keepalive(id),
-        }
+        state.demand.record_view(id);
     }
     Ok((
         StatusCode::ACCEPTED,
@@ -95,18 +88,8 @@ pub async fn report(
         .into_response())
 }
 
-struct Parsed {
-    search: [u8; 16],
-    what: What,
-}
-
-enum What {
-    View([u8; 16]),
-    Keepalive,
-}
-
 /// The whole batch, or the first thing wrong with it.
-fn parse(body: &[u8]) -> Result<Vec<Parsed>, ApiError> {
+fn parse(body: &[u8]) -> Result<Vec<[u8; 16]>, ApiError> {
     let invalid = |detail: String| ApiError::new(Kind::InvalidBody, detail);
     let request: ViewsRequest = serde_json::from_slice(body).map_err(|error| {
         let what = match error.classify() {
@@ -131,16 +114,8 @@ fn parse(body: &[u8]) -> Result<Vec<Parsed>, ApiError> {
         .collect()
 }
 
-fn parse_item(item: &ViewItem) -> Result<Parsed, &'static str> {
-    let search = parse_id(&item.id).map_err(|_| "id is not 32 lowercase hex characters")?;
-    let what = match (item.kind, &item.client) {
-        (ViewKind::Keepalive, _) => What::Keepalive,
-        (ViewKind::View, Some(client)) => {
-            What::View(parse_id(client).map_err(|_| "client is not 32 lowercase hex characters")?)
-        }
-        (ViewKind::View, None) => return Err("a view needs a client"),
-    };
-    Ok(Parsed { search, what })
+fn parse_item(item: &ViewItem) -> Result<[u8; 16], &'static str> {
+    parse_id(&item.id).map_err(|_| "id is not 32 lowercase hex characters")
 }
 
 #[cfg(any(test, feature = "fuzzing"))]
@@ -160,14 +135,12 @@ mod tests {
     }
 
     #[test]
-    fn kind_defaults_to_view_and_a_keepalive_needs_no_client() {
+    fn a_view_and_a_keepalive_are_alike_and_neither_needs_a_client() {
         let body = format!(
-            r#"{{"views":[{{"id":"{ID}","client":"{USER}"}},{{"id":"{ID}","kind":"keepalive"}}]}}"#
+            r#"{{"views":[{{"id":"{ID}","client":"{USER}"}},{{"id":"{ID}","kind":"keepalive"}},{{"id":"{ID}"}}]}}"#
         );
-        let items = parse(body.as_bytes()).unwrap();
-        assert!(matches!(items[0].what, What::View(_)));
-        assert!(matches!(items[1].what, What::Keepalive));
-        assert!(parse(br#"{"views":[]}"#).unwrap().is_empty());
+        assert_eq!(parse(body.as_bytes()).unwrap().len(), 3);
+        assert_eq!(parse(br#"{"views":[]}"#).unwrap(), Vec::<[u8; 16]>::new());
     }
 
     #[test]
@@ -179,14 +152,12 @@ mod tests {
             r#"{"views":{}}"#,
             r#"{"views":[],"extra":1}"#,
             r#"{"views":[{}]}"#,
-            &format!(r#"{{"views":[{{"id":"{ID}"}}]}}"#),
             &format!(r#"{{"views":[{{"id":"{ID}","client":"{USER}","kind":"other"}}]}}"#),
             &format!(r#"{{"views":[{{"id":"{ID}","client":"{USER}","x":1}}]}}"#),
             &format!(
                 r#"{{"views":[{{"id":"{}","client":"{USER}"}}]}}"#,
                 ID.to_uppercase()
             ),
-            &format!(r#"{{"views":[{{"id":"{ID}","client":"short"}}]}}"#),
             r#"{"views":[{"id":"abc","kind":"keepalive"}]}"#,
         ] {
             assert_eq!(kind_of(body), Kind::InvalidBody, "{body}");

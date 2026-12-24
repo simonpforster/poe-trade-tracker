@@ -3,8 +3,8 @@
 use sqlx::SqlitePool;
 
 use super::search_repo::{
-    ACTIVE_SCORES_SQL, NEXT_DUE_SQL, WAKE_SQL, browse_sql, find_many_sql, ids_of_sql,
-    pull_forward_sql, service_wake_sql, touch_sql,
+    DUE_COUNT_SQL, NEXT_DUE_SQL, browse_sql, find_many_sql, ids_of_sql, pull_back_sql, touch_sql,
+    wake_sql,
 };
 use super::snapshot_repo::{HISTORY_SQL, UNPRICED_SQL, history_many_sql, latest_sql};
 use crate::connect_database;
@@ -46,9 +46,9 @@ async fn the_scheduler_query_uses_the_partial_index() {
 }
 
 #[tokio::test]
-async fn the_pull_forward_seeks_its_ids_and_each_last_snapshot_by_index() {
+async fn the_pull_back_seeks_its_ids_and_each_last_snapshot_by_index() {
     let (pool, _dir) = pool().await;
-    let plan = plan(&pool, &pull_forward_sql(4, 3), 11).await;
+    let plan = plan(&pool, &pull_back_sql(3), 4).await;
     assert!(
         plan.contains("SEARCH searches USING INTEGER PRIMARY KEY"),
         "{plan}"
@@ -62,7 +62,7 @@ async fn touches_and_id_lookups_seek_by_key() {
     let (pool, _dir) = pool().await;
     for (sql, binds, index) in [
         (touch_sql(3), 4, "INTEGER PRIMARY KEY"),
-        (service_wake_sql(3), 4, "INTEGER PRIMARY KEY"),
+        (wake_sql(3), 4, "INTEGER PRIMARY KEY"),
         (ids_of_sql(3), 3, "public_id"),
         (find_many_sql(3), 3, "public_id"),
     ] {
@@ -133,7 +133,7 @@ async fn latest_for_many_seeks_the_unique_key_per_search() {
 async fn browsing_uses_the_keyset_indexes() {
     let (pool, _dir) = pool().await;
     for (sort, index) in [
-        (BrowseSort::Popular, "searches_popular"),
+        (BrowseSort::Viewed, "searches_viewed"),
         (BrowseSort::Recent, "searches_recent"),
     ] {
         for (with_cursor, binds) in [(true, 5), (false, 3)] {
@@ -162,16 +162,8 @@ async fn the_fill_query_uses_the_no_rates_index() {
 }
 
 #[tokio::test]
-async fn the_active_scores_read_uses_the_partial_index() {
+async fn the_due_count_uses_the_partial_index() {
     let (pool, _dir) = pool().await;
-    let plan = plan(&pool, ACTIVE_SCORES_SQL, 0).await;
+    let plan = plan(&pool, DUE_COUNT_SQL, 1).await;
     assert!(plan.contains("searches_due"), "{plan}");
-}
-
-#[tokio::test]
-async fn the_wake_update_seeks_by_key_and_counts_wakes_by_index() {
-    let (pool, _dir) = pool().await;
-    let plan = plan(&pool, WAKE_SQL, 5).await;
-    assert!(plan.contains("PRIMARY KEY"), "{plan}");
-    assert!(plan.contains("search_wakes_at"), "{plan}");
 }

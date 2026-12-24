@@ -1,13 +1,12 @@
 use std::collections::HashMap;
-use std::fmt::Write as _;
 
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
 use poe_trade_tracker_application::port::RepoError;
 use poe_trade_tracker_application::port::search_repo::{
-    BrowseSort, Cursor, Demand, DueSearch, MAX_PAGE, Page, Registration, SearchId, SearchRecord,
-    SearchRepository, TierBand,
+    BrowseSort, Cursor, DueSearch, MAX_PAGE, Page, Registration, SearchId, SearchRecord,
+    SearchRepository,
 };
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
@@ -31,20 +30,19 @@ impl SqliteSearchRepository {
 
 /// What every search read selects; only ever put in front of fixed text.
 pub(super) const COLUMNS: &str = "s.id, s.public_id, s.hash, s.query, s.label, s.state,
-    s.interval_s, s.next_due, s.created_at, s.last_view, s.demand_score, l.realm, l.name";
+    s.interval_s, s.next_due, s.created_at, s.last_view, l.realm, l.name";
 
 /// The scheduler's query. Its `WHERE` repeats the `searches_due` partial
 /// index's predicate exactly, which SQLite needs to use that index.
 pub(super) const NEXT_DUE_SQL: &str = "SELECT s.id, s.public_id, s.hash, s.query, s.label, s.state,
-    s.interval_s, s.next_due, s.created_at, s.last_view, s.demand_score, l.realm, l.name
+    s.interval_s, s.next_due, s.created_at, s.last_view, l.realm, l.name
     FROM searches s JOIN leagues l ON l.id = s.league_id
     WHERE s.state IN ('pending', 'active') AND s.next_due <= ?
     ORDER BY s.next_due LIMIT ?";
 
-/// Dormant searches woken an hour, over all clients (ADR 0003 §4; the per-IP limit is the
-/// view path's).
-const MAX_WAKES_PER_HOUR: i64 = 30;
-const WAKE_WINDOW_S: i64 = 3_600;
+/// The searches due; the `WHERE` repeats the `searches_due` index's predicate, as above.
+pub(super) const DUE_COUNT_SQL: &str =
+    "SELECT COUNT(*) FROM searches WHERE state IN ('pending', 'active') AND next_due <= ?";
 
 /// Searches written per statement of a batch: each commits on its own, so a big batch never
 /// holds the write lock for long.
@@ -62,28 +60,20 @@ fn placeholders(first: usize, count: usize) -> String {
         .join(", ")
 }
 
-/// Pull `next_due` forward to the last snapshot plus the tier's interval, for the given
-/// active searches. Binds `(min_score, interval)` per band, then the `ids` ids.
-pub(super) fn pull_forward_sql(bands: usize, ids: usize) -> String {
-    let mut cases = String::new();
-    for i in 1..=bands {
-        let _ = write!(
-            cases,
-            " WHEN demand_score >= ?{} THEN ?{}",
-            2 * i - 1,
-            2 * i
-        );
-    }
-    // A search with no snapshot yet, or under the lowest band, keeps its `next_due`
-    // (the NULL falls through to the COALESCE). The snapshot index answers `MAX(taken_at)`.
+/// A viewed search that is refreshed less than every 3 hours is refreshed every 3 hours again:
+/// `next_due` moves to the last snapshot plus the floor (at least `now`), never later than it
+/// was. A `next_due` a retry backoff set (`retry_due`) stays, or a failing search would be
+/// retried at every view. Binds `now`, then the ids.
+pub(super) fn pull_back_sql(ids: usize) -> String {
     let last = LAST_SNAPSHOT;
-    // A `next_due` a retry backoff set (`retry_due`) is left alone, or a failing search
-    // would be retried at every flush.
     format!(
-        "UPDATE searches SET next_due = MIN(next_due, COALESCE(
-             MAX({last} + CASE{cases} END, {last} + {MIN_REFRESH_GAP_S}), next_due))
-         WHERE id IN ({}) AND state = 'active' AND next_due <> retry_due",
-        placeholders(2 * bands + 1, ids)
+        "UPDATE searches SET interval_s = {MIN_REFRESH_GAP_S},
+             next_due = CASE WHEN next_due = retry_due THEN next_due
+                 ELSE MIN(next_due, MAX(?1, COALESCE({last} + {MIN_REFRESH_GAP_S}, ?1))) END
+         WHERE id IN ({}) AND state = 'active'
+             AND (interval_s > {MIN_REFRESH_GAP_S}
+                  OR next_due > MAX(?1, COALESCE({last} + {MIN_REFRESH_GAP_S}, ?1)))",
+        placeholders(2, ids)
     )
 }
 
@@ -98,15 +88,36 @@ pub(super) fn touch_sql(ids: usize) -> String {
     )
 }
 
-/// Wake the dormant ones of the given ids for a service token: no cap, and not counted
-/// against the anonymous one (`now`, then the ids).
-pub(super) fn service_wake_sql(ids: usize) -> String {
+/// Wake the dormant ones of the given ids: due when the floor allows, at the fastest
+/// interval (`now`, then the ids).
+pub(super) fn wake_sql(ids: usize) -> String {
     format!(
-        "UPDATE searches SET state = 'active', interval_s = 86400, retry_due = 0,
+        "UPDATE searches SET state = 'active', interval_s = {MIN_REFRESH_GAP_S}, retry_due = 0,
              next_due = MAX(?1, COALESCE({LAST_SNAPSHOT} + {MIN_REFRESH_GAP_S}, ?1))
          WHERE id IN ({}) AND state = 'dormant'",
         placeholders(2, ids)
     )
+}
+
+/// Wake, reset the dormancy clock of `ids` and bring the ones refreshed less often than every
+/// 3 hours back to it, inside the caller's transaction.
+async fn viewed(
+    tx: &mut sqlx::SqliteConnection,
+    ids: &[SearchId],
+    now: i64,
+) -> Result<(), RepoError> {
+    for sql in [
+        wake_sql(ids.len()),
+        touch_sql(ids.len()),
+        pull_back_sql(ids.len()),
+    ] {
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(now);
+        for id in ids {
+            query = query.bind(id.0);
+        }
+        query.execute(&mut *tx).await.db()?;
+    }
+    Ok(())
 }
 
 /// Searches by public id (the ids bound).
@@ -117,23 +128,11 @@ pub(super) fn ids_of_sql(ids: usize) -> String {
     )
 }
 
-/// Wake one dormant search (`now`, id, window start, cap, refresh floor) unless the cap is spent.
-pub(super) const WAKE_SQL: &str =
-    "UPDATE searches SET state = 'active', interval_s = 86400, retry_due = 0,
-        next_due = MAX(?1, COALESCE((SELECT MAX(taken_at) FROM snapshots
-                                     WHERE search_id = searches.id) + ?5, ?1))
-    WHERE id = ?2 AND state = 'dormant'
-      AND (SELECT COUNT(*) FROM search_wakes WHERE at > ?3) < ?4";
-
-/// The demand score of every pending and active search.
-pub(super) const ACTIVE_SCORES_SQL: &str =
-    "SELECT demand_score FROM searches WHERE state IN ('pending', 'active')";
-
 /// A browse page's query. Only fixed text is interpolated; every value is bound
 /// (realm, league, [key, id], limit, in that order).
 pub(super) fn browse_sql(sort: BrowseSort, with_cursor: bool) -> String {
     let column = match sort {
-        BrowseSort::Popular => "demand_score",
+        BrowseSort::Viewed => "last_view",
         BrowseSort::Recent => "created_at",
     };
     let keyset = if with_cursor {
@@ -219,7 +218,6 @@ struct SearchRow {
     next_due: i64,
     created_at: i64,
     last_view: i64,
-    demand_score: i64,
     realm: String,
     name: String,
 }
@@ -243,7 +241,6 @@ impl SearchRow {
             next_due: self.next_due,
             created_at: self.created_at,
             last_view: self.last_view,
-            demand_score: self.demand_score,
         })
     }
 
@@ -263,7 +260,6 @@ impl SearchRow {
             interval_s: record.interval_s,
             next_due: record.next_due,
             last_view: record.last_view,
-            demand_score: record.demand_score,
         })
     }
 }
@@ -400,7 +396,7 @@ impl SearchRepository for SqliteSearchRepository {
         let next = match (more, items.last()) {
             (true, Some(last)) => Some(Cursor {
                 key: match sort {
-                    BrowseSort::Popular => last.demand_score,
+                    BrowseSort::Viewed => last.last_view,
                     BrowseSort::Recent => last.created_at,
                 },
                 id: last.id.0,
@@ -410,105 +406,11 @@ impl SearchRepository for SqliteSearchRepository {
         Ok(Page { items, next })
     }
 
-    async fn record_demand(&self, day: i64, demand: &[Demand], now: i64) -> Result<(), RepoError> {
-        let mut tx = self.pool.begin().await.db()?;
-        for d in demand {
-            sqlx::query(
-                "INSERT INTO search_demand (search_id, day, clients)
-                 SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM searches WHERE id = ?1)
-                 ON CONFLICT (search_id, day) DO UPDATE SET clients = MAX(clients, excluded.clients)",
-            )
-            .bind(d.search.0)
-            .bind(day)
-            .bind(i64::from(d.clients))
-            .execute(&mut *tx)
-            .await
-            .db()?;
-            if d.clients > 0 {
-                sqlx::query("UPDATE searches SET last_view = MAX(last_view, ?) WHERE id = ?")
-                    .bind(now)
-                    .bind(d.search.0)
-                    .execute(&mut *tx)
-                    .await
-                    .db()?;
-                // A view wakes a dormant search, due at once at the slowest tier, within
-                // the global cap; over it the search stays dormant for a later flush.
-                let woken = sqlx::query(WAKE_SQL)
-                    .bind(now)
-                    .bind(d.search.0)
-                    .bind(now.saturating_sub(WAKE_WINDOW_S))
-                    .bind(MAX_WAKES_PER_HOUR)
-                    .bind(i64::from(MIN_REFRESH_GAP_S))
-                    .execute(&mut *tx)
-                    .await
-                    .db()?;
-                if woken.rows_affected() > 0 {
-                    sqlx::query("INSERT INTO search_wakes (at) VALUES (?)")
-                        .bind(now)
-                        .execute(&mut *tx)
-                        .await
-                        .db()?;
-                }
-            }
-        }
-        // Also the searches nobody viewed today, whose old days leave the window.
-        sqlx::query(
-            "UPDATE searches SET demand_score = (SELECT COALESCE(SUM(clients), 0)
-                 FROM search_demand WHERE search_id = searches.id AND day > ?1 - 7 AND day <= ?1)
-             WHERE demand_score > 0 OR id IN (SELECT search_id FROM search_demand WHERE day = ?1)",
-        )
-        .bind(day)
-        .execute(&mut *tx)
-        .await
-        .db()?;
-        sqlx::query("DELETE FROM search_wakes WHERE at <= ?")
-            .bind(now.saturating_sub(WAKE_WINDOW_S))
-            .execute(&mut *tx)
-            .await
-            .db()?;
-        sqlx::query("DELETE FROM search_demand WHERE day < ? - 7")
-            .bind(day)
-            .execute(&mut *tx)
-            .await
-            .db()?;
-        tx.commit().await.db()
-    }
-
-    async fn record_touches(&self, searches: &[SearchId], now: i64) -> Result<(), RepoError> {
+    async fn record_views(&self, searches: &[SearchId], now: i64) -> Result<(), RepoError> {
         for chunk in searches.chunks(CHUNK) {
             let mut tx = self.pool.begin().await.db()?;
-            for sql in [touch_sql(chunk.len()), service_wake_sql(chunk.len())] {
-                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(now);
-                for id in chunk {
-                    query = query.bind(id.0);
-                }
-                query.execute(&mut *tx).await.db()?;
-            }
+            viewed(&mut tx, chunk, now).await?;
             tx.commit().await.db()?;
-        }
-        Ok(())
-    }
-
-    async fn pull_forward(
-        &self,
-        bands: &[TierBand],
-        searches: &[SearchId],
-    ) -> Result<(), RepoError> {
-        if bands.is_empty() {
-            return Ok(());
-        }
-        for chunk in searches.chunks(CHUNK) {
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(pull_forward_sql(
-                bands.len(),
-                chunk.len(),
-            )));
-            for band in bands {
-                query = query.bind(band.min_score).bind(i64::from(band.interval_s));
-            }
-            for id in chunk {
-                query = query.bind(id.0);
-            }
-            query.execute(&self.pool).await.db()?;
         }
         Ok(())
     }
@@ -533,11 +435,13 @@ impl SearchRepository for SqliteSearchRepository {
         Ok(found)
     }
 
-    async fn active_scores(&self) -> Result<Vec<i64>, RepoError> {
-        sqlx::query_scalar(ACTIVE_SCORES_SQL)
-            .fetch_all(&self.pool)
+    async fn due_count(&self, now: i64) -> Result<u64, RepoError> {
+        let due: i64 = sqlx::query_scalar(DUE_COUNT_SQL)
+            .bind(now)
+            .fetch_one(&self.pool)
             .await
-            .db()
+            .db()?;
+        Ok(u64::try_from(due).unwrap_or(0))
     }
 
     async fn defer(&self, id: SearchId, next_due: i64) -> Result<(), RepoError> {
@@ -549,6 +453,20 @@ impl SearchRepository for SqliteSearchRepository {
              WHERE id = ?2 AND state IN ('pending', 'active')"
         )))
         .bind(next_due)
+        .bind(id.0)
+        .execute(&self.pool)
+        .await
+        .db()?;
+        Ok(())
+    }
+
+    async fn hold(&self, id: SearchId, earliest: i64) -> Result<(), RepoError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE searches SET
+                 next_due = MAX(next_due, ?1, COALESCE({LAST_SNAPSHOT} + {MIN_REFRESH_GAP_S}, ?1))
+             WHERE id = ?2 AND state IN ('pending', 'active')"
+        )))
+        .bind(earliest)
         .bind(id.0)
         .execute(&self.pool)
         .await

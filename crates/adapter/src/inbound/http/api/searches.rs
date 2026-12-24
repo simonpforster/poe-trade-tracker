@@ -26,7 +26,7 @@ use super::error::{ApiError, Kind, Problem, json_position};
 use super::extract::{P, Params, Q, parse_id};
 use super::service::{MaybeService, ServiceName};
 
-/// A new search is refreshed every 3 hours, the fastest there is, until demand sets its tier
+/// A new search is refreshed every 3 hours, the fastest there is, until it goes unviewed
 /// (ADR 0003).
 pub(super) const NEW_SEARCH_INTERVAL_S: u32 = MIN_REFRESH_GAP_S;
 
@@ -65,7 +65,7 @@ impl Params for UnitParam {
 /// Register a search from a link or a query. Idempotent.
 ///
 /// A search that is already tracked answers 200 and counts against no limit; if it is dormant,
-/// the registration wakes it (as a view would, so anonymous callers stay under the wake limits).
+/// the registration wakes it, as a view would.
 /// A new one answers 201 and, within the interactive share of the trade budget, is priced before
 /// the answer, so `latest` is filled; otherwise it is `pending` and its first snapshot comes with
 /// the schedule. The request may therefore wait up to 15 seconds for that first snapshot; if the
@@ -73,9 +73,9 @@ impl Params for UnitParam {
 ///
 /// Unlike `POST /searches/batch`, this wakes a tracked dormant search; the batch never does.
 ///
-/// With a service token the registration is exempt from every registration and wake limit
-/// (only the interactive limit for an immediate first snapshot still applies: the cap, or more while the schedule has slack), and `client` may
-/// name the user it is a view for. A token that is not known is a 401, never anonymous.
+/// With a service token the registration is exempt from every registration limit
+/// (only the interactive limit for an immediate first snapshot still applies: the cap, or more while the schedule has slack), and `client`
+/// may name the user it is a view for (accepted, and the registration counts as a view either way). A token that is not known is a 401, never anonymous.
 #[utoipa::path(
     post,
     path = "/api/v1/searches",
@@ -112,18 +112,13 @@ pub async fn register(
         }
         _ => ApiError::new(Kind::InvalidBody, "the body could not be read"),
     })?;
-    let (search, user) = parse_registration(&body, service.as_ref())?;
+    let search = parse_registration(&body, service.as_ref())?;
     let (record, created) = register_search(&state, client, &search, service.is_some())
         .await
         .map_err(|error| match error {
             RegisterError::RateLimited(wait) => ApiError::rate_limited(wait),
             RegisterError::Repo(error) => error.into(),
         })?;
-    if let (Some(service), Some(user)) = (&service, user) {
-        state
-            .demand
-            .record_view(record.id, ClientKey::delegated(service, user));
-    }
     let status = if created {
         StatusCode::CREATED
     } else {
@@ -164,9 +159,9 @@ pub async fn register_search(
     if let Some(record) = state.searches.find(&search.public_id()).await? {
         if service {
             // A service asking again keeps the search alive, dormant or not.
-            state.demand.record_keepalive(record.id);
+            state.demand.record_view(record.id);
         } else if record.state == SearchState::Dormant {
-            state.count_view(&record, client);
+            state.count_view(&record);
         }
         return Ok((record, false));
     }
@@ -212,7 +207,6 @@ pub async fn register_search(
             interval_s: record.interval_s,
             next_due: record.next_due,
             last_view: record.last_view,
-            demand_score: record.demand_score,
         };
         match tokio::time::timeout(
             state.first_snapshot_wait,
@@ -277,11 +271,8 @@ async fn answer(
     Ok(response)
 }
 
-/// The search and, for a service, the user it reports the registration as a view for.
-fn parse_registration(
-    body: &[u8],
-    service: Option<&ServiceName>,
-) -> Result<(Search, Option<[u8; 16]>), ApiError> {
+/// The search; a service may name a `client`, which is checked and then ignored.
+fn parse_registration(body: &[u8], service: Option<&ServiceName>) -> Result<Search, ApiError> {
     let invalid = |detail: String| ApiError::new(Kind::InvalidBody, detail);
     if let Err(error) = serde_json::from_slice::<serde_json::Value>(body) {
         return Err(invalid(format!(
@@ -295,21 +286,20 @@ fn parse_registration(
                 .into(),
         )
     })?;
-    let user = match (request.client(), service) {
-        (None, _) => None,
+    match (request.client(), service) {
+        (None, _) => {}
         (Some(_), None) => {
             return Err(ApiError::new(
                 Kind::Unauthorized,
                 "client is for service tokens: send Authorization: Bearer <token>",
             ));
         }
-        (Some(client), Some(_)) => Some(
+        (Some(client), Some(_)) => {
             parse_id(client)
-                .map_err(|_| invalid("client is not 32 lowercase hex characters".into()))?,
-        ),
-    };
-    let search = search_of(request)?;
-    Ok((search, user))
+                .map_err(|_| invalid("client is not 32 lowercase hex characters".into()))?;
+        }
+    }
+    search_of(request)
 }
 
 /// The search a registration names, from its link or its query.
@@ -344,13 +334,12 @@ pub(super) fn search_of(request: RegisterRequest) -> Result<Search, ApiError> {
 )]
 pub async fn get(
     State(state): State<ApiState>,
-    Client(client): Client,
     headers: HeaderMap,
     P(id): P<String>,
     Q(params): Q<SearchParams>,
 ) -> Result<Response, ApiError> {
     let record = find(&state, &id).await?;
-    state.count_view(&record, client);
+    state.count_view(&record);
     let latest = state.snapshots.latest_many(&[record.id]).await?;
     let body = dto::Search::new(
         &record,
@@ -381,13 +370,12 @@ pub async fn get(
 )]
 pub async fn listings(
     State(state): State<ApiState>,
-    Client(client): Client,
     headers: HeaderMap,
     P(id): P<String>,
     Q(params): Q<UnitParam>,
 ) -> Result<Response, ApiError> {
     let record = find(&state, &id).await?;
-    state.count_view(&record, client);
+    state.count_view(&record);
     let snapshot = state
         .snapshots
         .latest_many(&[record.id])

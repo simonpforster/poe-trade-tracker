@@ -4,8 +4,8 @@
 <h1>{{ league }}</h1>
 <p class="dim">{{ realm }}{% if ended %} · league ended{% endif %}</p>
 <nav class="tabs" aria-label="Sort">
-  <a href="{{ popular_href }}"{% if popular %} aria-current="page"{% endif %}>Popular</a>
-  <a href="{{ recent_href }}"{% if !popular %} aria-current="page"{% endif %}>Recent</a>
+  <a href="{{ viewed_href }}"{% if viewed %} aria-current="page"{% endif %}>Viewed</a>
+  <a href="{{ recent_href }}"{% if !viewed %} aria-current="page"{% endif %}>Recent</a>
 </nav>
 <div class="card">
 {% if tiles.is_empty() %}<p class="dim">No searches here yet.</p>{% else %}{% include "pages/tiles_fragment.html" %}{% endif %}
@@ -14,5 +14,5 @@
   {% if let Some(h) = first_href %}<a href="{{ h }}">First page</a>{% endif %}
   {% if let Some(h) = next_href %}<a href="{{ h }}" rel="next">Next page</a>{% endif %}
 </p>
-<p class="dim">Popular means the most distinct viewers over the last 7 days. Paging is approximate, because scores move while you read.</p>
+<p class="dim">Viewed means the most recently looked at. Paging is approximate, because searches move up when they are viewed while you read.</p>
 {% endblock %}

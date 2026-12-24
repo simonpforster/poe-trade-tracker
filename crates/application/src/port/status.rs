@@ -16,6 +16,10 @@ pub struct TradeState {
     /// How much longer the client holds off the site (a 429, a restriction or an open breaker).
     pub paused_for: Option<Duration>,
     pub breaker: BreakerState,
+    /// Searches the background lane sent to the site in the last hour.
+    pub background_sent_last_hour: u32,
+    /// The queue has been running a whole hour, so the count above is whole.
+    pub sent_history_complete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

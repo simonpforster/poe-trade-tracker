@@ -204,6 +204,7 @@ async fn seed(pool: &sqlx::SqlitePool) {
             let update = SearchUpdate {
                 state: SearchState::Active,
                 next_due: now + HOUR,
+                interval_s: 10_800,
             };
             snapshots.append(&snapshot, update).await.expect("stored");
         }
