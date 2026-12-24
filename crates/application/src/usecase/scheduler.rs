@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use poe_trade_tracker_domain::refresh::MIN_REFRESH_GAP_S;
+
 use crate::port::RepoError;
 use crate::port::budget::TradeBudget;
 use crate::port::clock::Clock;
@@ -39,8 +41,6 @@ const MAX_TRACKED_FAILURES: usize = 10_000;
 /// How often a search is refreshed, from its demand score.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
-    Minutes15,
-    Hour1,
     Hours3,
     Hours6,
     Hours24,
@@ -50,8 +50,6 @@ impl Tier {
     #[must_use]
     pub fn interval_s(self) -> u32 {
         match self {
-            Self::Minutes15 => 900,
-            Self::Hour1 => 3_600,
             Self::Hours3 => 10_800,
             Self::Hours6 => 21_600,
             Self::Hours24 => 86_400,
@@ -59,7 +57,7 @@ impl Tier {
     }
 
     /// Thresholds are untuned starting points (ADR 0003). A score of 0 is still 24 h:
-    /// dormancy, not the tier, ends refreshing.
+    /// dormancy, not the tier, ends refreshing. 3 h is the fastest tier there is.
     #[must_use]
     pub fn for_score(score: i64) -> Self {
         FASTER_TIERS
@@ -79,12 +77,7 @@ pub fn demand_per_hour(scores: &[i64]) -> f64 {
 }
 
 /// The tiers above the slowest, fastest first, with the lowest score that earns each.
-pub const FASTER_TIERS: [(i64, Tier); 4] = [
-    (50, Tier::Minutes15),
-    (20, Tier::Hour1),
-    (10, Tier::Hours3),
-    (8, Tier::Hours6),
-];
+pub const FASTER_TIERS: [(i64, Tier); 2] = [(20, Tier::Hours3), (8, Tier::Hours6)];
 
 /// Scheduled refreshes an hour the budget allows right now.
 #[must_use]
@@ -107,10 +100,11 @@ pub fn stretch_factor(scores: &[i64], per_hour: f64) -> f64 {
 #[must_use]
 pub fn stretched_interval_s(tier: Tier, stretch: f64) -> u32 {
     let secs = (f64::from(tier.interval_s()) * stretch).ceil();
-    Duration::try_from_secs_f64(secs)
+    let secs = Duration::try_from_secs_f64(secs)
         .ok()
         .and_then(|d| u32::try_from(d.as_secs()).ok())
-        .unwrap_or(u32::MAX)
+        .unwrap_or(u32::MAX);
+    secs.max(MIN_REFRESH_GAP_S)
 }
 
 /// What one slot did.
@@ -128,6 +122,9 @@ pub enum Step {
         retry_in_s: u64,
         pause: Option<Duration>,
     },
+    /// The last snapshot is under the refresh floor old; the search was moved out to it
+    /// and the trade site was not searched.
+    Held(SearchId),
     /// A storage failure; nothing was priced.
     Failed,
 }
@@ -299,6 +296,11 @@ impl Scheduler {
                     .saturating_add(i64::from(search.interval_s));
                 self.searches.defer(id, at).await?;
                 Ok(Step::Duplicate(id))
+            }
+            Err(PricingError::TooSoon { earliest }) => {
+                tracing::debug!(search = id.0, earliest, "held to the refresh floor");
+                self.searches.defer(id, earliest).await?;
+                Ok(Step::Held(id))
             }
             // The site was searched but the snapshot wasn't stored: wait, don't search
             // again on the next slot.

@@ -11,6 +11,7 @@ use poe_trade_tracker_application::port::search_repo::{
 };
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
+use poe_trade_tracker_domain::refresh::MIN_REFRESH_GAP_S;
 use poe_trade_tracker_domain::search::{PUBLIC_ID_BYTES, Search};
 use poe_trade_tracker_domain::state::SearchState;
 
@@ -75,7 +76,7 @@ pub(super) fn pull_forward_sql(bands: usize, ids: usize) -> String {
     }
     // A search with no snapshot yet, or under the lowest band, keeps its `next_due`
     // (the NULL falls through to the COALESCE). The snapshot index answers `MAX(taken_at)`.
-    let last = "(SELECT MAX(taken_at) FROM snapshots WHERE search_id = searches.id)";
+    let last = LAST_SNAPSHOT;
     // A `next_due` a retry backoff set (`retry_due`) is left alone, or a failing search
     // would be retried at every flush.
     format!(
@@ -85,6 +86,9 @@ pub(super) fn pull_forward_sql(bands: usize, ids: usize) -> String {
         placeholders(2 * bands + 1, ids)
     )
 }
+
+/// A search's newest snapshot time: the snapshot index answers `MAX(taken_at)`.
+const LAST_SNAPSHOT: &str = "(SELECT MAX(taken_at) FROM snapshots WHERE search_id = searches.id)";
 
 /// Reset the dormancy clock of the given ids (`now`, then the ids).
 pub(super) fn touch_sql(ids: usize) -> String {
@@ -98,7 +102,8 @@ pub(super) fn touch_sql(ids: usize) -> String {
 /// against the anonymous one (`now`, then the ids).
 pub(super) fn service_wake_sql(ids: usize) -> String {
     format!(
-        "UPDATE searches SET state = 'active', next_due = ?1, interval_s = 86400, retry_due = 0
+        "UPDATE searches SET state = 'active', interval_s = 86400, retry_due = 0,
+             next_due = MAX(?1, COALESCE({LAST_SNAPSHOT} + {MIN_REFRESH_GAP_S}, ?1))
          WHERE id IN ({}) AND state = 'dormant'",
         placeholders(2, ids)
     )
@@ -112,9 +117,11 @@ pub(super) fn ids_of_sql(ids: usize) -> String {
     )
 }
 
-/// Wake one dormant search (`now`, id, window start, cap) unless the cap is spent.
+/// Wake one dormant search (`now`, id, window start, cap, refresh floor) unless the cap is spent.
 pub(super) const WAKE_SQL: &str =
-    "UPDATE searches SET state = 'active', next_due = ?1, interval_s = 86400, retry_due = 0
+    "UPDATE searches SET state = 'active', interval_s = 86400, retry_due = 0,
+        next_due = MAX(?1, COALESCE((SELECT MAX(taken_at) FROM snapshots
+                                     WHERE search_id = searches.id) + ?5, ?1))
     WHERE id = ?2 AND state = 'dormant'
       AND (SELECT COUNT(*) FROM search_wakes WHERE at > ?3) < ?4";
 
@@ -431,6 +438,7 @@ impl SearchRepository for SqliteSearchRepository {
                     .bind(d.search.0)
                     .bind(now.saturating_sub(WAKE_WINDOW_S))
                     .bind(MAX_WAKES_PER_HOUR)
+                    .bind(i64::from(MIN_REFRESH_GAP_S))
                     .execute(&mut *tx)
                     .await
                     .db()?;
@@ -533,10 +541,13 @@ impl SearchRepository for SqliteSearchRepository {
     }
 
     async fn defer(&self, id: SearchId, next_due: i64) -> Result<(), RepoError> {
-        sqlx::query(
-            "UPDATE searches SET next_due = ?1, retry_due = ?1
-             WHERE id = ?2 AND state IN ('pending', 'active')",
-        )
+        // Never before the refresh floor: a retry must not land inside it.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE searches SET
+                 next_due = MAX(?1, COALESCE({LAST_SNAPSHOT} + {MIN_REFRESH_GAP_S}, ?1)),
+                 retry_due = MAX(?1, COALESCE({LAST_SNAPSHOT} + {MIN_REFRESH_GAP_S}, ?1))
+             WHERE id = ?2 AND state IN ('pending', 'active')"
+        )))
         .bind(next_due)
         .bind(id.0)
         .execute(&self.pool)

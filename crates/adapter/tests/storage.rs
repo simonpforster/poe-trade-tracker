@@ -209,9 +209,10 @@ async fn pricing_stores_a_snapshot_and_moves_the_search_on() {
 
     let record = f.searches.find(&s.public_id()).await.unwrap().unwrap();
     assert_eq!(record.state, SearchState::Active);
-    assert_eq!(record.next_due, T0 + 5 + 900);
-    assert_eq!(f.searches.next_due(T0 + 904, 10).await.unwrap().len(), 0);
-    assert_eq!(f.searches.next_due(T0 + 905, 10).await.unwrap().len(), 1);
+    // The search's own interval is 15 minutes; the floor holds it out to 3 hours.
+    assert_eq!(record.next_due, T0 + 5 + 10_800);
+    assert_eq!(f.searches.next_due(T0 + 10_804, 10).await.unwrap().len(), 0);
+    assert_eq!(f.searches.next_due(T0 + 10_805, 10).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -229,7 +230,7 @@ async fn a_repeated_listing_is_stored_once_across_snapshots() {
         .price(&due[0], TradePriority::Background)
         .await
         .unwrap();
-    clock.set(T0 + 900);
+    clock.set(T0 + 10_800);
     service
         .price(&due[0], TradePriority::Background)
         .await
@@ -262,7 +263,7 @@ async fn no_rates_and_no_listings_and_expired_snapshots_round_trip() {
     assert_eq!((none.outcome, none.total), (Outcome::NoListings, 0));
     assert_eq!(f.snapshots.latest_listings(id).await.unwrap().len(), 0);
 
-    clock.set(T0 + 900);
+    clock.set(T0 + 10_800);
     let gone = service
         .price(&due[0], TradePriority::Background)
         .await
@@ -290,7 +291,7 @@ async fn no_rates_and_no_listings_and_expired_snapshots_round_trip() {
         )])])),
         Arc::new(StubRateSource::with(Realm::Poe2, 300.0, &[])),
         f.snapshots.clone(),
-        Arc::new(FixedClock::at(T0 + 1_800)),
+        Arc::new(FixedClock::at(T0 + 21_600)),
     );
     let gap = no_rates
         .price(&due[0], TradePriority::Background)

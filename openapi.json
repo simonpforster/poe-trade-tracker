@@ -1333,8 +1333,6 @@
       "Tier": {
         "description": "How often a search is refreshed.",
         "enum": [
-          "15m",
-          "1h",
           "3h",
           "6h",
           "24h"

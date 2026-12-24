@@ -6,6 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use poe_trade_tracker_domain::CurrencyId;
+use poe_trade_tracker_domain::refresh::{MIN_REFRESH_GAP_S, earliest_refresh};
 use poe_trade_tracker_domain::search::Search;
 use poe_trade_tracker_domain::snapshot::{HEADLINE_LISTINGS, Outcome, median};
 use poe_trade_tracker_domain::state::SearchState;
@@ -38,6 +39,10 @@ pub enum PricingError {
     Trade(TradeError),
     #[error("{0}")]
     Repo(#[from] RepoError),
+    /// The search's last snapshot is under the refresh floor old (ADR 0003). Nothing was
+    /// searched; it may be priced again from `earliest`.
+    #[error("refreshed less than 3 hours ago; not before {earliest}")]
+    TooSoon { earliest: i64 },
 }
 
 /// The entry point the scheduler and the first-snapshot path call.
@@ -163,6 +168,18 @@ impl PriceSearch for PricingService {
         target: &DueSearch,
         priority: TradePriority,
     ) -> Result<PricedSnapshot, PricingError> {
+        // The one place every refresh passes (scheduler and first snapshot alike), so the
+        // floor holds whatever moved `next_due`. Checked before the site is searched.
+        let last = self
+            .snapshots
+            .latest_many(&[target.id])
+            .await?
+            .get(&target.id)
+            .map(|latest| latest.taken_at);
+        let earliest = earliest_refresh(last);
+        if self.clock.now() < earliest {
+            return Err(PricingError::TooSoon { earliest });
+        }
         let computed = match self.trade.listings(&target.search, priority).await {
             Ok(found) => {
                 self.compute(&target.search, found.total, found.listings)
@@ -245,7 +262,8 @@ impl PricingService {
                 },
                 SearchUpdate {
                     state,
-                    next_due: taken_at.saturating_add(i64::from(target.interval_s)),
+                    next_due: taken_at
+                        .saturating_add(i64::from(target.interval_s.max(MIN_REFRESH_GAP_S))),
                 },
             )
             .await?;
@@ -359,7 +377,8 @@ mod tests {
         assert_eq!(stored.base_per_divine, Some(300.0));
         assert_eq!(stored.taken_at, NOW);
         assert_eq!(update.state, SearchState::Active);
-        assert_eq!(update.next_due, NOW + 900);
+        // The target's 15 minute interval is under the floor.
+        assert_eq!(update.next_due, NOW + 10_800);
     }
 
     #[tokio::test]
@@ -486,6 +505,70 @@ mod tests {
         let appended = snapshots.appended.lock().unwrap();
         assert_eq!(appended[0].1.state, SearchState::Expired);
         assert_eq!(appended[0].0.base_per_divine, None);
+    }
+
+    fn stored_at(taken_at: i64) -> SnapshotToStore {
+        SnapshotToStore {
+            search: target().id,
+            taken_at,
+            outcome: Outcome::NoListings,
+            total: 0,
+            median: None,
+            cheapest: None,
+            base_per_divine: None,
+            unconverted: 0,
+            listings: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_refreshed_under_3_hours_ago_is_refused_before_the_site_is_searched() {
+        let update = SearchUpdate {
+            state: SearchState::Active,
+            next_due: NOW,
+        };
+        for (age, allowed) in [(0, false), (1, false), (10_799, false), (10_800, true)] {
+            let (service, snapshots, trade) = service(vec![found!(0, vec![])], rates());
+            snapshots
+                .append(&stored_at(NOW - age), update)
+                .await
+                .unwrap();
+            let result = service.price(&target(), TradePriority::Background).await;
+            if allowed {
+                assert!(result.is_ok(), "{age}: {result:?}");
+            } else {
+                assert_eq!(
+                    result,
+                    Err(PricingError::TooSoon {
+                        earliest: NOW - age + 10_800
+                    }),
+                    "{age}"
+                );
+                assert!(
+                    trade.priorities.lock().unwrap().is_empty(),
+                    "no search sent"
+                );
+                assert_eq!(snapshots.appended.lock().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_floor_is_per_search() {
+        let (service, snapshots, _) = service(vec![found!(0, vec![])], rates());
+        let mut other = stored_at(NOW - 60);
+        other.search = SearchId(99);
+        let update = SearchUpdate {
+            state: SearchState::Active,
+            next_due: NOW,
+        };
+        snapshots.append(&other, update).await.unwrap();
+        assert!(
+            service
+                .price(&target(), TradePriority::Background)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

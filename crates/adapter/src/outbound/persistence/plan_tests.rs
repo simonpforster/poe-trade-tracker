@@ -171,7 +171,7 @@ async fn the_active_scores_read_uses_the_partial_index() {
 #[tokio::test]
 async fn the_wake_update_seeks_by_key_and_counts_wakes_by_index() {
     let (pool, _dir) = pool().await;
-    let plan = plan(&pool, WAKE_SQL, 4).await;
+    let plan = plan(&pool, WAKE_SQL, 5).await;
     assert!(plan.contains("PRIMARY KEY"), "{plan}");
     assert!(plan.contains("search_wakes_at"), "{plan}");
 }

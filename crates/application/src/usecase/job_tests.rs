@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
+use poe_trade_tracker_domain::refresh::MIN_REFRESH_GAP_S;
 use poe_trade_tracker_domain::search::Search;
 use poe_trade_tracker_domain::state::SearchState;
 use serde_json::json;
@@ -71,31 +72,39 @@ fn rig(per_hour: f64) -> Rig {
 
 #[test]
 fn tiers_follow_the_demand_score() {
-    let tiers: Vec<_> = [100, 50, 49, 20, 10, 8, 7, 1, 0]
+    let tiers: Vec<_> = [100, 20, 19, 10, 8, 7, 1, 0]
         .map(|s| Tier::for_score(s).interval_s())
         .to_vec();
     assert_eq!(
         tiers,
         [
-            900, 900, 3_600, 3_600, 10_800, 21_600, 86_400, 86_400, 86_400
+            10_800, 10_800, 21_600, 21_600, 21_600, 86_400, 86_400, 86_400
         ]
     );
 }
 
 #[test]
+fn no_score_earns_an_interval_under_the_floor() {
+    for score in (-5..1_000).chain([i64::MAX]) {
+        assert!(Tier::for_score(score).interval_s() >= MIN_REFRESH_GAP_S);
+    }
+    // A stretch under 1 can't happen, but must not break the floor if it did.
+    assert_eq!(stretched_interval_s(Tier::Hours3, 0.5), MIN_REFRESH_GAP_S);
+    assert_eq!(stretched_interval_s(Tier::Hours3, 0.0), MIN_REFRESH_GAP_S);
+}
+
+#[test]
 fn the_stretch_is_one_until_demand_exceeds_the_share() {
-    // 67.5 an hour: 4 at 15 min (16), 8 at 1 h (8), 54 at 3 h (18), 90 at 6 h (15), 240 at 24 h (10).
-    let mut scores = vec![50; 4];
-    scores.extend([20; 8]);
-    scores.extend([10; 54]);
-    scores.extend([8; 90]);
-    scores.extend([1; 240]);
+    // 66.7 an hour: 100 at 3 h (33.3), 100 at 6 h (16.7), 400 at 24 h (16.7).
+    let mut scores = vec![20; 100];
+    scores.extend([8; 100]);
+    scores.extend([1; 400]);
     assert!((stretch_factor(&scores, 67.5) - 1.0).abs() < 1e-9);
     // Twice the searches at every tier: twice the intervals, the same ratios.
     let doubled: Vec<i64> = scores.iter().chain(&scores).copied().collect();
     let stretch = stretch_factor(&doubled, 67.5);
-    assert!((stretch - 2.0 * 67.0 / 67.5).abs() < 0.05, "{stretch}");
-    assert_eq!(stretched_interval_s(Tier::Hour1, 2.0), 7_200);
+    assert!((stretch - 2.0 * 66.67 / 67.5).abs() < 0.05, "{stretch}");
+    assert_eq!(stretched_interval_s(Tier::Hours3, 2.0), 21_600);
     assert_eq!(stretched_interval_s(Tier::Hours24, 1.0), 86_400);
 }
 
@@ -128,21 +137,21 @@ async fn prices_the_longest_overdue_in_the_background_lane_with_its_tier() {
     assert_eq!(r.scheduler.step().await, Step::Priced(SearchId(2)));
     let calls = r.pricing.calls.lock().unwrap().clone();
     assert_eq!(calls[0].1, 86_400);
-    assert_eq!(calls[1].1, 900, "a score of 60 is the 15 minute tier");
+    assert_eq!(calls[1].1, 10_800, "a score of 60 is the 3 hour tier");
     assert!(calls.iter().all(|c| c.2 == TradePriority::Background));
-    assert_eq!(r.searches.get(SearchId(2)).unwrap().next_due, NOW + 900);
+    assert_eq!(r.searches.get(SearchId(2)).unwrap().next_due, NOW + 10_800);
 }
 
 #[tokio::test]
 async fn stretches_every_interval_when_demand_exceeds_the_budget() {
-    // 4 searches at 15 min is 16 an hour against a share of 0.75 × 8 = 6.
-    let r = rig(8.0);
-    for n in 1..=4 {
+    // 12 searches at 3 h is 4 an hour against the smallest share, 1.
+    let r = rig(1.0);
+    for n in 1..=12 {
         r.searches.add(search(n, 50));
     }
     r.scheduler.step().await;
     let interval = r.pricing.calls.lock().unwrap()[0].1;
-    assert!((2_400..=2_401).contains(&interval), "{interval}");
+    assert!((43_200..=43_201).contains(&interval), "{interval}");
 }
 
 #[tokio::test]
@@ -153,11 +162,11 @@ async fn publishes_the_stretch_it_priced_with() {
     let scheduler = Scheduler::new(
         searches.clone(),
         Arc::new(RecordingPricing::new(searches.clone(), clock.clone())),
-        Arc::new(FixedBudget::of(8.0)),
+        Arc::new(FixedBudget::of(1.0)),
         clock,
     )
     .with_report(report.clone());
-    for n in 1..=4 {
+    for n in 1..=12 {
         searches.add(search(n, 50));
     }
     scheduler.step().await;
@@ -169,9 +178,9 @@ async fn publishes_the_stretch_it_priced_with() {
     .status();
     let seen = status.scheduler.observed.unwrap();
     assert!(status.scheduler.running);
-    assert!((seen.demand_per_hour - 16.0).abs() < 1e-9);
-    assert!((seen.share_per_hour - 6.0).abs() < 1e-9);
-    assert!((seen.stretch_factor - 16.0 / 6.0).abs() < 1e-9);
+    assert!((seen.demand_per_hour - 4.0).abs() < 1e-9);
+    assert!((seen.share_per_hour - 1.0).abs() < 1e-9);
+    assert!((seen.stretch_factor - 4.0).abs() < 1e-9);
     assert_eq!(seen.at, NOW);
 }
 
@@ -293,6 +302,21 @@ async fn a_duplicate_snapshot_is_ignored() {
         .push_back(Err(PricingError::Repo(RepoError::Duplicate("x".into()))));
     assert_eq!(r.scheduler.step().await, Step::Duplicate(SearchId(1)));
     assert_eq!(r.searches.get(SearchId(1)).unwrap().next_due, NOW + 86_400);
+}
+
+#[tokio::test]
+async fn a_search_under_the_floor_is_held_out_to_the_earliest_second_without_a_failure() {
+    let r = rig(90.0);
+    r.searches.add(search(1, 0));
+    let earliest = NOW + 5_000;
+    r.pricing
+        .script
+        .lock()
+        .unwrap()
+        .push_back(Err(PricingError::TooSoon { earliest }));
+    assert_eq!(r.scheduler.step().await, Step::Held(SearchId(1)));
+    assert_eq!(r.searches.get(SearchId(1)).unwrap().next_due, earliest);
+    assert_eq!(r.scheduler.step().await, Step::Idle);
 }
 
 #[tokio::test]
@@ -473,14 +497,14 @@ async fn the_flush_pulls_forward_with_the_tiers_stretched_by_the_load() {
     let clock = Arc::new(FixedClock::at(NOW));
     let counter = Arc::new(DemandCounter::new(clock.clone()));
     let repo = Arc::new(MemSearches::default());
-    // 67.5 an hour scheduled, and eight searches at 15 minutes: 32 an hour, no stretch.
+    // 67.5 an hour scheduled, and 100 searches at 3 hours: 33 an hour, no stretch.
     let flush = DemandFlush::new(
         counter.clone(),
         repo.clone(),
         clock.clone(),
         Arc::new(FixedBudget::of(90.0)),
     );
-    for n in 0..8 {
+    for n in 0..100 {
         repo.add(search(n, 60));
     }
     // Nothing grew: no pull, so a quiet flush never takes the write lock for it.
@@ -496,12 +520,9 @@ async fn the_flush_pulls_forward_with_the_tiers_stretched_by_the_load() {
         .iter()
         .map(|b| (b.min_score, b.interval_s))
         .collect();
-    assert_eq!(
-        intervals,
-        [(50, 900), (20, 3_600), (10, 10_800), (8, 21_600)]
-    );
+    assert_eq!(intervals, [(20, 10_800), (8, 21_600)]);
 
-    // Twice the load the budget holds: every interval doubles.
+    // More load than the budget holds: every interval stretches.
     let busy = DemandFlush::new(
         counter.clone(),
         repo.clone(),
@@ -511,10 +532,9 @@ async fn the_flush_pulls_forward_with_the_tiers_stretched_by_the_load() {
     counter.record_view(SearchId(4), viewer);
     busy.flush().await.unwrap();
     let pulls = repo.pulls.lock().unwrap().clone();
-    assert_eq!(
-        pulls[1].0[0].interval_s,
-        stretched_interval_s(Tier::Minutes15, 32.0 / 22.5)
-    );
+    let expected = stretched_interval_s(Tier::Hours3, (100.0 / 3.0) / 22.5);
+    assert!(pulls[1].0[0].interval_s.abs_diff(expected) <= 1);
+    assert!(pulls[1].0[0].interval_s > 10_800, "stretched, not floored");
 }
 
 fn unpriced(listings: &[(f64, &str, Option<f64>)]) -> UnpricedSnapshot {

@@ -253,7 +253,7 @@ async fn registering_creates_then_finds_and_prices_through_the_interactive_lane(
     assert_eq!(body["league"], "Standard");
     assert_eq!(body["label"], "Divine Orb");
     assert_eq!(body["state"], "active");
-    assert_eq!(body["tier"], "1h");
+    assert_eq!(body["tier"], "3h");
     assert_eq!(body["latest"]["outcome"], "priced");
     assert_eq!(body["latest"]["median"], 600.0);
     assert_eq!(body["latest"]["cheapest"], 500.0);
@@ -358,7 +358,7 @@ async fn the_interactive_cap_and_trade_failures_leave_a_pending_search() {
     let body = capped.json();
     assert_eq!(body["state"], "pending");
     assert!(body["latest"].is_null());
-    assert_eq!(body["tier"], "1h");
+    assert_eq!(body["tier"], "3h");
     assert_eq!(body["next_refresh_at"], T0);
     assert_eq!(
         api.trade.priorities.lock().unwrap().len(),
