@@ -14,6 +14,7 @@ use super::common::{
     range_choices, realm_name, suffix_ids, switch_query, unit_choices,
 };
 use super::currency::icon;
+use super::tiles::ItemView;
 use crate::inbound::http::api::parse_id;
 use crate::inbound::http::chart::{MAX_COMPARED, Series, Spec, compare};
 
@@ -29,6 +30,7 @@ struct Item {
     label: String,
     league: String,
     realm: &'static str,
+    cheapest: Option<ItemView>,
 }
 
 #[derive(Template)]
@@ -61,10 +63,18 @@ pub async fn compare_page(
     let league = span_of_leagues(&state, &records).await?;
     let window = Window::new(range, now, league.as_ref());
     let search_ids: Vec<_> = records.iter().map(|r| r.id).collect();
-    let history = state
-        .snapshots
-        .history_many(&search_ids, window.from, window.to, window.resolution)
-        .await?;
+    let (history, latest) = tokio::join!(
+        state
+            .snapshots
+            .history_many(&search_ids, window.from, window.to, window.resolution),
+        state.snapshots.latest_many(&search_ids),
+    );
+    let history = history?;
+    // The items are decoration: the chart stands without them.
+    let latest = latest.unwrap_or_else(|error| {
+        tracing::warn!(%error, "compare: no cheapest items");
+        std::collections::HashMap::default()
+    });
 
     let histories: Vec<&[_]> = records
         .iter()
@@ -114,6 +124,7 @@ pub async fn compare_page(
                 label: r.label.clone(),
                 league: r.league.to_string(),
                 realm: realm_name(r.realm),
+                cheapest: latest.get(&r.id).and_then(ItemView::of),
             })
             .collect(),
     };
