@@ -102,4 +102,4 @@ See `docs/deploy.md`: R2 and Litestream, the prod compose, Cloudflare cache rule
 ## Docs
 
 - `docs/deploy.md` — deployment and operations guide
-- `docs/adr/` — Architecture Decision Records (0001 foundations, 0002 storage, 0003 budget policy and REST API)
+- `docs/adr/` — Architecture Decision Records (0001 foundations, 0002 storage, 0003 budget policy and REST API); the API principles every API addition is judged against are in ADR 0003 Part 2, "API principles"
