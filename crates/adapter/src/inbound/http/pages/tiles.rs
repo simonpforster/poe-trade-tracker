@@ -34,7 +34,11 @@ impl ItemView {
     pub fn of(latest: &LatestSnapshot) -> Option<Self> {
         let item = latest.cheapest.and(latest.cheapest_item.as_ref())?;
         Some(Self {
-            name: item.name.clone().unwrap_or_else(|| item.type_line.clone()),
+            name: item
+                .name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| item.type_line.clone()),
             icon: item.icon.clone(),
         })
     }

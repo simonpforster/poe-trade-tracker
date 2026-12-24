@@ -63,12 +63,15 @@ pub async fn compare_page(
     let league = span_of_leagues(&state, &records).await?;
     let window = Window::new(range, now, league.as_ref());
     let search_ids: Vec<_> = records.iter().map(|r| r.id).collect();
-    let (history, latest) = tokio::try_join!(
+    let (history, latest) = tokio::join!(
         state
             .snapshots
             .history_many(&search_ids, window.from, window.to, window.resolution),
         state.snapshots.latest_many(&search_ids),
-    )?;
+    );
+    let history = history?;
+    // The items are decoration: the chart stands without them.
+    let latest = latest.unwrap_or_default();
 
     let histories: Vec<&[_]> = records
         .iter()

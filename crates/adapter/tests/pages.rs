@@ -613,12 +613,11 @@ async fn browse_pages_by_keyset_and_sorts() {
         12,
         "an icon on each row"
     );
-    assert!(
-        first.matches(r#"class="it" src"#).count() == 12
-            && first
-                .matches(r#"alt="" width="24" height="24" loading="lazy""#)
-                .count()
-                == 8,
+    assert_eq!(
+        first
+            .matches(r#"alt="" width="24" height="24" loading="lazy""#)
+            .count(),
+        8,
         "the first rows load at once, the rest lazily"
     );
     assert!(!first.contains("Elsewhere"));
