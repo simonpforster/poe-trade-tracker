@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::league::League;
-use poe_trade_tracker_domain::search::Search;
+use poe_trade_tracker_domain::search::{Search, SearchError};
 
 use super::common::{Client, PageError, PagesState, hex};
 use crate::inbound::http::api::{RegisterError, register_search};
@@ -24,6 +24,13 @@ pub struct FormView {
     pub realm: String,
     pub league: String,
     pub error: Option<String>,
+}
+
+impl FormView {
+    /// Pasted JSON is the only input that uses the game and league fields, so they stay in sight.
+    pub fn json_pasted(&self) -> bool {
+        self.input.trim_start().starts_with('{')
+    }
 }
 
 #[derive(Template)]
@@ -91,6 +98,10 @@ pub async fn submit(
     };
     let search = match Search::from_input(&posted.input, realm.zip(league)) {
         Ok(search) => search,
+        Err(SearchError::MissingRealmOrLeague) => {
+            let error = "A pasted query needs a game and a league. Open \"Pasting query JSON?\" below and choose them.";
+            return render(StatusCode::BAD_REQUEST, view(error.into()), None);
+        }
         Err(error) => return render(StatusCode::BAD_REQUEST, view(error.to_string()), None),
     };
     match register_search(&state, client, &search, false).await {
