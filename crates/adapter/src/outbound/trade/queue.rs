@@ -11,13 +11,11 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::Instant;
 
 use poe_trade_tracker_application::port::budget::TradeBudget;
-use poe_trade_tracker_application::port::items::TradeItems;
 use poe_trade_tracker_application::port::league_source::TradeLeagues;
 use poe_trade_tracker_application::port::status::{BreakerState, TradeState, TradeStatus};
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority, TradeSearch,
 };
-use poe_trade_tracker_domain::items::ItemList;
 use poe_trade_tracker_domain::realm::Realm;
 use poe_trade_tracker_domain::search::Search;
 
@@ -45,14 +43,12 @@ type Reply = Result<SearchListings, TradeError>;
 enum Request {
     Search(Search),
     Leagues(Realm),
-    Items(Realm),
 }
 
 #[derive(Debug, Clone)]
 enum Found {
     Listings(SearchListings),
     Leagues(Vec<String>),
-    Items(Arc<ItemList>),
 }
 
 type Answer = Result<Found, TradeError>;
@@ -69,12 +65,6 @@ pub trait Upstream: Send + Sync + 'static {
     async fn leagues(&self, _realm: Realm) -> Result<Vec<String>, TradeError> {
         Err(TradeError::Unavailable(
             "league lists aren't supported".into(),
-        ))
-    }
-    /// The site's item names for a realm.
-    async fn items(&self, _realm: Realm) -> Result<Arc<ItemList>, TradeError> {
-        Err(TradeError::Unavailable(
-            "item names aren't supported".into(),
         ))
     }
     /// The circuit breaker's state, for the status.
@@ -459,7 +449,6 @@ async fn send<U: Upstream>(shared: &Shared<U>, request: &Request, lane: Lane) ->
         let reply = match request {
             Request::Search(search) => shared.upstream.run(search).await.map(Found::Listings),
             Request::Leagues(realm) => shared.upstream.leagues(*realm).await.map(Found::Leagues),
-            Request::Items(realm) => shared.upstream.items(*realm).await.map(Found::Items),
         };
         // A refusal by the breaker or the limiter never reached the site; a 429 did.
         if lane == Lane::Background
@@ -472,11 +461,6 @@ async fn send<U: Upstream>(shared: &Shared<U>, request: &Request, lane: Lane) ->
             return None;
         }
         match reply {
-            // The item types are never urgent and their policy isn't the searches': the
-            // caller (a job with its own backoff) hears of the limit; the queue isn't held.
-            Err(error @ TradeError::RateLimited { .. }) if matches!(request, Request::Items(_)) => {
-                return Some(Err(error));
-            }
             Err(TradeError::RateLimited { retry_after_secs })
                 if holds < MAX_LIMIT_HOLDS && Duration::from_secs(retry_after_secs) <= MAX_HOLD =>
             {
@@ -532,9 +516,7 @@ impl<U: Upstream> TradeSearch for QueuedTradeSearch<U> {
             .await?
         {
             Found::Listings(listings) => Ok(listings),
-            Found::Leagues(_) | Found::Items(_) => {
-                Err(TradeError::InvalidResponse("unexpected answer".into()))
-            }
+            Found::Leagues(_) => Err(TradeError::InvalidResponse("unexpected answer".into())),
         }
     }
 }
@@ -548,25 +530,7 @@ impl<U: Upstream> TradeLeagues for QueuedTradeSearch<U> {
             .await?
         {
             Found::Leagues(names) => Ok(names),
-            Found::Listings(_) | Found::Items(_) => {
-                Err(TradeError::InvalidResponse("unexpected answer".into()))
-            }
-        }
-    }
-}
-
-#[async_trait]
-impl<U: Upstream> TradeItems for QueuedTradeSearch<U> {
-    /// Always the background lane: the names are never urgent.
-    async fn items(&self, realm: Realm) -> Result<Arc<ItemList>, TradeError> {
-        match self
-            .submit(Request::Items(realm), TradePriority::Background)
-            .await?
-        {
-            Found::Items(list) => Ok(list),
-            Found::Listings(_) | Found::Leagues(_) => {
-                Err(TradeError::InvalidResponse("unexpected answer".into()))
-            }
+            Found::Listings(_) => Err(TradeError::InvalidResponse("unexpected answer".into())),
         }
     }
 }

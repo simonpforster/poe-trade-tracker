@@ -8,7 +8,7 @@
         }
       },
       "Cache-Control": {
-        "description": "How long the answer may be reused: a minute for recent data (then served stale while it is fetched again), five for leagues and the spec, an hour for item types, `immutable` for closed history ranges, `public, max-age=15` for the status, `no-store` for registration.",
+        "description": "How long the answer may be reused: a minute for recent data (then served stale while it is fetched again), five for leagues and the spec, `immutable` for closed history ranges, `public, max-age=15` for the status, `no-store` for registration.",
         "schema": {
           "type": "string"
         }
@@ -527,71 +527,6 @@
           "base_type",
           "rarity",
           "icon"
-        ],
-        "type": "object"
-      },
-      "ItemTypeCategory": {
-        "properties": {
-          "entries": {
-            "items": {
-              "$ref": "#/components/schemas/ItemTypeEntry"
-            },
-            "type": "array"
-          },
-          "id": {
-            "example": "gem",
-            "type": "string"
-          },
-          "label": {
-            "example": "Gems",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "label",
-          "entries"
-        ],
-        "type": "object"
-      },
-      "ItemTypeEntry": {
-        "properties": {
-          "base_type": {
-            "description": "The base type, or the gem's name.",
-            "example": "Leather Belt",
-            "type": "string"
-          },
-          "name": {
-            "description": "The unique's name; null when the entry has none.",
-            "example": "Headhunter",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "base_type",
-          "name"
-        ],
-        "type": "object"
-      },
-      "ItemTypeList": {
-        "description": "A realm's item types as the trade site lists them. `Last-Modified` says when the service fetched them.",
-        "properties": {
-          "categories": {
-            "items": {
-              "$ref": "#/components/schemas/ItemTypeCategory"
-            },
-            "type": "array"
-          },
-          "realm": {
-            "$ref": "#/components/schemas/RealmName"
-          }
-        },
-        "required": [
-          "realm",
-          "categories"
         ],
         "type": "object"
       },
@@ -1495,102 +1430,10 @@
       "name": ""
     },
     "title": "poe-trade-tracker",
-    "version": "1.11.0"
+    "version": "1.12.0"
   },
   "openapi": "3.1.0",
   "paths": {
-    "/api/v1/item-types": {
-      "get": {
-        "description": "The service fetches them from the trade site once at start and then daily; `Last-Modified`\nis when it last did. Does not count as a view.",
-        "operationId": "list_item_types",
-        "parameters": [
-          {
-            "description": "poe1 or poe2.",
-            "in": "query",
-            "name": "realm",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/RealmName"
-            }
-          },
-          {
-            "description": "Only this category, e.g. `gem`. Without it every category comes back, which is\nlarge (tens of thousands of entries). An id the realm doesn't list is a 400.",
-            "in": "query",
-            "name": "category",
-            "required": false,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ItemTypeList"
-                }
-              }
-            },
-            "description": "The entries by category, in the trade site's order.",
-            "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/Cache-Control"
-              },
-              "ETag": {
-                "$ref": "#/components/headers/ETag"
-              },
-              "Last-Modified": {
-                "description": "When the service fetched the list; If-Modified-Since is honoured when no If-None-Match is sent.",
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Vary": {
-                "$ref": "#/components/headers/Vary"
-              }
-            }
-          },
-          "304": {
-            "$ref": "#/components/responses/NotModified"
-          },
-          "400": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "Missing or bad realm, or a category the realm doesn't list."
-          },
-          "503": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "The first fetch from the trade site hasn't succeeded yet (with Retry-After), or the sync is switched off in this deployment (without it).",
-            "headers": {
-              "Retry-After": {
-                "description": "Seconds until it is worth asking again; absent when the sync is switched off.",
-                "schema": {
-                  "format": "int64",
-                  "minimum": 0,
-                  "type": "integer"
-                }
-              }
-            }
-          }
-        },
-        "summary": "The item types and gems the trade site lists for a realm.",
-        "tags": [
-          "item-types"
-        ]
-      }
-    },
     "/api/v1/latest": {
       "get": {
         "description": "Does not count as a view of any of them.",
@@ -2596,10 +2439,6 @@
     {
       "description": "Leagues and the searches in them.",
       "name": "leagues"
-    },
-    {
-      "description": "The base types, uniques and gems the trade site knows.",
-      "name": "item-types"
     },
     {
       "description": "How the trade budget is spent and whether the service is held back.",

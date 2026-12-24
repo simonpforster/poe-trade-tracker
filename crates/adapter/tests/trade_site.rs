@@ -11,7 +11,6 @@ use axum::http::StatusCode;
 use poe_trade_tracker_adapter::outbound::trade::{
     BreakerConfig, PoeTradeClient, QueuedTradeSearch,
 };
-use poe_trade_tracker_application::port::items::TradeItems;
 use poe_trade_tracker_application::port::league_source::TradeLeagues;
 use poe_trade_tracker_application::port::status::{BreakerPhase, TradeStatus};
 use poe_trade_tracker_application::port::trade_search::{TradeError, TradePriority, TradeSearch};
@@ -185,43 +184,6 @@ async fn shutting_the_app_down_stops_the_queue() {
     assert_eq!(site.served(), []);
 }
 
-#[tokio::test]
-async fn a_429_on_item_types_is_kept_to_its_own_key_and_does_not_hold_searches() {
-    let site = StubSite::start(separate()).await;
-    let (app, _dir) = app_for(&site).await;
-    let started = std::time::Instant::now();
-
-    let limited = app.trade.items(Realm::Poe2).await;
-    assert!(
-        matches!(limited, Err(TradeError::RateLimited { .. })),
-        "{limited:?}"
-    );
-    assert_eq!(site.over_limit(), 1);
-    // The 429 was recorded against the items key: asking again is refused without a send.
-    let again = app.trade.items(Realm::Poe2).await;
-    assert!(
-        matches!(again, Err(TradeError::RateLimited { .. })),
-        "{again:?}"
-    );
-    assert_eq!(site.over_limit(), 1, "the second request was not sent");
-
-    // Searches, on their own policy, go out at once.
-    let league = League::new("Standard").unwrap();
-    let search = Search::new(Realm::Poe2, league, json!({"term": "item"})).unwrap();
-    let found = app
-        .trade
-        .listings(&search, TradePriority::Interactive)
-        .await
-        .unwrap();
-    assert_eq!(found.total, 345);
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
-    assert_eq!(site.over_limit(), 1);
-}
-
 /// A queue in front of `site` whose breaker opens after three failures in a row.
 fn queue_with_breaker(site: &StubSite) -> QueuedTradeSearch {
     let ms = Duration::from_millis;
@@ -260,7 +222,7 @@ async fn a_failing_site_opens_the_breaker_and_nothing_is_sent_until_a_probe_reco
     for priority in [TradePriority::Background, TradePriority::Interactive] {
         assert!(is_open(&trade.listings(&search, priority).await));
     }
-    assert!(is_open(&trade.items(Realm::Poe2).await));
+    assert!(is_open(&trade.leagues(Realm::Poe2).await));
     assert!(is_open(&trade.leagues(Realm::Poe1).await));
     assert_eq!(
         site.arrived(),
@@ -348,50 +310,6 @@ async fn open_then_half_open(site: &StubSite, trade: &QueuedTradeSearch, search:
     site.fail_with(None);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::HalfOpen);
-}
-
-#[tokio::test]
-async fn item_type_429s_stay_out_of_the_breaker_and_free_a_half_open_probe() {
-    let site = StubSite::start(separate()).await;
-    // One failure would open it, so any 429 that counted would show.
-    let trade = queue_opening_after(&site, 1);
-    let search = Search::from_link(POE2_LINK).unwrap();
-    for _ in 0..3 {
-        let limited = trade.items(Realm::Poe2).await;
-        assert!(
-            matches!(limited, Err(TradeError::RateLimited { .. })),
-            "{limited:?}"
-        );
-    }
-    assert_eq!(
-        site.over_limit(),
-        1,
-        "the first was sent, the rest refused here"
-    );
-    let state = trade.trade_status().breaker;
-    assert_eq!(
-        (state.phase, state.consecutive_failures),
-        (BreakerPhase::Closed, 0)
-    );
-    trade
-        .listings(&search, TradePriority::Background)
-        .await
-        .unwrap();
-
-    // As the half-open probe, the 429 must not leave the breaker waiting for it.
-    let trade = queue_opening_after(&site, 3);
-    open_then_half_open(&site, &trade, &search).await;
-    let limited = trade.items(Realm::Poe1).await;
-    assert!(
-        matches!(limited, Err(TradeError::RateLimited { .. })),
-        "{limited:?}"
-    );
-    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::HalfOpen);
-    trade
-        .listings(&search, TradePriority::Background)
-        .await
-        .unwrap();
-    assert_eq!(trade.trade_status().breaker.phase, BreakerPhase::Closed);
 }
 
 #[tokio::test]

@@ -10,7 +10,6 @@ mod extract;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
 mod history;
-mod item_types;
 mod leagues;
 mod limits;
 mod openapi;
@@ -35,7 +34,6 @@ use poe_trade_tracker_application::port::demand::DemandRecorder;
 use poe_trade_tracker_application::port::league_repo::LeagueRepository;
 use poe_trade_tracker_application::port::search_repo::{SearchRecord, SearchRepository};
 use poe_trade_tracker_application::port::snapshot_repo::SnapshotRepository;
-use poe_trade_tracker_application::usecase::items::ItemCatalog;
 use poe_trade_tracker_application::usecase::pricing::PriceSearch;
 use poe_trade_tracker_application::usecase::status::ReadStatus;
 
@@ -69,12 +67,10 @@ pub struct ApiState {
     pub pricing: Arc<dyn PriceSearch>,
     pub demand: Arc<dyn DemandRecorder>,
     pub status: Arc<dyn ReadStatus>,
-    pub items: Arc<ItemCatalog>,
     pub clock: Arc<dyn Clock>,
     /// How long a registration waits for the first snapshot before answering `pending`.
     pub first_snapshot_wait: Duration,
     pub(crate) limits: Arc<limits::Limits>,
-    pub(crate) item_types: Arc<item_types::Rendered>,
     pub(crate) clients: Arc<client::ClientResolver>,
     pub(crate) service_tokens: Arc<service::ServiceTokens>,
 }
@@ -87,7 +83,6 @@ pub struct ApiPorts {
     pub pricing: Arc<dyn PriceSearch>,
     pub demand: Arc<dyn DemandRecorder>,
     pub status: Arc<dyn ReadStatus>,
-    pub items: Arc<ItemCatalog>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -101,11 +96,9 @@ impl ApiState {
             pricing: ports.pricing,
             demand: ports.demand,
             status: ports.status,
-            items: ports.items,
             clock: ports.clock,
             first_snapshot_wait: FIRST_SNAPSHOT_WAIT,
             limits: Arc::new(limits::Limits::new(config)),
-            item_types: Arc::default(),
             clients: Arc::new(client::ClientResolver::new(config)),
             service_tokens: Arc::new(service::ServiceTokens::new(config)),
         }
@@ -149,7 +142,6 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/leagues/{realm}/{league}/searches",
             read(leagues::browse),
         )
-        .route("/api/v1/item-types", read(item_types::get))
         .route("/api/v1/status", read(status::get))
         .route("/api/v1/openapi.json", read(openapi::serve))
         .route("/api/v1/docs", read(docs::page))

@@ -11,7 +11,7 @@
 
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::{Arc, PoisonError};
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,19 +23,17 @@ use poe_trade_tracker_application::port::status::{BreakerPhase, BreakerState};
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority, TradeSearch,
 };
-use poe_trade_tracker_domain::items::ItemList;
 use poe_trade_tracker_domain::realm::Realm;
 use poe_trade_tracker_domain::search::Search;
 
 mod codec;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
-mod items;
 mod limits;
 mod listings;
 mod queue;
 
-use codec::{encode_component, fetch_path, items_path, leagues_path, search_body, search_path};
+use codec::{encode_component, fetch_path, leagues_path, search_body, search_path};
 use limits::{DEFAULT_RETRY, RateLimiter};
 use listings::{FetchResult, LeaguesResult, SearchResult};
 pub use poe_trade_tracker_circuit_breaker::BreakerConfig;
@@ -51,9 +49,6 @@ const MAX_BODY_BYTES: usize = 1 << 20;
 /// where a query up to 64 KiB (ADR 0001) makes a long one; the site's own
 /// limit on URLs applies beyond this.
 const MAX_QUERY_ID_LEN: usize = 32 * 1024;
-/// The item names are the one large body. The real size isn't known offline (an estimate is
-/// 1 to 1.5 MiB), so this is generous: the parser's own caps bound what is kept.
-const MAX_ITEMS_BYTES: usize = 16 << 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// The fetch endpoint takes at most 10 ids.
 const FETCH_LISTINGS: usize = 10;
@@ -73,8 +68,6 @@ enum Endpoint {
     Fetch(Realm),
     /// Static data such as the league list.
     Data(Realm),
-    /// The item names: a policy of its own until the site's header says which one it shares.
-    Items(Realm),
 }
 
 pub struct PoeTradeClient {
@@ -177,26 +170,14 @@ impl PoeTradeClient {
     async fn send(
         &self,
         endpoint: Endpoint,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, TradeError> {
-        self.send_within(endpoint, request, MAX_INLINE_WAIT, &self.retry_backoffs)
-            .await
-    }
-
-    /// [`Self::send`], waiting at most `max_wait` for a rate-limit window and trying again
-    /// after each of `backoffs` when the site fails the request.
-    async fn send_within(
-        &self,
-        endpoint: Endpoint,
         mut request: reqwest::RequestBuilder,
-        max_wait: Duration,
-        backoffs: &[Duration],
     ) -> Result<reqwest::Response, TradeError> {
+        let backoffs = &self.retry_backoffs;
         let mut failures = 0;
         let mut last_failure: Option<TradeError> = None;
         loop {
             let again = request.try_clone();
-            let outcome = self.send_once(endpoint, request, max_wait).await;
+            let outcome = self.send_once(endpoint, request, MAX_INLINE_WAIT).await;
             // Requests did reach the site, so say how it failed them, not that we stopped.
             if let (Err(TradeError::CircuitOpen { .. }), Some(failure)) = (&outcome, &last_failure)
             {
@@ -286,14 +267,7 @@ impl PoeTradeClient {
         }
         if too_many {
             let wait = pause.unwrap_or(DEFAULT_RETRY);
-            // The item types have a policy and a backoff of their own (see the queue): their
-            // 429s must not stop the searches.
-            if matches!(endpoint, Endpoint::Items(_)) {
-                // Not counted, and not an answer either: a half-open probe is free again.
-                self.breaker().release_probe();
-            } else {
-                self.site_failed(Some(wait));
-            }
+            self.site_failed(Some(wait));
             return Err(refused(wait));
         }
         // A block (the IP, the User-Agent) pauses the whole policy for long,
@@ -403,36 +377,6 @@ impl Upstream for PoeTradeClient {
         let body: LeaguesResult = self.body(response).await?;
         self.site_answered();
         Ok(body.names())
-    }
-
-    async fn items(&self, realm: Realm) -> Result<Arc<ItemList>, TradeError> {
-        let url = format!("{}{}", self.base_url, items_path(realm));
-        // No waiting for a window and no retries: the job has its own backoff, and the worker
-        // is better spent on searches.
-        let response = self
-            .send_within(
-                Endpoint::Items(realm),
-                self.http.get(&url),
-                Duration::ZERO,
-                &[],
-            )
-            .await?;
-        let status = response.status();
-        if !status.is_success() {
-            // `send` retried 5xx already; what is left is the site failing or refusing.
-            return Err(TradeError::Unavailable(format!(
-                "{} returned {status}",
-                response.url()
-            )));
-        }
-        let body = self.read(body_bytes(response, MAX_ITEMS_BYTES).await)?;
-        self.site_answered();
-        tracing::info!(
-            realm = realm.as_str(),
-            bytes = body.len(),
-            "item types downloaded"
-        );
-        self.read(items::parse_items(&body)).map(Arc::new)
     }
 
     fn sustained_searches_per_hour(&self) -> Option<f64> {

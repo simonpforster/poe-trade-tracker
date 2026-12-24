@@ -1,7 +1,6 @@
 pub mod budget;
 pub mod clock;
 pub mod demand;
-pub mod items;
 pub mod league_repo;
 pub mod league_source;
 pub mod rate_source;
