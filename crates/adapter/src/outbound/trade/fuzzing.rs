@@ -10,7 +10,6 @@ use poe_trade_tracker_domain::item::{Item, MAX_ICON, MAX_PROPERTIES, MAX_TEXT, M
 use poe_trade_tracker_domain::realm::Realm;
 
 use super::Endpoint;
-use super::items::{MAX_CATEGORIES, MAX_ENTRIES, MAX_STRING, MAX_TOTAL_ENTRIES, parse_items};
 use super::limits::{MAX_WAIT, RateLimiter, retry_after};
 use super::listings::{FetchResult, LeaguesResult, SearchResult, fill};
 
@@ -69,36 +68,6 @@ pub(super) fn assert_item_within_allowlist(item: &Item) {
     }
 }
 
-/// A `data/items` body: whatever it says, the list stays within its caps and holds no odd string.
-///
-/// # Panics
-///
-/// When an invariant breaks: that is the finding.
-pub fn items_response(data: &[u8]) {
-    let Ok(list) = parse_items(data) else {
-        return;
-    };
-    let sound =
-        |s: &str| !s.trim().is_empty() && s.len() <= MAX_STRING && !s.chars().any(char::is_control);
-    assert!(!list.categories.is_empty() && list.categories.len() <= MAX_CATEGORIES);
-    let mut total = 0;
-    for category in &list.categories {
-        assert!(sound(&category.id) && sound(&category.label));
-        assert!(!category.entries.is_empty() && category.entries.len() <= MAX_ENTRIES);
-        total += category.entries.len();
-        let mut known = std::collections::HashSet::new();
-        for entry in &category.entries {
-            assert!(
-                known.insert((&entry.base_type, &entry.name)),
-                "a repeated row"
-            );
-            assert!(sound(&entry.base_type));
-            assert!(entry.name.as_deref().is_none_or(sound));
-        }
-    }
-    assert!(total <= MAX_TOTAL_ENTRIES);
-}
-
 /// `Name: value` lines, the way a response's headers arrive. Lines that aren't headers are
 /// skipped.
 pub(crate) fn header_lines(text: &str) -> HeaderMap {
@@ -141,11 +110,10 @@ pub fn rate_limit_headers(data: &[u8]) {
         } else {
             Realm::Poe2
         };
-        let endpoint = match step % 4 {
+        let endpoint = match step % 3 {
             0 => Endpoint::Search(realm),
             1 => Endpoint::Fetch(realm),
-            2 => Endpoint::Data(realm),
-            _ => Endpoint::Items(realm),
+            _ => Endpoint::Data(realm),
         };
         elapsed += Duration::from_millis(u64::from(step));
         let now = start + elapsed;
@@ -190,7 +158,6 @@ mod tests {
         fn any_bytes_keep_the_invariants(data in prop::collection::vec(any::<u8>(), 0..400)) {
             trade_response(&data);
             rate_limit_headers(&data);
-            items_response(&data);
         }
 
         #[test]
@@ -288,7 +255,6 @@ mod tests {
         for (target, run) in [
             ("trade_response", trade_response as fn(&[u8])),
             ("rate_limit_headers", rate_limit_headers),
-            ("items_response", items_response),
         ] {
             let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../fuzz/corpus")

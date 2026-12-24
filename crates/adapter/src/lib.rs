@@ -36,12 +36,10 @@ use poe_trade_tracker_application::port::snapshot_repo::SnapshotRepository;
 use poe_trade_tracker_application::port::trade_search::TradeError;
 use poe_trade_tracker_application::usecase::demand::{DemandCounter, DemandFlush};
 use poe_trade_tracker_application::usecase::fill::{FillConfig, NoRatesFill};
-use poe_trade_tracker_application::usecase::items::{ItemCatalog, ItemSync};
 use poe_trade_tracker_application::usecase::league_sync::LeagueSync;
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricingService};
 use poe_trade_tracker_application::usecase::scheduler::Scheduler;
 use poe_trade_tracker_application::usecase::status::{ReadStatus, SchedulerReport, StatusService};
-use poe_trade_tracker_domain::Realm;
 
 /// Host IO stalls can hold every connection for several seconds, and a shorter wait failed whole
 /// scheduler slots with `PoolTimedOut`. sqlx still logs acquires slower than 2 s, so a stall stays visible.
@@ -101,8 +99,6 @@ pub struct App {
     pub pricing: Arc<dyn PriceSearch>,
     /// Where views are noted; the demand flush job writes them out in batches.
     pub demand: Arc<dyn DemandRecorder>,
-    /// The trade site's item names, filled by the items job.
-    pub items: Arc<ItemCatalog>,
     stop: watch::Sender<()>,
     refresher: JoinHandle<()>,
     jobs: Vec<JoinHandle<()>>,
@@ -168,11 +164,6 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
     let snapshots = Arc::new(SqliteSnapshotRepository::new(pool.clone()));
     let leagues = Arc::new(SqliteLeagueRepository::new(pool.clone()));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let items = Arc::new(if config.jobs.item_types_sync.is_some() {
-        ItemCatalog::default()
-    } else {
-        ItemCatalog::switched_off()
-    });
     let pricing = Arc::new(PricingService::new(
         trade.clone(),
         cache.clone(),
@@ -199,7 +190,6 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
             demand: demand.clone(),
             clock: clock.clone(),
             report,
-            items: items.clone(),
         },
         &stop,
     );
@@ -212,7 +202,6 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
             pricing: pricing.clone(),
             demand: demand.clone(),
             status,
-            items: items.clone(),
             clock,
         },
         &config.api,
@@ -231,7 +220,6 @@ pub fn build_app(pool: SqlitePool, config: &AppConfig) -> Result<App, BuildError
         leagues,
         pricing,
         demand,
-        items,
         stop,
         refresher,
         jobs,
@@ -249,11 +237,7 @@ struct Services {
     demand: Arc<DemandCounter>,
     clock: Arc<dyn Clock>,
     report: Arc<SchedulerReport>,
-    items: Arc<ItemCatalog>,
 }
-
-/// How much later each realm's first item types fetch starts than the one before.
-const ITEM_TYPES_STAGGER: Duration = Duration::from_mins(3);
 
 fn seconds(d: Duration) -> i64 {
     i64::try_from(d.as_secs()).unwrap_or(i64::MAX)
@@ -316,29 +300,6 @@ fn spawn_jobs(config: &AppConfig, s: &Services, stop: &watch::Sender<()>) -> Vec
             stop.subscribe(),
             move |stop| background::run_league_sync(sync.clone(), job.every, stop),
         ));
-    }
-    if let Some(job) = jobs.item_types_sync {
-        let sync = Arc::new(ItemSync::new(
-            s.trade.clone(),
-            s.items.clone(),
-            s.clock.clone(),
-        ));
-        // The second realm starts a few minutes after the first, so the two requests don't
-        // meet at the trade site's limits together.
-        for (n, realm) in (0_u32..).zip(Realm::ALL) {
-            let sync = sync.clone();
-            let delay = ITEM_TYPES_STAGGER * n;
-            handles.push(background::supervise(
-                match realm {
-                    Realm::Poe1 => "item types sync poe1",
-                    Realm::Poe2 => "item types sync poe2",
-                },
-                stop.subscribe(),
-                move |stop| {
-                    background::run_item_types_sync(sync.clone(), realm, delay, job.every, stop)
-                },
-            ));
-        }
     }
     handles
 }

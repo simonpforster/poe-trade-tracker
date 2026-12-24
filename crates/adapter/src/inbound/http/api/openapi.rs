@@ -12,14 +12,14 @@ use utoipa::openapi::{ContentBuilder, Object, Ref, RefOr, Type};
 use utoipa::{Modify, OpenApi};
 
 use super::cache::{self, Cache};
-use super::{batch, dto, error, history, item_types, leagues, searches, status, views};
+use super::{batch, dto, error, history, leagues, searches, status, views};
 use poe_trade_tracker_application::port::search_repo::MAX_PAGE;
 use poe_trade_tracker_application::port::snapshot_repo::MAX_BATCH;
 
 /// The API contract version, bumped by hand when the contract changes: minor for an
 /// additive change, major for a breaking one (which also needs a new path prefix).
 /// Not the crate version: release PRs would otherwise fail the drift check.
-pub const API_VERSION: &str = "1.11.0";
+pub const API_VERSION: &str = "1.12.0";
 
 #[derive(OpenApi)]
 #[openapi(
@@ -41,7 +41,6 @@ Every JSON read of data carries an ETag and answers If-None-Match with 304. Clos
         history::latest,
         leagues::list,
         leagues::browse,
-        item_types::get,
         status::get,
     ),
     components(schemas(
@@ -62,9 +61,6 @@ Every JSON read of data carries an ETag and answers If-None-Match with 304. Clos
         dto::SearchPage,
         dto::LeagueList,
         dto::League,
-        dto::ItemTypeList,
-        dto::ItemTypeCategory,
-        dto::ItemTypeEntry,
         dto::Status,
         dto::SchedulerStatus,
         dto::BudgetStatus,
@@ -94,7 +90,6 @@ Every JSON read of data carries an ETag and answers If-None-Match with 304. Clos
     tags(
         (name = "searches", description = "Register searches and read their prices."),
         (name = "leagues", description = "Leagues and the searches in them."),
-        (name = "item-types", description = "The base types, uniques and gems the trade site knows."),
         (name = "status", description = "How the trade budget is spent and whether the service is held back."),
     )
 )]
@@ -157,7 +152,7 @@ back as `If-None-Match`.",
                 "Cache-Control".to_string(),
                 text_header(
                     "How long the answer may be reused: a minute for recent data (then served \
-stale while it is fetched again), five for leagues and the spec, an hour for item types, `immutable` for closed history ranges, \
+stale while it is fetched again), five for leagues and the spec, `immutable` for closed history ranges, \
 `public, max-age=15` for the status, `no-store` for registration.",
                 )
                 .into(),

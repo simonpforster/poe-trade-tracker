@@ -27,7 +27,6 @@ pub enum Kind {
     SearchNotFound,
     LeagueNotFound,
     RateLimited,
-    ItemTypesNotReady,
     BodyTooLarge,
     UnsupportedMediaType,
     RouteNotFound,
@@ -36,7 +35,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 20] = [
         Self::NotATradeLink,
         Self::UndecodableId,
         Self::InvalidQuery,
@@ -52,7 +51,6 @@ impl Kind {
         Self::SearchNotFound,
         Self::LeagueNotFound,
         Self::RateLimited,
-        Self::ItemTypesNotReady,
         Self::BodyTooLarge,
         Self::UnsupportedMediaType,
         Self::RouteNotFound,
@@ -78,7 +76,6 @@ impl Kind {
             Self::SearchNotFound => "search-not-found",
             Self::LeagueNotFound => "league-not-found",
             Self::RateLimited => "rate-limited",
-            Self::ItemTypesNotReady => "item-types-not-ready",
             Self::BodyTooLarge => "body-too-large",
             Self::UnsupportedMediaType => "unsupported-media-type",
             Self::RouteNotFound => "route-not-found",
@@ -98,7 +95,6 @@ impl Kind {
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-            Self::ItemTypesNotReady => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::BAD_REQUEST,
         }
@@ -122,7 +118,6 @@ impl Kind {
             Self::SearchNotFound => "No such search",
             Self::LeagueNotFound => "No such league",
             Self::RateLimited => "Too many registrations",
-            Self::ItemTypesNotReady => "The item types are not loaded yet",
             Self::BodyTooLarge => "The request body is too large",
             Self::UnsupportedMediaType => "The request body is not application/json",
             Self::RouteNotFound => "No such endpoint",
@@ -223,26 +218,6 @@ impl ApiError {
             detail: self.detail,
             retry_after_s: self.retry_after_s,
         }
-    }
-
-    /// The item types haven't been fetched since the service started.
-    #[must_use]
-    pub fn item_types_not_ready(retry_after_s: u64) -> Self {
-        Self {
-            kind: Kind::ItemTypesNotReady,
-            detail: format!("the item types are fetched at start; try again in {retry_after_s}s"),
-            retry_after_s: Some(retry_after_s),
-            challenge: None,
-        }
-    }
-
-    /// The sync job that fills the item types is off, so no fetch will come.
-    #[must_use]
-    pub fn item_types_off() -> Self {
-        Self::new(
-            Kind::ItemTypesNotReady,
-            "the item-types sync is switched off in this deployment",
-        )
     }
 
     #[cfg(test)]
