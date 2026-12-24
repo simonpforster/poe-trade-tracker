@@ -82,7 +82,7 @@ generation and needs free disk of up to the database's size, so do it only in a 
 
 - `APP_VERSION`: the release tag without the `v`, from the [releases page](https://github.com/simonpforster/poe-trade-tracker/releases).
 - `TRADE_CONTACT`: yours. The trade site's operator asks API clients to say who they are.
-- `CLIENT_IP_HEADER` and `TRUSTED_PROXIES`: the per-IP registration limits and the demand counts use the client
+- `CLIENT_IP_HEADER` and `TRUSTED_PROXIES`: the per-IP registration limits use the client
   address, and the app reads the header only from the trusted addresses. The example ships two labelled profiles:
   - **(a) cloudflared or a same-host reverse proxy (recommended).** `BIND_ADDRESS=127.0.0.1`, no inbound port
     open, `TRUSTED_PROXIES=172.28.250.0/24` (the compose network, pinned in the compose file; the proxy reaches the
@@ -97,7 +97,7 @@ generation and needs free disk of up to the database's size, so do it only in a 
     current:** a missing range makes the app see Cloudflare's address instead of the visitor's (everybody shares one limit).
 - `SERVICE_TOKENS`: trusted services such as poe-queue, as `name:sha256hex` (`printf %s "$SECRET" | sha256sum`). The
   service sends the secret as `Authorization: Bearer <secret>`; only the hash is stored. A service is exempt from the
-  registration and wake limits, so give each its own secret and rotate by replacing the hash. A request with an
+  registration limits, so give each its own secret and rotate by replacing the hash. A request with an
   unknown token is a 401 (never anonymous), so a rotation needs the new hash deployed before the service switches.
   Cloudflare must pass `Authorization` through to the origin (it does by default); don't cache `POST`.
 - Job switches and intervals: `SCHEDULER_ENABLED`, `DEMAND_FLUSH_*`, `NO_RATES_FILL_*`, `LEAGUE_SYNC_*`. All on in the example.
