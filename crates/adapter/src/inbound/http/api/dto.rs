@@ -735,6 +735,8 @@ pub struct ViewsAccepted {
     pub accepted: u32,
     /// Items whose search id is not tracked.
     pub unknown: u32,
+    /// The ids that are not tracked, once each, sorted; `[]` when there are none.
+    pub not_found: Vec<String>,
 }
 
 /// A realm's item types as the trade site lists them. `Last-Modified` says when the service fetched them.

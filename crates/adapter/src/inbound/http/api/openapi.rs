@@ -19,7 +19,7 @@ use poe_trade_tracker_application::port::snapshot_repo::MAX_BATCH;
 /// The API contract version, bumped by hand when the contract changes: minor for an
 /// additive change, major for a breaking one (which also needs a new path prefix).
 /// Not the crate version: release PRs would otherwise fail the drift check.
-pub const API_VERSION: &str = "1.7.0";
+pub const API_VERSION: &str = "1.8.0";
 
 #[derive(OpenApi)]
 #[openapi(
@@ -221,9 +221,10 @@ the methods it takes.",
                 "TooManyRequests".to_string(),
                 ResponseBuilder::new()
                     .description(
-                        "Too many requests; wait `Retry-After` seconds. The service's own \
-registration limit answers problem JSON (`rate-limited`). A rate limit of a CDN in front of the \
-service may answer in any format, so rely on the status and the header, not on a body.",
+                        "Too many requests; wait `Retry-After` seconds. The origin sends this only for \
+registration (`POST /searches`), as problem JSON (`rate-limited`); read endpoints are limited at \
+the CDN edge in front of the service, whose answer may be in any format, so rely on the status \
+and the header, not on a body.",
                     )
                     .header_ref("Retry-After", header("Retry-After"))
                     .build()

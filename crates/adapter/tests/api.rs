@@ -1722,7 +1722,10 @@ async fn views_are_counted_per_delegated_key_and_unknown_ids_are_reported() {
         )
         .await;
     assert_eq!(reply.status, StatusCode::ACCEPTED);
-    assert_eq!(reply.json(), json!({"accepted": 3, "unknown": 1}));
+    assert_eq!(
+        reply.json(),
+        json!({"accepted": 3, "unknown": 1, "not_found": [missing]})
+    );
 
     let views = api.demand.views.lock().unwrap().clone();
     let name: Arc<str> = "queue".into();

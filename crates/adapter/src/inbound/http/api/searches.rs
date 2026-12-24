@@ -66,7 +66,10 @@ impl Params for UnitParam {
 /// the registration wakes it (as a view would, so anonymous callers stay under the wake limits).
 /// A new one answers 201 and, within the interactive share of the trade budget, is priced before
 /// the answer, so `latest` is filled; otherwise it is `pending` and its first snapshot comes with
-/// the schedule.
+/// the schedule. The request may therefore wait up to 15 seconds for that first snapshot; if the
+/// trade site hasn't answered by then, the answer is still 201, with the search `pending`.
+///
+/// Unlike `POST /searches/batch`, this wakes a tracked dormant search; the batch never does.
 ///
 /// With a service token the registration is exempt from every registration and wake limit
 /// (only the interactive limit for an immediate first snapshot still applies: the cap, or more while the schedule has slack), and `client` may

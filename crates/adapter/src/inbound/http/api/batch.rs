@@ -125,8 +125,8 @@ pub struct BatchResponse {
 /// the same id. A new search is `pending` and due now, behind anything already overdue; it
 /// never takes an immediate snapshot and never uses the interactive allowance.
 ///
-/// Unlike a single registration with a token, a batch does **not** wake a dormant search: it
-/// is reported `existing` with `state: dormant`. Pre-registering in bulk is not interest in
+/// Unlike `POST /searches` (with or without a token), which wakes a tracked dormant search, a
+/// batch does **not**: it is reported `existing` with `state: dormant`. Pre-registering in bulk is not interest in
 /// the prices; to revive a search, send a `keepalive` to `POST /views`.
 ///
 /// The answer is 200 whatever the items: an item that is not an object, has both a link and a
