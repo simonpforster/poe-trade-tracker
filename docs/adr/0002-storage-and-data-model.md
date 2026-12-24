@@ -90,13 +90,13 @@ CREATE TABLE searches (
     interval_s  INTEGER NOT NULL,       -- current refresh interval (ADR 0003)
     next_due    INTEGER NOT NULL,       -- unix seconds
     last_view   INTEGER NOT NULL,       -- last view, for dormancy
-    demand_score INTEGER NOT NULL DEFAULT 0   -- sum of search_demand over the last 7 days, refreshed with the flush
+    demand_score INTEGER NOT NULL DEFAULT 0   -- superseded by ADR 0003 (2026-12-24, migration 008 drops it)
 );
 CREATE INDEX searches_due ON searches (next_due) WHERE state IN ('pending', 'active');   -- the scheduler query repeats this predicate verbatim; check with EXPLAIN QUERY PLAN in a test
-CREATE INDEX searches_popular ON searches (league_id, demand_score DESC, id DESC);   -- keyset (score, id)
+CREATE INDEX searches_popular ON searches (league_id, demand_score DESC, id DESC);   -- superseded by ADR 0003: searches_viewed (league_id, last_view DESC, id DESC)
 CREATE INDEX searches_recent  ON searches (league_id, created_at DESC, id DESC);    -- keyset (created_at, id)
 
-CREATE TABLE search_demand (            -- ADR 0003 defines what is counted
+CREATE TABLE search_demand (            -- superseded by ADR 0003 (migration 008 drops it)
     search_id INTEGER NOT NULL REFERENCES searches(id),
     day       INTEGER NOT NULL,         -- UTC day number
     clients   INTEGER NOT NULL,         -- distinct clients (IP, IPv6 as /64) that viewed it that day
@@ -174,16 +174,16 @@ Notes:
 | **Append snapshot + listings** | One transaction: upsert sellers and listings (by `listing_id`), insert the snapshot, insert up to 10 `snapshot_listings`, update `next_due` and the search's `state`. One write transaction per snapshot, so about 6 writes a minute: nowhere near SQLite's limits. |
 | **History range read with downsampling** | `SELECT … FROM snapshots WHERE search_id = ? AND taken_at >= ? AND taken_at < ?`, then buckets (a time bucket derived from the requested resolution) taking the median, min and max of the snapshot medians. Grouped by `taken_at / :bucket` in Rust (SQLite has no median). Resolutions are fixed (15m, 1h, 6h, 1d) so that URLs repeat and cache; archived leagues have 1h, 6h and 1d only. |
 | **Batch latest + sparkline for many ids** | `WHERE search_id IN (…)` with the latest snapshot per search (a correlated subselect on the unique key) and the last N buckets. One query per batch, capped at, say, 100 ids.  |
-| **Browse a league / popular searches** | `searches_popular` for `sort=popular`, `searches_recent` for `sort=recent`, keyset paging on `(score or created_at, id)` so ties page stably. Popular paging is **best effort**: scores change between page requests, so a client can see a search twice or miss one. Public fields only: label, public id, latest price. |
+| **Browse a league / popular searches** | `searches_popular` for `sort=popular` (superseded by ADR 0003: `searches_viewed` for `sort=viewed`), `searches_recent` for `sort=recent`, keyset paging on `(score or created_at, id)` so ties page stably. Popular paging is **best effort**: scores change between page requests, so a client can see a search twice or miss one. Public fields only: label, public id, latest price. |
 | **Bulk export** | A league's rows streamed to Parquet by a job that runs after the league ends (and for a current league, as a nightly snapshot of closed days if the owner wants it), without sellers. Read-only transaction on the live file; never blocks the writer under WAL. |
-| **Demand counters** | Views are noted in memory as distinct clients per search per day and flushed in a batch every minute into `search_demand`, `last_view` and `demand_score` (definition in ADR 0003), so a read never causes a write transaction. Losing the day's in-memory set on a crash undercounts, which is fine. |
+| **Demand counters** (superseded by ADR 0003: one `last_view` per search, no counters) | Views are noted in memory as distinct clients per search per day and flushed in a batch every minute into `search_demand`, `last_view` and `demand_score` (definition in ADR 0003), so a read never causes a write transaction. Losing the day's in-memory set on a crash undercounts, which is fine. |
 
 ### As built
 
 Where the first build differs from the proposal above:
 
 - `snapshots (search_id, taken_at)` is a named unique index, `snapshots_search_time`, not a table constraint, so the plan tests can assert on it.
-- Added after the proposal: `snapshots.unconverted` (listings left out of the median) and its partial index `snapshots_no_rates` for the fill job; `leagues.last_listed` (when the trade site last listed the league, for the league sync); and `search_wakes`, one row per wake of a dormant search, which caps wakes an hour (ADR 0003).
+- Added after the proposal: `snapshots.unconverted` (listings left out of the median) and its partial index `snapshots_no_rates` for the fill job; `leagues.last_listed` (when the trade site last listed the league, for the league sync); and `search_wakes`, one row per wake of a dormant search, which capped wakes an hour (superseded by ADR 0003 on 2026-12-24: wakes are uncapped, migration 008 drops the table).
 - `listings.listed_at` is nullable (the site may omit `indexed`), and `listing_id` holds the site's id as its bytes (64 hex characters in practice), so any id the site sends is stored as it came.
 - A search registered into an ended league starts `ended`; a snapshot never moves an `ended` or `dormant` search back to `active` (only `pending` becomes `active`; an `expired` outcome always sets `expired`). Each demand flush also recomputes the score of every search with a nonzero one, so scores age out.
 - **Writers.** The decision says one writer, the trade worker. In the build several components write: pricing (`append`, from the scheduler and from a registration's first snapshot), the scheduler (`defer`, `set_dormant`, and `next_due` moving a bad row aside), the demand flush (`record_demand`), the `no_rates` fill (`fill`), the league sync (`note_listed`, `mark_ended`) and the API's registration (`register`). There is no application-level writer lock. They share one pool of up to 5 connections in WAL mode, and SQLite lets one write transaction run at a time: the others wait on the busy timeout (set to 5 s) and fail with a database error after it. Every write is a short transaction, and the trade site's rate limits cap the snapshot writes, so contention is not expected.
