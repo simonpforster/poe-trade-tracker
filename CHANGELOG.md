@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.0](https://github.com/simonpforster/poe-trade-tracker/compare/v0.2.0...v0.3.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **scheduler:** the `tier` values `15m` and `1h` are no longer returned.
+
+### Features
+
+* **api:** add GET /api/v1/item-types ([#26](https://github.com/simonpforster/poe-trade-tracker/issues/26)) ([b0f4cf5](https://github.com/simonpforster/poe-trade-tracker/commit/b0f4cf5f0bbaf4838ed2f11fa156e86c77930033))
+* **api:** add item details to prices ([#28](https://github.com/simonpforster/poe-trade-tracker/issues/28)) ([6db9e71](https://github.com/simonpforster/poe-trade-tracker/commit/6db9e71d24d8ab94cc2979b6fc95b7601360cd02))
+* **api:** add POST /searches/batch for service tokens ([#24](https://github.com/simonpforster/poe-trade-tracker/issues/24)) ([d27600a](https://github.com/simonpforster/poe-trade-tracker/commit/d27600a92dd0542be7024437730e9ca686bf83bf))
+* **api:** report unknown ids from POST /views; state the public-site purpose ([#29](https://github.com/simonpforster/poe-trade-tracker/issues/29)) ([865cbaf](https://github.com/simonpforster/poe-trade-tracker/commit/865cbafb3d26cbb398fa243295729c17ebd4d745))
+* **scheduler:** never refresh a search more often than every 3 hours ([#30](https://github.com/simonpforster/poe-trade-tracker/issues/30)) ([47fd43b](https://github.com/simonpforster/poe-trade-tracker/commit/47fd43bea02a6f50bf5b73d901bac35f582ec8e1))
+* **trade:** add a circuit breaker for the trade site ([#31](https://github.com/simonpforster/poe-trade-tracker/issues/31)) ([b5b7f0f](https://github.com/simonpforster/poe-trade-tracker/commit/b5b7f0f56328ce408b10130b51b04c36ca8d4609))
+
+
+### Bug Fixes
+
+* **api:** follow HTTP standards across the API ([#27](https://github.com/simonpforster/poe-trade-tracker/issues/27)) ([95231a9](https://github.com/simonpforster/poe-trade-tracker/commit/95231a974c9cd465b03b97ab31920da5582c1467))
+
 ## [0.2.0](https://github.com/simonpforster/poe-trade-tracker/compare/v0.1.0...v0.2.0) (2026-12-23)
 
 

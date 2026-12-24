@@ -1361,7 +1361,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "poe-trade-tracker-adapter"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "askama",
  "async-trait",
@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "poe-trade-tracker-application"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "poe-trade-tracker-domain",
@@ -1403,7 +1403,7 @@ dependencies = [
 
 [[package]]
 name = "poe-trade-tracker-domain"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "flate2",
