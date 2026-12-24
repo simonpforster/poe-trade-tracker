@@ -722,7 +722,7 @@ async fn pasted_json_needs_its_game_and_league() {
             .text()
             .await
             .unwrap()
-            .contains("needs a game and a league")
+            .contains("needs a game and a valid league")
     );
 
     let ok = site
@@ -770,10 +770,24 @@ async fn the_game_and_league_fields_are_collapsed_until_json_is_pasted() {
         body.contains(r#"<details class="json-opts" open>"#),
         "open after a JSON error"
     );
-    assert!(body.contains("needs a game and a league"));
+    assert!(body.contains("needs a game and a valid league"));
     assert!(
         body.contains(r#"value="poe1" selected"#),
         "the game is kept"
+    );
+
+    let kept = site
+        .track(&[
+            ("input", json),
+            ("realm", "poe2"),
+            ("league", &"x".repeat(100)),
+        ])
+        .await;
+    assert!(
+        kept.text()
+            .await
+            .unwrap()
+            .contains(&format!(r#"value="{}""#, "x".repeat(100)))
     );
 
     let link_error = site.track(&[("input", "https://example.com/x")]).await;
