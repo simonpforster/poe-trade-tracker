@@ -76,7 +76,8 @@ Gates run cheapest first. Enable the git hooks once per clone with
 | 1 | CI | `cargo deny check` against `deny.toml` (advisories, licences, bans, sources) |
 | 1 | CI (PRs) | `api-compat`: `oasdiff breaking` of `openapi.json` against the base branch, pinned version and checksum |
 | 2 | `pre-push` hook, CI | `cargo test --workspace` (includes the `openapi.json` drift check; the regen is not in pre-commit because it needs a full binary build) |
-| 1 | CI | `scripts/check-deploy.sh` (needs docker): prod compose renders, Litestream parses its config, `.env.prod.example` covers `.env.example` |
+| 1 | `pre-commit` hook, CI | `scripts/check-env-coverage.sh`: `.env.prod.example` covers `.env.example` (no docker; the hook runs it only when either file or the script is staged, before the Rust checks) |
+| 1 | CI | `scripts/check-deploy.sh` (needs docker): runs the coverage check, then prod compose renders and Litestream parses its config |
 | 3 | CI | Docker image builds (not pushed) |
 | – | CI (`fuzz.yml`, not gating) | cargo-fuzz smoke per target on PRs, a longer run weekly |
 
