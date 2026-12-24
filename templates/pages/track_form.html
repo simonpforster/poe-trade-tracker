@@ -2,11 +2,14 @@
   <form method="post" action="/track" class="form">
     <label for="input">Trade link or query JSON</label>
     <textarea id="input" name="input" rows="3" required maxlength="64000" placeholder="https://www.pathofexile.com/trade2/search/poe2/…">{{ form.input }}</textarea>
-    <div class="row">
-      <label for="realm">Game <span class="dim">(pasted JSON only)</span></label>
-      <select id="realm" name="realm"><option value="poe2"{% if form.realm != "poe1" %} selected{% endif %}>Path of Exile 2</option><option value="poe1"{% if form.realm == "poe1" %} selected{% endif %}>Path of Exile</option></select>
-      <label for="league">League <span class="dim">(pasted JSON only)</span></label>
-      <input id="league" name="league" maxlength="64" value="{{ form.league }}">
-    </div>
+    <details class="json-opts"{% if form.json_pasted() %} open{% endif %}>
+      <summary>Pasting query JSON? Choose the game and league</summary>
+      <div class="row">
+        <label for="realm">Game</label>
+        <select id="realm" name="realm"><option value="poe2"{% if form.realm != "poe1" %} selected{% endif %}>Path of Exile 2</option><option value="poe1"{% if form.realm == "poe1" %} selected{% endif %}>Path of Exile</option></select>
+        <label for="league">League</label>
+        <input id="league" name="league" maxlength="64" value="{{ form.league }}">
+      </div>
+    </details>
     <button type="submit" class="btn primary">Track</button>
   </form>

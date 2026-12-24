@@ -722,7 +722,7 @@ async fn pasted_json_needs_its_game_and_league() {
             .text()
             .await
             .unwrap()
-            .contains("needs a realm and a league")
+            .contains("needs a game and a valid league")
     );
 
     let ok = site
@@ -749,6 +749,53 @@ async fn a_bad_input_comes_back_with_the_reason_and_what_was_typed_escaped() {
     assert!(!body.contains("<script>alert"));
     assert!(body.contains("&#60;script&#62;alert"));
     assert_eq!(site.get("/track").await.0, 200);
+}
+
+#[tokio::test]
+async fn the_game_and_league_fields_are_collapsed_until_json_is_pasted() {
+    let site = site_with(vec![Ok(found())], |_| {}).await;
+    let fresh = site.get("/track").await.2;
+    assert!(
+        fresh.contains(r#"<details class="json-opts">"#),
+        "closed by default"
+    );
+
+    let json = r#"{"query":{"type":"Mirror"}}"#;
+    let failed = site
+        .track(&[("input", json), ("realm", "poe1"), ("league", "")])
+        .await;
+    assert_eq!(failed.status(), 400);
+    let body = failed.text().await.unwrap();
+    assert!(
+        body.contains(r#"<details class="json-opts" open>"#),
+        "open after a JSON error"
+    );
+    assert!(body.contains("needs a game and a valid league"));
+    assert!(
+        body.contains(r#"value="poe1" selected"#),
+        "the game is kept"
+    );
+
+    let kept = site
+        .track(&[
+            ("input", json),
+            ("realm", "poe2"),
+            ("league", &"x".repeat(100)),
+        ])
+        .await;
+    assert!(
+        kept.text()
+            .await
+            .unwrap()
+            .contains(&format!(r#"value="{}""#, "x".repeat(100)))
+    );
+
+    let link_error = site.track(&[("input", "https://example.com/x")]).await;
+    let body = link_error.text().await.unwrap();
+    assert!(
+        body.contains(r#"<details class="json-opts">"#),
+        "a link error leaves it closed"
+    );
 }
 
 #[tokio::test]
