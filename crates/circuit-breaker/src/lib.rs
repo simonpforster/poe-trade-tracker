@@ -29,12 +29,14 @@ const PROBE_WAIT: Duration = Duration::from_secs(5);
 /// A probe that never reported (its caller was dropped) is replaced after this long.
 const STALE_PROBE: Duration = Duration::from_secs(60);
 
+/// Settings for a [`Breaker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BreakerConfig {
     /// Consecutive failures that open the breaker.
     pub failures: u32,
     /// The first cool-down; it doubles on every open in a row.
     pub cooldown: Duration,
+    /// The cap on the doubling cool-down (a longer `hint` still wins).
     pub max_cooldown: Duration,
 }
 
@@ -80,21 +82,24 @@ enum Stage {
 /// What a request may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admit {
+    /// The breaker is closed: send it.
     Go,
     /// The one request that tests whether the dependency is back.
     Probe,
-    Refused {
-        retry_after: Duration,
-    },
+    /// Don't send it; try again after `retry_after`.
+    Refused { retry_after: Duration },
 }
 
 /// A change of state worth a log line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transition {
+    /// It opened for `cooldown`, after `failures` failures in a row.
     Opened { cooldown: Duration, failures: u32 },
+    /// A probe succeeded.
     Closed,
 }
 
+/// The state machine; see the crate docs.
 #[derive(Debug)]
 pub struct Breaker {
     config: BreakerConfig,

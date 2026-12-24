@@ -92,7 +92,7 @@ The harness functions also run on stable: each module's tests replay `fuzz/corpu
 
 ## Releases
 
-[release-please](https://github.com/googleapis/release-please) (`.github/workflows/release.yml`, run after CI succeeds on `main`) keeps a release PR open, with the next version and `CHANGELOG.md` worked out from the Conventional Commits. Merging it tags `vX.Y.Z`, creates the GitHub release and pushes `ghcr.io/simonpforster/poe-trade-tracker:X.Y.Z` and `:latest`. One version covers the workspace: `[workspace.package] version` in `Cargo.toml`, which release-please bumps along with `Cargo.lock` (`release-please-config.json`). Never edit the version by hand. The release PR gets no CI run, because `GITHUB_TOKEN` PRs don't trigger workflows.
+[release-please](https://github.com/googleapis/release-please) (`.github/workflows/release.yml`, run after CI succeeds on `main`) keeps a release PR open, with the next version and `CHANGELOG.md` worked out from the Conventional Commits. Merging it tags `vX.Y.Z`, creates the GitHub release and pushes `ghcr.io/simonpforster/poe-trade-tracker:X.Y.Z` and `:latest`. One version covers the workspace: `[workspace.package] version` in `Cargo.toml`, which release-please bumps along with `Cargo.lock` (`release-please-config.json`). Never edit the version by hand. A new workspace crate must be added to the `Cargo.lock` jsonpath filter in `release-please-config.json`, or its lock entry stays behind and every `--locked` build fails. The release PR gets no CI run, because `GITHUB_TOKEN` PRs don't trigger workflows.
 
 ## Deploying
 

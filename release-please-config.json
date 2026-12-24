@@ -16,7 +16,7 @@
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value=='poe-trade-tracker-adapter' || @.name.value=='poe-trade-tracker-application' || @.name.value=='poe-trade-tracker-domain')].version"
+          "jsonpath": "$.package[?(@.name.value=='poe-trade-tracker-adapter' || @.name.value=='poe-trade-tracker-application' || @.name.value=='poe-trade-tracker-domain' || @.name.value=='poe-trade-tracker-circuit-breaker')].version"
         }
       ]
     }
