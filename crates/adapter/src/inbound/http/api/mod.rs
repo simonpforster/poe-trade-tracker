@@ -31,14 +31,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, any, get, post};
 
 use poe_trade_tracker_application::port::clock::Clock;
-use poe_trade_tracker_application::port::demand::{ClientKey, DemandRecorder};
+use poe_trade_tracker_application::port::demand::DemandRecorder;
 use poe_trade_tracker_application::port::league_repo::LeagueRepository;
 use poe_trade_tracker_application::port::search_repo::{SearchRecord, SearchRepository};
 use poe_trade_tracker_application::port::snapshot_repo::SnapshotRepository;
 use poe_trade_tracker_application::usecase::items::ItemCatalog;
 use poe_trade_tracker_application::usecase::pricing::PriceSearch;
 use poe_trade_tracker_application::usecase::status::ReadStatus;
-use poe_trade_tracker_domain::state::SearchState;
 
 use crate::config::ApiConfig;
 use error::{ApiError, Kind};
@@ -112,13 +111,9 @@ impl ApiState {
         }
     }
 
-    /// A view feeds demand, except that a client may only wake so many dormant searches an hour.
-    pub(crate) fn count_view(&self, record: &SearchRecord, client: ClientKey) {
-        if record.state == SearchState::Dormant && !self.limits.take_wake(&client, self.clock.now())
-        {
-            return;
-        }
-        self.demand.record_view(record.id, client);
+    /// A view sets the search's last-viewed time, which sets how often it is refreshed.
+    pub(crate) fn count_view(&self, record: &SearchRecord) {
+        self.demand.record_view(record.id);
     }
 }
 

@@ -250,7 +250,7 @@
         "type": "object"
       },
       "BudgetStatus": {
-        "description": "Searches an hour. Shares: interactive the fixed cap `INTERACTIVE_PER_HOUR` (more while the schedule has slack), public scheduled 75, the rest headroom (ADR 0003).",
+        "description": "Searches an hour. The trade queue's limiter sets the pace; the scheduled refreshes use what the interactive lane leaves (ADR 0003).",
         "properties": {
           "interactive": {
             "$ref": "#/components/schemas/InteractiveBudget"
@@ -383,13 +383,13 @@
             "type": "boolean"
           },
           "allowance_per_hour": {
-            "description": "What the lane may send an hour right now: the cap, or more while the schedule has slack\n(85 percent of `sustained_per_hour`, less what the scheduler sent in the last hour).\nCompare with `used_last_hour`.",
+            "description": "What the lane may send an hour right now: the cap, or more while the schedule has slack\n(85 percent of `sustained_per_hour`, less what the background lane sent in the last hour).\nCompare with `used_last_hour`.",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
           },
           "limit_per_hour": {
-            "description": "The fixed cap an hour, which holds while the schedule is behind or stretched, or its state or the budget is unknown.",
+            "description": "The fixed cap an hour, which holds while the schedule is behind, or its state or the budget is unknown.",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
@@ -1075,28 +1075,36 @@
         "type": "string"
       },
       "ScheduledBudget": {
-        "description": "Refreshes of public searches by tier.",
+        "description": "How the scheduled refreshes are keeping up. The queue's limiter sets their pace, so a\ngrowing `due_now` and `oldest_overdue_s` mean the data is getting staler for everyone.",
         "properties": {
-          "demand_per_hour": {
-            "description": "What the active searches ask for at their tiers, before any stretch; compare with `share_per_hour`.",
-            "format": "double",
+          "due_now": {
+            "description": "Searches due at the last slot; absent until one has run.",
+            "format": "int64",
+            "minimum": 0,
             "type": [
-              "number",
+              "integer",
               "null"
             ]
           },
-          "share_per_hour": {
-            "description": "What the public share allows an hour; absent while `sustained_per_hour` is, since the\nscheduler then paces at an assumed rate.",
-            "format": "double",
+          "oldest_overdue_s": {
+            "description": "How long the longest overdue search had waited at that slot, in seconds; absent until one has run.",
+            "format": "int64",
             "type": [
-              "number",
+              "integer",
               "null"
             ]
+          },
+          "sent_last_hour": {
+            "description": "Searches the background lane sent to the trade site in the last hour. A count since\nthe process started, so low for the first hour after a start.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
-          "share_per_hour",
-          "demand_per_hour"
+          "due_now",
+          "oldest_overdue_s",
+          "sent_last_hour"
         ],
         "type": "object"
       },
@@ -1113,16 +1121,10 @@
           "running": {
             "description": "False when no scheduler is configured in this deployment: nothing refreshes by itself.\nTrue does not prove its loop is alive; check `observed_at`.",
             "type": "boolean"
-          },
-          "stretch_factor": {
-            "description": "How much every tier's interval is stretched because demand exceeds the public share;\n1 when it is not. Also 1 before the scheduler has priced a search. It is as old as\n`observed_at`: it is not refreshed while nothing is due.",
-            "format": "double",
-            "type": "number"
           }
         },
         "required": [
           "running",
-          "stretch_factor",
           "observed_at"
         ],
         "type": "object"
@@ -1296,7 +1298,7 @@
       },
       "Sort": {
         "enum": [
-          "popular",
+          "viewed",
           "recent"
         ],
         "type": "string"
@@ -1371,10 +1373,11 @@
         "type": "object"
       },
       "Tier": {
-        "description": "How often a search is refreshed.",
+        "description": "How often a search is refreshed: by how long ago it was last viewed (ADR 0003).",
         "enum": [
           "3h",
           "6h",
+          "12h",
           "24h"
         ],
         "type": "string"
@@ -1400,7 +1403,7 @@
         "description": "One view or keepalive of a search.",
         "properties": {
           "client": {
-            "description": "The user, as the service names them: 32 lowercase hex characters, the same for the\nsame user. Required for a `view`, ignored for a `keepalive`.",
+            "description": "The user, as the service names them: 32 lowercase hex characters if present. Accepted\nand ignored: views are not counted per user.",
             "example": "ffeeddccbbaa99887766554433221100",
             "type": [
               "string",
@@ -1413,7 +1416,8 @@
             "type": "string"
           },
           "kind": {
-            "$ref": "#/components/schemas/ViewKind"
+            "$ref": "#/components/schemas/ViewKind",
+            "description": "Both kinds have the same effect: the search counts as viewed now. The service names which\nit means; nothing reads it."
           }
         },
         "required": [
@@ -1491,7 +1495,7 @@
       "name": ""
     },
     "title": "poe-trade-tracker",
-    "version": "1.10.0"
+    "version": "1.11.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -1779,7 +1783,7 @@
             }
           },
           {
-            "description": "Default `popular`.",
+            "description": "Default `viewed`.",
             "in": "query",
             "name": "sort",
             "required": false,
@@ -1878,7 +1882,7 @@
     },
     "/api/v1/searches": {
       "post": {
-        "description": "A search that is already tracked answers 200 and counts against no limit; if it is dormant,\nthe registration wakes it (as a view would, so anonymous callers stay under the wake limits).\nA new one answers 201 and, within the interactive share of the trade budget, is priced before\nthe answer, so `latest` is filled; otherwise it is `pending` and its first snapshot comes with\nthe schedule. The request may therefore wait up to 15 seconds for that first snapshot; if the\ntrade site hasn't answered by then, the answer is still 201, with the search `pending`.\n\nUnlike `POST /searches/batch`, this wakes a tracked dormant search; the batch never does.\n\nWith a service token the registration is exempt from every registration and wake limit\n(only the interactive limit for an immediate first snapshot still applies: the cap, or more while the schedule has slack), and `client` may\nname the user it is a view for. A token that is not known is a 401, never anonymous.",
+        "description": "A search that is already tracked answers 200 and counts against no limit; if it is dormant,\nthe registration wakes it, as a view would.\nA new one answers 201 and, within the interactive share of the trade budget, is priced before\nthe answer, so `latest` is filled; otherwise it is `pending` and its first snapshot comes with\nthe schedule. The request may therefore wait up to 15 seconds for that first snapshot; if the\ntrade site hasn't answered by then, the answer is still 201, with the search `pending`.\n\nUnlike `POST /searches/batch`, this wakes a tracked dormant search; the batch never does.\n\nWith a service token the registration is exempt from every registration limit\n(only the interactive limit for an immediate first snapshot still applies: the cap, or more while the schedule has slack), and `client`\nmay name the user it is a view for (accepted, and the registration counts as a view either way). A token that is not known is a 401, never anonymous.",
         "operationId": "register_search",
         "requestBody": {
           "content": {
@@ -2466,7 +2470,7 @@
             "description": "The response could not be written."
           }
         },
-        "summary": "Budget use, trade queue depth, the tier stretch factor, whether the trade client is held back\nand the state of its circuit breaker.",
+        "summary": "Budget use, trade queue depth, the schedule's lag, whether the trade client is held back\nand the state of its circuit breaker.",
         "tags": [
           "status"
         ]
@@ -2474,7 +2478,7 @@
     },
     "/api/v1/views": {
       "post": {
-        "description": "Needs a service token. A `view` counts the user (`client`) as a visitor of the search that\nday, as a direct visit would: once a day per user and search. A `keepalive` resets the\nsearch's dormancy clock and wakes a dormant search, and adds nothing to its demand score.\nNeither is limited per user or per hour. The effects are written in the next batch flush,\nnot before the answer. A bad item refuses the whole batch.\n\n`not_found` names the ids that are not tracked, once each, so a client can register them.",
+        "description": "Needs a service token. A `view` and a `keepalive` have the same effect: the search counts as\nviewed now, so it is refreshed every 3 hours again (a search refreshed less often is brought\nback to the 3 hour interval, a dormant one wakes), and the dormancy clock restarts. Nothing is\ncounted per user: `client` is accepted and ignored. Neither is limited. The effects are written\nin the next batch flush, not before the answer. A bad item refuses the whole batch.\n\n`not_found` names the ids that are not tracked, once each, so a client can register them.",
         "operationId": "report_views",
         "requestBody": {
           "content": {
@@ -2505,7 +2509,7 @@
                 }
               }
             },
-            "description": "Not the shape above, an id or client that is not 32 lowercase hex characters, a view without a client, or more than 500 items. A malformed `Authorization` header (a Bearer token with characters a token can't have, or more than one header) is `malformed-authorization`.",
+            "description": "Not the shape above, an id or client that is not 32 lowercase hex characters, or more than 500 items. A malformed `Authorization` header (a Bearer token with characters a token can't have, or more than one header) is `malformed-authorization`.",
             "headers": {
               "WWW-Authenticate": {
                 "description": "`Bearer error=\"invalid_request\"`, only for a malformed `Authorization` header (RFC 6750 section 3.1).",

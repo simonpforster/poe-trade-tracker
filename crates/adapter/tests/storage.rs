@@ -13,7 +13,7 @@ use poe_trade_tracker_adapter::outbound::persistence::{
 use poe_trade_tracker_application::port::RepoError;
 use poe_trade_tracker_application::port::league_repo::LeagueRepository;
 use poe_trade_tracker_application::port::search_repo::{
-    BrowseSort, Cursor, Demand, DueSearch, SearchId, SearchRepository, TierBand,
+    BrowseSort, Cursor, DueSearch, SearchId, SearchRecord, SearchRepository,
 };
 use poe_trade_tracker_application::port::snapshot_repo::{
     ListingToStore, MAX_BATCH, SearchUpdate, SellerAccount, SnapshotRepository, SnapshotToStore,
@@ -528,38 +528,43 @@ async fn browsing_pages_by_keyset_with_stable_ties() {
     }
     assert_eq!(seen, ["E", "D", "C", "B", "A"]);
 
-    // Demand: D and B tie on 3, A has 1; E and C have none.
-    let day = 20_000;
-    let demand = [(&ids[3], 3), (&ids[1], 3), (&ids[0], 1)].map(|(s, clients)| Demand {
-        search: s.id,
-        clients,
-    });
+    // Viewed: D and B were viewed together, A later; E and C never were, so they go by
+    // when they were registered.
     f.searches
-        .record_demand(day, &demand, T0 + 100)
+        .record_views(&[ids[3].id, ids[1].id], T0 + 100)
         .await
         .unwrap();
-    let page = f
-        .searches
-        .browse(Realm::Poe2, &league, BrowseSort::Popular, None, 100)
+    f.searches
+        .record_views(&[ids[0].id], T0 + 200)
         .await
         .unwrap();
-    let order: Vec<_> = page
-        .items
-        .iter()
-        .map(|s| (s.label.as_str(), s.demand_score))
-        .collect();
-    assert_eq!(order, [("D", 3), ("B", 3), ("A", 1), ("E", 0), ("C", 0)]);
-    assert_eq!(page.next, None);
-    assert_eq!(page.items[0].last_view, T0 + 100);
-}
-
-async fn score(f: &Fixture) -> i64 {
-    let record = f.searches.find(&search("A").public_id()).await.unwrap();
-    record.unwrap().demand_score
+    let mut seen = Vec::new();
+    let mut after = None;
+    loop {
+        let page = f
+            .searches
+            .browse(Realm::Poe2, &league, BrowseSort::Viewed, after, 2)
+            .await
+            .unwrap();
+        seen.extend(page.items.iter().map(|s| (s.label.clone(), s.last_view)));
+        let Some(next) = page.next else { break };
+        after = Some(next);
+    }
+    let seen: Vec<_> = seen.iter().map(|(l, v)| (l.as_str(), *v)).collect();
+    assert_eq!(
+        seen,
+        [
+            ("A", T0 + 200),
+            ("D", T0 + 100),
+            ("B", T0 + 100),
+            ("E", T0 + 2),
+            ("C", T0 + 1)
+        ]
+    );
 }
 
 #[tokio::test]
-async fn demand_is_a_seven_day_sum_and_old_days_are_deleted() {
+async fn a_view_sets_last_view_and_never_lowers_it() {
     let f = fixture().await;
     let id = f
         .searches
@@ -568,35 +573,10 @@ async fn demand_is_a_seven_day_sum_and_old_days_are_deleted() {
         .unwrap()
         .search
         .id;
-    let view = |clients| {
-        [Demand {
-            search: id,
-            clients,
-        }]
-    };
-    for (day, clients) in [(100, 5), (101, 2), (104, 1)] {
-        f.searches
-            .record_demand(day, &view(clients), T0)
-            .await
-            .unwrap();
-    }
-    assert_eq!(score(&f).await, 8);
-
-    // A later flush the same day raises the count, a stale one doesn't lower it.
-    f.searches.record_demand(104, &view(4), T0).await.unwrap();
-    f.searches.record_demand(104, &view(2), T0).await.unwrap();
-    assert_eq!(score(&f).await, 11);
-
-    // Day 107: days 101 to 107 count, day 100 is out of the window but kept (8 days).
-    f.searches.record_demand(107, &view(1), T0).await.unwrap();
-    assert_eq!(score(&f).await, 7);
-    assert_eq!(count(&f.pool, "search_demand").await, 4);
-    f.searches.record_demand(108, &view(1), T0).await.unwrap();
-    assert_eq!(
-        count(&f.pool, "search_demand").await,
-        4,
-        "day 100 is older than 8 days"
-    );
+    f.searches.record_views(&[id], T0 + 50).await.unwrap();
+    f.searches.record_views(&[id], T0 + 20).await.unwrap();
+    let record = f.searches.find(&search("A").public_id()).await.unwrap();
+    assert_eq!(record.unwrap().last_view, T0 + 50);
 }
 
 #[tokio::test]
@@ -664,7 +644,7 @@ async fn ending_a_league_ends_its_searches_and_stays_ended() {
 }
 
 #[tokio::test]
-async fn a_snapshot_does_not_wake_a_dormant_search_and_idle_scores_decay() {
+async fn a_snapshot_does_not_wake_a_dormant_search() {
     let f = fixture().await;
     let a = f
         .searches
@@ -696,51 +676,6 @@ async fn a_snapshot_does_not_wake_a_dormant_search_and_idle_scores_decay() {
         f.searches.find(&a.public_id).await.unwrap().unwrap().state,
         SearchState::Dormant
     );
-
-    f.searches
-        .record_demand(
-            100,
-            &[Demand {
-                search: a.id,
-                clients: 0,
-            }],
-            T0 + 5,
-        )
-        .await
-        .unwrap();
-    let record = f.searches.find(&a.public_id).await.unwrap().unwrap();
-    assert_eq!(record.last_view, T0, "no clients is no view");
-    f.searches
-        .record_demand(
-            100,
-            &[Demand {
-                search: a.id,
-                clients: 4,
-            }],
-            T0 + 5,
-        )
-        .await
-        .unwrap();
-    assert_eq!(score(&f).await, 4);
-    // Days later nobody viewed it, and another search's flush ages the score out.
-    let b = f
-        .searches
-        .register(&search("B"), 900, T0)
-        .await
-        .unwrap()
-        .search;
-    f.searches
-        .record_demand(
-            110,
-            &[Demand {
-                search: b.id,
-                clients: 1,
-            }],
-            T0 + 9,
-        )
-        .await
-        .unwrap();
-    assert_eq!(score(&f).await, 0);
 }
 
 async fn priced_at(f: &Fixture, id: SearchId, at: i64, next_due: i64) {
@@ -755,17 +690,16 @@ async fn priced_at(f: &Fixture, id: SearchId, at: i64, next_due: i64) {
     f.snapshots.append(&snapshot, update).await.unwrap();
 }
 
-async fn set_score(f: &Fixture, id: SearchId, score: i64) {
-    sqlx::query("UPDATE searches SET demand_score = ? WHERE id = ?")
-        .bind(score)
-        .bind(id.0)
-        .execute(&f.pool)
+async fn state_of(f: &Fixture, id: SearchId) -> SearchRecord {
+    f.searches
+        .find(&f.searches_public(id).await)
         .await
-        .unwrap();
+        .unwrap()
+        .unwrap()
 }
 
 #[tokio::test]
-async fn touches_reset_the_dormancy_clock_and_wake_without_a_score_or_the_cap() {
+async fn views_reset_the_dormancy_clock_and_wake_a_dormant_search_with_no_cap() {
     let f = fixture().await;
     let idle = f
         .searches
@@ -796,48 +730,120 @@ async fn touches_reset_the_dormancy_clock_and_wake_without_a_score_or_the_cap() 
         .execute(&f.pool)
         .await
         .unwrap();
-    // The anonymous cap is spent.
-    for _ in 0..30 {
-        sqlx::query("INSERT INTO search_wakes (at) VALUES (?)")
-            .bind(T0)
-            .execute(&f.pool)
-            .await
-            .unwrap();
-    }
+    // The dormant one was last snapshotted 1 h ago: it wakes at the floor, not at once.
+    priced_at(&f, asleep.id, T0 - 3_600, T0 + 86_400).await;
+    sqlx::query("UPDATE searches SET state = 'dormant' WHERE id = ?")
+        .bind(asleep.id.0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
     f.searches
-        .record_touches(&[idle.id, asleep.id, ended.id, SearchId(9_999)], T0)
+        .record_views(&[idle.id, asleep.id, ended.id, SearchId(9_999)], T0)
         .await
         .unwrap();
 
-    let get = |id: SearchId| {
-        let f = &f;
-        async move {
-            f.searches
-                .find(&f.searches_public(id).await)
-                .await
-                .unwrap()
-                .unwrap()
-        }
-    };
-    let idle = get(idle.id).await;
-    assert_eq!((idle.last_view, idle.demand_score), (T0, 0));
-    let asleep = get(asleep.id).await;
+    assert_eq!(state_of(&f, idle.id).await.last_view, T0);
+    let asleep = state_of(&f, asleep.id).await;
     assert_eq!(asleep.state, SearchState::Active);
     assert_eq!(
-        (asleep.next_due, asleep.interval_s, asleep.demand_score),
-        (T0, 86_400, 0)
+        (asleep.next_due, asleep.interval_s),
+        (T0 - 3_600 + 10_800, 10_800),
+        "the floor holds it out, joining the schedule as any search would"
     );
     assert_eq!(
-        get(ended.id).await.state,
+        state_of(&f, ended.id).await.state,
         SearchState::Ended,
         "an ended league never wakes"
     );
-    assert_eq!(
-        count(&f.pool, "search_wakes").await,
-        30,
-        "a service wake is not counted against the cap"
-    );
-    assert_eq!(count(&f.pool, "search_demand").await, 0);
+}
+
+#[tokio::test]
+async fn a_view_brings_a_search_refreshed_less_often_back_to_three_hours_and_never_later() {
+    let f = fixture().await;
+    let mut ids = Vec::new();
+    for item in ["day", "half", "soon", "fast", "fresh", "dormant", "backoff"] {
+        let id = f
+            .searches
+            .register(&search(item), 3_600, T0)
+            .await
+            .unwrap()
+            .search
+            .id;
+        // Priced at T0 and due a day on, at the 24 h interval.
+        priced_at(&f, id, T0, T0 + 86_400).await;
+        sqlx::query("UPDATE searches SET interval_s = 86400 WHERE id = ?")
+            .bind(id.0)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let [day, half, soon, fast, fresh, dormant, backoff] = ids[..] else {
+        panic!()
+    };
+    // `half` is on 12 h; `soon` was due sooner than the floor would say; `fast` is on 3 h.
+    sqlx::query("UPDATE searches SET interval_s = 43200, next_due = ? WHERE id = ?")
+        .bind(T0 + 43_200)
+        .bind(half.0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE searches SET next_due = ? WHERE id = ?")
+        .bind(T0 + 300)
+        .bind(soon.0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE searches SET interval_s = 10800, next_due = ? WHERE id = ?")
+        .bind(T0 + 10_800)
+        .bind(fast.0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE searches SET state = 'dormant' WHERE id = ?")
+        .bind(dormant.0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    // A retry backoff set `next_due` past the interval: a view leaves it.
+    f.searches.defer(backoff, T0 + 90_000).await.unwrap();
+
+    let now = T0 + 2_000;
+    f.searches.record_views(&ids, now).await.unwrap();
+    // Last snapshot T0, so the floor puts it at T0 + 3 h, though `now` is sooner.
+    assert_eq!(f.next_due(day).await, T0 + 10_800);
+    assert_eq!(f.next_due(half).await, T0 + 10_800);
+    assert_eq!(f.next_due(soon).await, T0 + 300, "never later");
+    assert_eq!(f.next_due(fast).await, T0 + 10_800);
+    assert_eq!(f.next_due(fresh).await, T0 + 10_800);
+    assert_eq!(f.next_due(backoff).await, T0 + 90_000, "the backoff stays");
+    for id in [day, half, soon, fresh, backoff] {
+        assert_eq!(state_of(&f, id).await.interval_s, 10_800);
+    }
+    // A search viewed once the floor has passed is due at once, not in the past.
+    f.searches.defer(day, T0 + 50_000).await.unwrap();
+    sqlx::query("UPDATE searches SET interval_s = 21600, retry_due = 0 WHERE id = ?")
+        .bind(day.0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.searches.record_views(&[day], T0 + 20_000).await.unwrap();
+    assert_eq!(f.next_due(day).await, T0 + 20_000, "now, the floor is past");
+    // A pending search (no snapshot yet) keeps its `next_due`.
+    let pending = f
+        .searches
+        .register(&search("pending"), 3_600, T0 + 5)
+        .await
+        .unwrap()
+        .search
+        .id;
+    sqlx::query("UPDATE searches SET interval_s = 86400 WHERE id = ?")
+        .bind(pending.0)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.searches.record_views(&[pending], T0 + 9).await.unwrap();
+    assert_eq!(f.next_due(pending).await, T0 + 5);
 }
 
 impl Fixture {
@@ -857,116 +863,6 @@ impl Fixture {
             .await
             .unwrap()
     }
-}
-
-#[tokio::test]
-async fn a_search_that_gained_demand_is_pulled_to_its_new_tier_and_never_pushed_back() {
-    let f = fixture().await;
-    let bands = [
-        TierBand {
-            min_score: 20,
-            interval_s: 10_800,
-        },
-        TierBand {
-            min_score: 8,
-            interval_s: 21_600,
-        },
-    ];
-    let mut ids = Vec::new();
-    for item in ["hot", "warm", "cool", "cold", "soon", "fresh", "dormant"] {
-        let id = f
-            .searches
-            .register(&search(item), 3_600, T0)
-            .await
-            .unwrap()
-            .search
-            .id;
-        // Priced at T0 at the 24 h tier: next due a day on.
-        priced_at(&f, id, T0, T0 + 86_400).await;
-        ids.push(id);
-    }
-    let [hot, warm, cool, cold, soon, fresh, dormant] = ids[..] else {
-        panic!()
-    };
-    for (id, score) in [
-        (hot, 60),
-        (warm, 25),
-        (cool, 12),
-        (cold, 8),
-        (soon, 60),
-        (dormant, 60),
-    ] {
-        set_score(&f, id, score).await;
-    }
-    // `soon` is already due earlier than its tier would say: it stays.
-    sqlx::query("UPDATE searches SET next_due = ? WHERE id = ?")
-        .bind(T0 + 300)
-        .bind(soon.0)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE searches SET state = 'dormant' WHERE id = ?")
-        .bind(dormant.0)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    // A retry backoff set `next_due` past the interval: the pull-forward leaves it.
-    let backoff = f
-        .searches
-        .register(&search("backoff"), 3_600, T0)
-        .await
-        .unwrap()
-        .search
-        .id;
-    priced_at(&f, backoff, T0, T0 + 86_400).await;
-    set_score(&f, backoff, 60).await;
-    f.searches.defer(backoff, T0 + 90_000).await.unwrap();
-    // `fresh` has no demand; one search is still pending with no snapshot.
-    let pending = f
-        .searches
-        .register(&search("pending"), 3_600, T0 + 5)
-        .await
-        .unwrap()
-        .search
-        .id;
-    set_score(&f, pending, 60).await;
-
-    ids.extend([backoff, pending, SearchId(9_999)]);
-    f.searches.pull_forward(&bands, &ids).await.unwrap();
-    assert_eq!(f.next_due(hot).await, T0 + 10_800);
-    assert_eq!(f.next_due(warm).await, T0 + 10_800);
-    assert_eq!(f.next_due(cool).await, T0 + 21_600);
-    assert_eq!(f.next_due(cold).await, T0 + 21_600);
-    assert_eq!(f.next_due(soon).await, T0 + 300, "never later");
-    assert_eq!(
-        f.next_due(backoff).await,
-        T0 + 90_000,
-        "a deferred search keeps its backoff"
-    );
-    assert_eq!(f.next_due(fresh).await, T0 + 86_400, "no demand, no change");
-    assert_eq!(
-        f.next_due(dormant).await,
-        T0 + 86_400,
-        "dormant searches are not refreshed"
-    );
-    assert_eq!(f.next_due(pending).await, T0 + 5, "no snapshot, no change");
-
-    // Repeating it, or a slower tier, moves nothing.
-    f.searches.pull_forward(&bands, &ids).await.unwrap();
-    set_score(&f, hot, 8).await;
-    f.searches.pull_forward(&bands, &ids).await.unwrap();
-    assert_eq!(f.next_due(hot).await, T0 + 10_800);
-
-    // A band under the floor can't pull a search below it.
-    let low = [TierBand {
-        min_score: 1,
-        interval_s: 900,
-    }];
-    f.searches.pull_forward(&low, &[fresh]).await.unwrap();
-    set_score(&f, fresh, 5).await;
-    f.searches.pull_forward(&low, &[fresh]).await.unwrap();
-    assert_eq!(f.next_due(fresh).await, T0 + 10_800);
-    f.searches.pull_forward(&[], &ids).await.unwrap();
 }
 
 fn stored(search: SearchId, at: i64, listings: Vec<ListingToStore>) -> SnapshotToStore {
@@ -1139,33 +1035,6 @@ async fn an_unreadable_row_is_skipped_and_does_not_stall_the_scheduler() {
 }
 
 #[tokio::test]
-async fn demand_for_an_unknown_search_is_skipped() {
-    let f = fixture().await;
-    let a = f
-        .searches
-        .register(&search("A"), 900, T0)
-        .await
-        .unwrap()
-        .search;
-    let demand = [
-        Demand {
-            search: SearchId(9_999),
-            clients: 5,
-        },
-        Demand {
-            search: a.id,
-            clients: 2,
-        },
-    ];
-    f.searches
-        .record_demand(100, &demand, T0 + 1)
-        .await
-        .unwrap();
-    assert_eq!(score(&f).await, 2);
-    assert_eq!(count(&f.pool, "search_demand").await, 1);
-}
-
-#[tokio::test]
 async fn concurrent_registers_make_one_search() {
     let f = fixture().await;
     let repo = Arc::new(SqliteSearchRepository::new(f.pool.clone()));
@@ -1193,8 +1062,8 @@ async fn populate(f: &Fixture, n: i64) {
     sqlx::query(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
          INSERT INTO searches (public_id, hash, league_id, canon_version, query, label,
-                               created_at, state, interval_s, next_due, last_view, demand_score)
-         SELECT randomblob(16), randomblob(32), 1, 1, '{}', 'x', ?2, 'active', 3600, ?3, ?2, 60
+                               created_at, state, interval_s, next_due, last_view)
+         SELECT randomblob(16), randomblob(32), 1, 1, '{}', 'x', ?2, 'active', 86400, ?3, ?2
          FROM n",
     )
     .bind(n)
@@ -1217,14 +1086,9 @@ async fn big_batches_commit_in_chunks_and_stay_cheap_on_a_populated_file() {
     let f = fixture().await;
     populate(&f, 10_000).await;
     let ids: Vec<SearchId> = (1..=450).map(SearchId).collect();
-    let bands = [TierBand {
-        min_score: 50,
-        interval_s: 10_800,
-    }];
 
     let started = std::time::Instant::now();
-    f.searches.record_touches(&ids, T0 + 5).await.unwrap();
-    f.searches.pull_forward(&bands, &ids).await.unwrap();
+    f.searches.record_views(&ids, T0 + 5).await.unwrap();
     let took = started.elapsed();
     // A generous bound: the plan tests guard the shape; this catches a scan of the table.
     assert!(took < std::time::Duration::from_secs(20), "{took:?}");
@@ -1280,7 +1144,7 @@ async fn a_successful_snapshot_and_a_wake_clear_the_retry_marker() {
         .execute(&f.pool)
         .await
         .unwrap();
-    f.searches.record_touches(&[a], T0 + 6_000).await.unwrap();
+    f.searches.record_views(&[a], T0 + 6_000).await.unwrap();
     assert_eq!(marker().await, 0);
 }
 
@@ -1299,11 +1163,7 @@ async fn an_unreadable_search_pushed_aside_is_not_pulled_back() {
     let pushed = f.next_due(bad).await;
     assert_eq!(pushed, before + 86_400);
 
-    let bands = [TierBand {
-        min_score: 50,
-        interval_s: 900,
-    }];
-    f.searches.pull_forward(&bands, &[bad]).await.unwrap();
+    f.searches.record_views(&[bad], pushed).await.unwrap();
     assert_eq!(
         f.next_due(bad).await,
         pushed,

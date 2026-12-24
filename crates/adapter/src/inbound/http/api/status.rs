@@ -1,4 +1,4 @@
-//! Operational status: the trade budget, the queue and the scheduler's stretch.
+//! Operational status: the trade budget, the queue and how far behind the schedule is.
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -16,7 +16,7 @@ use super::dto::{
 use super::error::{ApiError, Problem};
 use super::limits::InteractiveUse;
 
-/// Budget use, trade queue depth, the tier stretch factor, whether the trade client is held back
+/// Budget use, trade queue depth, the schedule's lag, whether the trade client is held back
 /// and the state of its circuit breaker.
 ///
 /// Not a view of anything: it never feeds demand.
@@ -45,7 +45,6 @@ fn view(figures: &Figures, interactive: InteractiveUse, now: i64) -> Status {
     Status {
         scheduler: SchedulerStatus {
             running: figures.scheduler.running,
-            stretch_factor: figures.scheduler.stretch_factor,
             observed_at: observed.map(|o| o.at),
         },
         budget: BudgetStatus {
@@ -57,12 +56,9 @@ fn view(figures: &Figures, interactive: InteractiveUse, now: i64) -> Status {
                 used_last_hour: interactive.used,
             },
             scheduled: ScheduledBudget {
-                // Until the limits are known the scheduler paces at a fallback, not a measure.
-                share_per_hour: figures
-                    .trade
-                    .sustained_per_hour
-                    .and(observed.map(|o| o.share_per_hour)),
-                demand_per_hour: observed.map(|o| o.demand_per_hour),
+                due_now: observed.map(|o| o.due_now),
+                oldest_overdue_s: observed.map(|o| o.overdue_s),
+                sent_last_hour: figures.trade.background_sent_last_hour,
             },
         },
         queue: QueueStatus {

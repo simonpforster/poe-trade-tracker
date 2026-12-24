@@ -1,9 +1,8 @@
 //! No path yields two snapshots of one search less than 3 hours apart (ADR 0003): random
-//! mixes of demand, wakes, keepalives, pull-forwards, retries and direct pricing over a
+//! mixes of views, wakes, keepalives, pull-backs, retries and direct pricing over a
 //! real `SQLite` file, with the scheduler and the pricing service as in production.
 
 use std::future::Future;
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,7 +14,7 @@ use poe_trade_tracker_adapter::outbound::persistence::{
     SqliteSearchRepository, SqliteSnapshotRepository,
 };
 use poe_trade_tracker_application::port::clock::Clock;
-use poe_trade_tracker_application::port::demand::{ClientKey, DemandRecorder};
+use poe_trade_tracker_application::port::demand::DemandRecorder;
 use poe_trade_tracker_application::port::search_repo::{DueSearch, SearchRecord, SearchRepository};
 use poe_trade_tracker_application::port::snapshot_repo::{
     SearchUpdate, SnapshotRepository, SnapshotToStore,
@@ -23,9 +22,7 @@ use poe_trade_tracker_application::port::snapshot_repo::{
 use poe_trade_tracker_application::port::trade_search::{
     SearchListings, TradeError, TradePriority, TradeSearch,
 };
-use poe_trade_tracker_application::testing::{
-    FixedBudget, FixedClock, StubRateSource, StubTradeSearch,
-};
+use poe_trade_tracker_application::testing::{FixedClock, StubRateSource, StubTradeSearch};
 use poe_trade_tracker_application::usecase::demand::{DemandCounter, DemandFlush};
 use poe_trade_tracker_application::usecase::pricing::{PriceSearch, PricingError, PricingService};
 use poe_trade_tracker_application::usecase::scheduler::Scheduler;
@@ -42,7 +39,7 @@ const SEARCHES: usize = 4;
 #[derive(Debug, Clone, Copy)]
 enum Op {
     Advance(i64),
-    View(usize, u8),
+    View(usize),
     Keepalive(usize),
     Flush,
     Step,
@@ -56,7 +53,7 @@ enum Op {
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         3 => (0_i64..30_000).prop_map(Op::Advance),
-        3 => (0..SEARCHES, 0_u8..30).prop_map(|(s, c)| Op::View(s, c)),
+        3 => (0..SEARCHES).prop_map(Op::View),
         2 => (0..SEARCHES).prop_map(Op::Keepalive),
         3 => Just(Op::Flush),
         6 => Just(Op::Step),
@@ -141,19 +138,9 @@ async fn run(ops: Vec<Op>, answers: &[bool], start: Start) -> Vec<(i64, i64)> {
         snapshots.clone(),
         clock.clone(),
     ));
-    let scheduler = Scheduler::new(
-        searches.clone(),
-        pricing.clone(),
-        Arc::new(FixedBudget::of(90.0)),
-        clock.clone(),
-    );
-    let counter = Arc::new(DemandCounter::new(clock.clone()));
-    let flush = DemandFlush::new(
-        counter.clone(),
-        searches.clone(),
-        clock.clone(),
-        Arc::new(FixedBudget::of(90.0)),
-    );
+    let scheduler = Scheduler::new(searches.clone(), pricing.clone(), clock.clone());
+    let counter = Arc::new(DemandCounter::new());
+    let flush = DemandFlush::new(counter.clone(), searches.clone(), clock.clone());
 
     let mut records = Vec::new();
     for n in 0..SEARCHES {
@@ -175,11 +162,7 @@ async fn run(ops: Vec<Op>, answers: &[bool], start: Start) -> Vec<(i64, i64)> {
         let now = clock.now();
         match op {
             Op::Advance(secs) => clock.set(now + secs),
-            Op::View(s, c) => counter.record_view(
-                records[s].id,
-                ClientKey::from_ip(IpAddr::from([192, 0, 2, c])),
-            ),
-            Op::Keepalive(s) => counter.record_keepalive(records[s].id),
+            Op::View(s) | Op::Keepalive(s) => counter.record_view(records[s].id),
             Op::Flush => {
                 let _ = flush.flush().await;
             }
@@ -196,7 +179,6 @@ async fn run(ops: Vec<Op>, answers: &[bool], start: Start) -> Vec<(i64, i64)> {
                     interval_s: r.interval_s,
                     next_due: r.next_due,
                     last_view: r.last_view,
-                    demand_score: r.demand_score,
                 };
                 let _ = pricing.price(&target, TradePriority::Interactive).await;
             }
@@ -329,7 +311,6 @@ async fn yielding_pricing() -> (
         interval_s: record.interval_s,
         next_due: record.next_due,
         last_view: record.last_view,
-        demand_score: record.demand_score,
     };
     (pricing, target, pool, dir)
 }

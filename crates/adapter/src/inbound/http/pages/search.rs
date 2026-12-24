@@ -10,9 +10,8 @@ use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::snapshot::Outcome;
 
 use super::common::{
-    Cache, Choice, Client, PageError, PagesState, Range, Unit, UnitChoice, Window, ago,
-    chart_points, hex, page, range_choices, realm_name, state_note, suffix_ids, switch_query,
-    unit_choices,
+    Cache, Choice, PageError, PagesState, Range, Unit, UnitChoice, Window, ago, chart_points, hex,
+    page, range_choices, realm_name, state_note, suffix_ids, switch_query, unit_choices,
 };
 use super::currency::{Money, icon};
 use super::links::trade_url;
@@ -112,7 +111,6 @@ fn row(now: i64, unit: Unit, realm: Realm, per_divine: Option<f64>, l: &StoredLi
 
 pub async fn search(
     State(state): State<PagesState>,
-    Client(client): Client,
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(params): Query<Params>,
@@ -125,7 +123,7 @@ pub async fn search(
         .find(&public)
         .await?
         .ok_or(PageError::NotFound("No search has this id."))?;
-    state.count_view(&record, client);
+    state.count_view(&record);
 
     let now = state.clock.now();
     let league = state.leagues.find(record.realm, &record.league).await?;

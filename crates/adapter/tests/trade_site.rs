@@ -476,3 +476,73 @@ async fn a_search_the_site_rejects_does_not_count_against_the_breaker() {
     assert_eq!(trade.trade_status().breaker.consecutive_failures, 0);
     trade.shutdown();
 }
+
+/// The scheduler over the real queue and limiter, against a site that answers 429 past its
+/// windows: the pace is the queue's, the scheduler never floods it, and a person's first
+/// snapshot still goes ahead of a long backlog.
+#[tokio::test]
+async fn the_scheduler_over_the_queue_stays_inside_the_windows_and_lets_interactive_through() {
+    use poe_trade_tracker_adapter::background::run_scheduler;
+    use poe_trade_tracker_application::port::clock::{Clock, SystemClock};
+    use poe_trade_tracker_application::usecase::scheduler::{SCHEDULER_INFLIGHT, Scheduler};
+
+    let site = StubSite::start(shared()).await;
+    let (app, _dir) = app_for(&site).await;
+    let now = SystemClock.now();
+    let backlog: Vec<Search> = (0..60)
+        .map(|n| Search::from_link(&poe1_link(n)).unwrap())
+        .collect();
+    app.searches
+        .register_many(&backlog, 10_800, now - 100)
+        .await
+        .unwrap();
+    let scheduler = std::sync::Arc::new(Scheduler::new(
+        app.searches.clone(),
+        app.pricing.clone(),
+        std::sync::Arc::new(SystemClock),
+    ));
+    let (stop, rx) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(run_scheduler(scheduler, rx));
+
+    // Watch the queue while 60 searches are overdue.
+    let mut most_queued = 0;
+    let started = std::time::Instant::now();
+    let mut interactive_took = None;
+    while started.elapsed() < Duration::from_secs(8) {
+        most_queued = most_queued.max(app.trade.trade_status().queued_background);
+        if interactive_took.is_none() && started.elapsed() > Duration::from_secs(2) {
+            let first = Search::from_link(POE2_LINK).unwrap();
+            let asked = std::time::Instant::now();
+            app.trade
+                .listings(&first, TradePriority::Interactive)
+                .await
+                .unwrap();
+            interactive_took = Some(asked.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drop(stop);
+    task.await.unwrap();
+
+    assert_eq!(site.over_limit(), 0, "the stub never had to answer 429");
+    assert!(
+        most_queued <= SCHEDULER_INFLIGHT,
+        "{most_queued} queued in the background lane"
+    );
+    let searches = site
+        .served()
+        .iter()
+        .filter(|(_, path)| path.contains("/search/"))
+        .count();
+    assert!(searches >= 4, "the schedule made progress: {searches}");
+    assert!(
+        searches < 40,
+        "the limiter, not the scheduler, set the pace: {searches}"
+    );
+    let took = interactive_took.unwrap();
+    assert!(
+        took < Duration::from_secs(4),
+        "the interactive request waited {took:?} behind the backlog"
+    );
+    app.shutdown().await;
+}

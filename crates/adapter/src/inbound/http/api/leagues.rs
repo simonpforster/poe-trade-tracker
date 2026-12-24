@@ -69,9 +69,9 @@ pub async fn list(
 #[derive(Debug, Clone, Copy, Default, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Sort {
-    /// Most distinct viewers over the last 7 days first. Best effort: scores move between pages.
+    /// Most recently viewed first. Best effort: a search moves up when it is viewed between pages.
     #[default]
-    Popular,
+    Viewed,
     /// Newest first.
     Recent,
 }
@@ -79,7 +79,7 @@ pub enum Sort {
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct BrowseParams {
-    /// Default `popular`.
+    /// Default `viewed`.
     #[serde(default)]
     sort: Sort,
     /// `next_cursor` of the previous page.
@@ -140,7 +140,7 @@ pub async fn browse(
         })
         .transpose()?;
     let sort = match params.sort {
-        Sort::Popular => BrowseSort::Popular,
+        Sort::Viewed => BrowseSort::Viewed,
         Sort::Recent => BrowseSort::Recent,
     };
 

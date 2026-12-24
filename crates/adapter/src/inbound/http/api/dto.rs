@@ -113,13 +113,15 @@ impl From<Outcome> for OutcomeName {
     }
 }
 
-/// How often a search is refreshed.
+/// How often a search is refreshed: by how long ago it was last viewed (ADR 0003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 pub enum Tier {
     #[serde(rename = "3h")]
     Hours3,
     #[serde(rename = "6h")]
     Hours6,
+    #[serde(rename = "12h")]
+    Hours12,
     #[serde(rename = "24h")]
     Hours24,
 }
@@ -131,6 +133,7 @@ impl Tier {
             // Intervals stored before the 3 h floor read as the fastest tier now.
             1..=10_800 => Some(Self::Hours3),
             21_600 => Some(Self::Hours6),
+            43_200 => Some(Self::Hours12),
             86_400 => Some(Self::Hours24),
             _ => None,
         }
@@ -617,16 +620,12 @@ pub struct SchedulerStatus {
     /// False when no scheduler is configured in this deployment: nothing refreshes by itself.
     /// True does not prove its loop is alive; check `observed_at`.
     pub running: bool,
-    /// How much every tier's interval is stretched because demand exceeds the public share;
-    /// 1 when it is not. Also 1 before the scheduler has priced a search. It is as old as
-    /// `observed_at`: it is not refreshed while nothing is due.
-    pub stretch_factor: f64,
     /// Unix seconds of the slot the figures under `budget.scheduled` come from; absent until one has run.
     #[schema(required = true)]
     pub observed_at: Option<i64>,
 }
 
-/// Searches an hour. Shares: interactive the fixed cap `INTERACTIVE_PER_HOUR` (more while the schedule has slack), public scheduled 75, the rest headroom (ADR 0003).
+/// Searches an hour. The trade queue's limiter sets the pace; the scheduled refreshes use what the interactive lane leaves (ADR 0003).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BudgetStatus {
     /// What the trade site's limits sustain with the safety margin kept free; absent until a response has shown them.
@@ -639,10 +638,10 @@ pub struct BudgetStatus {
 /// First snapshots of new searches, taken at once.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct InteractiveBudget {
-    /// The fixed cap an hour, which holds while the schedule is behind or stretched, or its state or the budget is unknown.
+    /// The fixed cap an hour, which holds while the schedule is behind, or its state or the budget is unknown.
     pub limit_per_hour: u32,
     /// What the lane may send an hour right now: the cap, or more while the schedule has slack
-    /// (85 percent of `sustained_per_hour`, less what the scheduler sent in the last hour).
+    /// (85 percent of `sustained_per_hour`, less what the background lane sent in the last hour).
     /// Compare with `used_last_hour`.
     pub allowance_per_hour: u32,
     /// Whether the allowance is above the cap: the schedule has slack and the budget leaves room.
@@ -651,16 +650,19 @@ pub struct InteractiveBudget {
     pub used_last_hour: u32,
 }
 
-/// Refreshes of public searches by tier.
+/// How the scheduled refreshes are keeping up. The queue's limiter sets their pace, so a
+/// growing `due_now` and `oldest_overdue_s` mean the data is getting staler for everyone.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ScheduledBudget {
-    /// What the public share allows an hour; absent while `sustained_per_hour` is, since the
-    /// scheduler then paces at an assumed rate.
+    /// Searches due at the last slot; absent until one has run.
     #[schema(required = true)]
-    pub share_per_hour: Option<f64>,
-    /// What the active searches ask for at their tiers, before any stretch; compare with `share_per_hour`.
+    pub due_now: Option<u64>,
+    /// How long the longest overdue search had waited at that slot, in seconds; absent until one has run.
     #[schema(required = true)]
-    pub demand_per_hour: Option<f64>,
+    pub oldest_overdue_s: Option<i64>,
+    /// Searches the background lane sent to the trade site in the last hour. A count since
+    /// the process started, so low for the first hour after a start.
+    pub sent_last_hour: u32,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -718,10 +720,10 @@ impl RegisterRequest {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ViewKind {
-    /// A user looked at the search: it counts as a visitor that day.
+    /// A user looked at the search.
     #[default]
     View,
-    /// The service keeps the search alive: no visitor, no score.
+    /// The service keeps the search alive. Same effect as a `view`.
     Keepalive,
 }
 
@@ -732,12 +734,14 @@ pub struct ViewItem {
     /// The search: 32 lowercase hex characters.
     #[schema(example = "00112233445566778899aabbccddeeff")]
     pub id: String,
-    /// The user, as the service names them: 32 lowercase hex characters, the same for the
-    /// same user. Required for a `view`, ignored for a `keepalive`.
+    /// The user, as the service names them: 32 lowercase hex characters if present. Accepted
+    /// and ignored: views are not counted per user.
     #[schema(example = "ffeeddccbbaa99887766554433221100")]
     pub client: Option<String>,
-    #[serde(default)]
-    pub kind: ViewKind,
+    /// Both kinds have the same effect: the search counts as viewed now. The service names which
+    /// it means; nothing reads it.
+    #[serde(default, rename = "kind")]
+    pub _kind: ViewKind,
 }
 
 /// A batch of views and keepalives.

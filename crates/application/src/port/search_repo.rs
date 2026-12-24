@@ -30,7 +30,6 @@ pub struct SearchRecord {
     pub next_due: i64,
     pub created_at: i64,
     pub last_view: i64,
-    pub demand_score: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,13 +48,12 @@ pub struct DueSearch {
     pub interval_s: u32,
     pub next_due: i64,
     pub last_view: i64,
-    pub demand_score: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowseSort {
-    /// Highest demand score first.
-    Popular,
+    /// Most recently viewed first.
+    Viewed,
     /// Newest first.
     Recent,
 }
@@ -90,21 +88,6 @@ pub struct Page<T> {
     pub items: Vec<T>,
     /// `None` on the last page.
     pub next: Option<Cursor>,
-}
-
-/// One day's distinct viewers of a search.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Demand {
-    pub search: SearchId,
-    pub clients: u32,
-}
-
-/// A demand tier as the repository needs it: scores from `min_score` up refresh every
-/// `interval_s` (stretch included).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TierBand {
-    pub min_score: i64,
-    pub interval_s: u32,
 }
 
 /// The most rows a browse page returns.
@@ -149,7 +132,7 @@ pub trait SearchRepository: Send + Sync {
     async fn next_due(&self, now: i64, limit: u32) -> Result<Vec<DueSearch>, RepoError>;
 
     /// One league's searches, `limit` (at most [`MAX_PAGE`]) at a time.
-    /// Popular paging is best effort: scores move between pages.
+    /// Viewed paging is best effort: views move searches between pages.
     async fn browse(
         &self,
         realm: Realm,
@@ -159,27 +142,11 @@ pub trait SearchRepository: Send + Sync {
         limit: u32,
     ) -> Result<Page<SearchRecord>, RepoError>;
 
-    /// Note a day's viewer counts (`day` is a UTC day number, `now` unix
-    /// seconds) in one batch: raises each day's count (never lowers it),
-    /// refreshes `last_view` and the 7-day `demand_score` of the searches
-    /// named, deletes counts older than 8 days, and wakes a dormant search that was
-    /// viewed (active, due now).
-    async fn record_demand(&self, day: i64, demand: &[Demand], now: i64) -> Result<(), RepoError>;
-
-    /// A service token vouched for these searches: resets their dormancy clock
-    /// (`last_view`) and wakes a dormant one, due at once at the slowest tier, outside the
-    /// global wake cap. Adds nothing to a demand score. Batches commit in chunks.
-    async fn record_touches(&self, searches: &[SearchId], now: i64) -> Result<(), RepoError>;
-
-    /// Pull these active searches' `next_due` forward to their last snapshot plus the interval
-    /// of the tier their score gives now: a search that gained demand needn't wait out its old
-    /// interval. `bands` are the tiers faster than the slowest, fastest first. Never moves
-    /// a `next_due` later, and leaves a retry backoff alone. Batches commit in chunks.
-    async fn pull_forward(
-        &self,
-        bands: &[TierBand],
-        searches: &[SearchId],
-    ) -> Result<(), RepoError>;
+    /// These searches were viewed (a view, a delegated view or a keepalive): sets `last_view`;
+    /// a search refreshed less often than every 3 hours comes back to it, `next_due` moving to
+    /// `MAX(now, last snapshot + 3 h)` (never later than it was, and a retry backoff stays);
+    /// a dormant search wakes the same way. Batches commit in chunks.
+    async fn record_views(&self, searches: &[SearchId], now: i64) -> Result<(), RepoError>;
 
     /// The keys of the searches with these public ids; unknown ids are left out.
     async fn ids_of(
@@ -187,9 +154,8 @@ pub trait SearchRepository: Send + Sync {
         public_ids: &[[u8; PUBLIC_ID_BYTES]],
     ) -> Result<HashMap<[u8; PUBLIC_ID_BYTES], SearchId>, RepoError>;
 
-    /// The demand score of every pending and active search, for the scheduler's
-    /// budget guard.
-    async fn active_scores(&self) -> Result<Vec<i64>, RepoError>;
+    /// How many pending and active searches are due at `now`.
+    async fn due_count(&self, now: i64) -> Result<u64, RepoError>;
 
     /// Move a pending or active search's `next_due` (a retry after a failure).
     async fn defer(&self, id: SearchId, next_due: i64) -> Result<(), RepoError>;

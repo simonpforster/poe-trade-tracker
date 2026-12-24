@@ -1,4 +1,4 @@
-//! `GET /leagues/{realm}/{league}`: popular and recent searches of a league.
+//! `GET /leagues/{realm}/{league}`: most recently viewed and newest searches of a league.
 
 use askama::Template;
 use axum::extract::{Path, Query, State};
@@ -27,8 +27,8 @@ struct Browse {
     realm: &'static str,
     league: String,
     ended: bool,
-    popular: bool,
-    popular_href: String,
+    viewed: bool,
+    viewed_href: String,
     recent_href: String,
     first_href: Option<String>,
     next_href: Option<String>,
@@ -47,13 +47,13 @@ pub async fn browse(
     let league = League::new(&league).map_err(|_| NO_LEAGUE)?;
     let record = state.leagues.find(realm, &league).await?.ok_or(NO_LEAGUE)?;
     let sort = match params.sort.as_deref() {
-        None | Some("popular") => BrowseSort::Popular,
+        None | Some("viewed") => BrowseSort::Viewed,
         Some("recent") => BrowseSort::Recent,
-        Some(_) => return Err(PageError::BadRequest("sort is popular or recent".into())),
+        Some(_) => return Err(PageError::BadRequest("sort is viewed or recent".into())),
     };
     let after = match params.after.as_deref() {
         None => None,
-        // The sort is part of the token: a score cursor means nothing in time order.
+        // The sort is part of the token: a last-viewed cursor means nothing in creation order.
         Some(token) => Some(
             token
                 .strip_prefix(sort_tag(sort))
@@ -69,8 +69,8 @@ pub async fn browse(
     let tiles = build(&state, &entries).await?;
 
     let base = league_href(realm, league.as_str());
-    let sort_param = if sort == BrowseSort::Popular {
-        "popular"
+    let sort_param = if sort == BrowseSort::Viewed {
+        "viewed"
     } else {
         "recent"
     };
@@ -78,8 +78,8 @@ pub async fn browse(
         realm: realm_name(realm),
         league: league.to_string(),
         ended: record.ended_at.is_some(),
-        popular: sort == BrowseSort::Popular,
-        popular_href: base.clone(),
+        viewed: sort == BrowseSort::Viewed,
+        viewed_href: base.clone(),
         recent_href: format!("{base}?sort=recent"),
         first_href: after.is_some().then(|| format!("{base}?sort={sort_param}")),
         next_href: found.next.map(|c| {
@@ -97,7 +97,7 @@ pub async fn browse(
 
 fn sort_tag(sort: BrowseSort) -> &'static str {
     match sort {
-        BrowseSort::Popular => "p.",
+        BrowseSort::Viewed => "v.",
         BrowseSort::Recent => "r.",
     }
 }

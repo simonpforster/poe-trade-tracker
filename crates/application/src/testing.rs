@@ -20,14 +20,13 @@ use poe_trade_tracker_domain::{CurrencyId, RateTable, Realm};
 use crate::port::RepoError;
 use crate::port::budget::TradeBudget;
 use crate::port::clock::Clock;
-use crate::port::demand::{ClientKey, DemandRecorder};
+use crate::port::demand::DemandRecorder;
 use crate::port::items::TradeItems;
 use crate::port::league_repo::{LeagueRecord, LeagueRepository};
 use crate::port::league_source::{CurrentLeagues, TradeLeagues};
 use crate::port::rate_source::{RateError, RateSource};
 use crate::port::search_repo::{
-    BrowseSort, Cursor, Demand, DueSearch, Page, Registration, SearchId, SearchRecord,
-    SearchRepository, TierBand,
+    BrowseSort, Cursor, DueSearch, Page, Registration, SearchId, SearchRecord, SearchRepository,
 };
 use crate::port::snapshot_repo::{
     FilledSnapshot, LatestSnapshot, SearchUpdate, SnapshotId, SnapshotRepository, SnapshotToStore,
@@ -274,17 +273,12 @@ pub fn listing(id: &str, amount: f64, currency: &str, seller: &str) -> TradeList
 /// Remembers the views it was told about.
 #[derive(Default)]
 pub struct RecordingDemand {
-    pub views: Mutex<Vec<(SearchId, ClientKey)>>,
-    pub keepalives: Mutex<Vec<SearchId>>,
+    pub views: Mutex<Vec<SearchId>>,
 }
 
 impl DemandRecorder for RecordingDemand {
-    fn record_view(&self, search: SearchId, client: ClientKey) {
-        lock(&self.views).push((search, client));
-    }
-
-    fn record_keepalive(&self, search: SearchId) {
-        lock(&self.keepalives).push(search);
+    fn record_view(&self, search: SearchId) {
+        lock(&self.views).push(search);
     }
 }
 
@@ -321,21 +315,11 @@ pub struct MemSearches {
     /// Rows `next_due` skipped as unreadable, to test short pages: the first `n`
     /// calls return nothing and move one row on.
     pub hidden_pages: Mutex<usize>,
-    /// What `record_demand` was given: the day and each search's count.
-    pub demand: Mutex<Vec<DemandCall>>,
-    /// What `record_touches` was given, one call per entry.
-    pub touches: Mutex<Vec<Vec<SearchId>>>,
-    /// The bands and searches each `pull_forward` was given.
-    pub pulls: Mutex<Vec<(Vec<TierBand>, Vec<SearchId>)>>,
-    /// Makes `record_touches` fail.
-    pub fail_touches: Mutex<bool>,
-    /// The next `n` calls of `pull_forward` fail.
-    pub fail_pulls: Mutex<usize>,
-    /// Makes `record_demand` fail.
-    pub fail_demand: Mutex<bool>,
+    /// What `record_views` was given, one call per entry.
+    pub views: Mutex<Vec<Vec<SearchId>>>,
+    /// Makes `record_views` fail.
+    pub fail_views: Mutex<bool>,
 }
-
-pub type DemandCall = (i64, Vec<(i64, u32)>);
 
 impl MemSearches {
     pub fn add(&self, search: DueSearch) {
@@ -416,38 +400,11 @@ impl SearchRepository for MemSearches {
         })
     }
 
-    async fn record_demand(&self, day: i64, demand: &[Demand], _now: i64) -> Result<(), RepoError> {
-        if *lock(&self.fail_demand) {
+    async fn record_views(&self, searches: &[SearchId], _now: i64) -> Result<(), RepoError> {
+        if *lock(&self.fail_views) {
             return Err(RepoError::Database("locked".into()));
         }
-        lock(&self.demand).push((
-            day,
-            demand.iter().map(|d| (d.search.0, d.clients)).collect(),
-        ));
-        Ok(())
-    }
-
-    async fn record_touches(&self, searches: &[SearchId], _now: i64) -> Result<(), RepoError> {
-        if *lock(&self.fail_touches) {
-            return Err(RepoError::Database("locked".into()));
-        }
-        lock(&self.touches).push(searches.to_vec());
-        Ok(())
-    }
-
-    async fn pull_forward(
-        &self,
-        bands: &[TierBand],
-        searches: &[SearchId],
-    ) -> Result<(), RepoError> {
-        {
-            let mut failures = lock(&self.fail_pulls);
-            if *failures > 0 {
-                *failures -= 1;
-                return Err(RepoError::Database("busy".into()));
-            }
-        }
-        lock(&self.pulls).push((bands.to_vec(), searches.to_vec()));
+        lock(&self.views).push(searches.to_vec());
         Ok(())
     }
 
@@ -462,12 +419,13 @@ impl SearchRepository for MemSearches {
             .collect())
     }
 
-    async fn active_scores(&self) -> Result<Vec<i64>, RepoError> {
+    async fn due_count(&self, now: i64) -> Result<u64, RepoError> {
         Ok(lock(&self.rows)
             .iter()
-            .filter(|r| matches!(r.state, SearchState::Pending | SearchState::Active))
-            .map(|r| r.demand_score)
-            .collect())
+            .filter(|r| {
+                matches!(r.state, SearchState::Pending | SearchState::Active) && r.next_due <= now
+            })
+            .count() as u64)
     }
 
     async fn defer(&self, id: SearchId, next_due: i64) -> Result<(), RepoError> {

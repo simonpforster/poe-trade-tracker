@@ -624,7 +624,39 @@ async fn the_status_counts_each_lane_and_reports_a_pause() {
     assert!(held >= secs(30) && held <= secs(38), "{held:?}");
     first.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
-    assert_eq!(queue.trade_status(), TradeState::default());
+    let after = queue.trade_status();
+    assert_eq!(
+        (
+            after.queued_interactive,
+            after.queued_background,
+            after.paused_for
+        ),
+        (0, 0, None)
+    );
+    assert_eq!(
+        after.background_sent_last_hour, 1,
+        "only the background send"
+    );
+    assert!(!after.sent_history_complete, "not an hour yet");
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_sends_are_counted_for_an_hour_and_the_history_is_whole_after_one() {
+    let script = Arc::new(Script::new(Duration::ZERO, vec![]));
+    let queue = queue(&script, 10);
+    for name in ["a", "b", "c"] {
+        ask_as(&queue, name, TradePriority::Background)
+            .await
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    ask(&queue, "urgent").await.await.unwrap().unwrap();
+    assert_eq!(queue.trade_status().background_sent_last_hour, 3);
+    tokio::time::sleep(Duration::from_mins(61)).await;
+    let later = queue.trade_status();
+    assert_eq!(later.background_sent_last_hour, 0);
+    assert!(later.sent_history_complete);
 }
 
 #[tokio::test(start_paused = true)]

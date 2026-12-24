@@ -15,18 +15,14 @@ use poe_trade_tracker_adapter::outbound::persistence::{
 };
 use poe_trade_tracker_application::port::clock::Clock;
 use poe_trade_tracker_application::port::league_repo::LeagueRepository;
-use poe_trade_tracker_application::port::search_repo::{
-    Demand, DueSearch, SearchId, SearchRepository,
-};
+use poe_trade_tracker_application::port::search_repo::{DueSearch, SearchId, SearchRepository};
 use poe_trade_tracker_application::port::snapshot_repo::{
     FilledSnapshot, ListingToStore, SearchUpdate, SnapshotId, SnapshotRepository, SnapshotToStore,
 };
 use poe_trade_tracker_application::port::trade_search::TradeError;
-use poe_trade_tracker_application::testing::{
-    FixedBudget, MemSearches, RecordingPricing, StubTradeItems,
-};
+use poe_trade_tracker_application::testing::{MemSearches, RecordingPricing, StubTradeItems};
 use poe_trade_tracker_application::usecase::items::{ItemCatalog, ItemSync};
-use poe_trade_tracker_application::usecase::scheduler::Scheduler;
+use poe_trade_tracker_application::usecase::scheduler::{SCHEDULER_INFLIGHT, Scheduler};
 use poe_trade_tracker_domain::Realm;
 use poe_trade_tracker_domain::items::{ItemCategory, ItemEntry, ItemList};
 use poe_trade_tracker_domain::league::League;
@@ -51,7 +47,7 @@ impl Clock for TokioClock {
     }
 }
 
-fn due(n: i64, score: i64) -> DueSearch {
+fn due(n: i64) -> DueSearch {
     DueSearch {
         id: SearchId(n),
         search: Search::new(
@@ -61,92 +57,82 @@ fn due(n: i64, score: i64) -> DueSearch {
         )
         .unwrap(),
         state: SearchState::Active,
-        interval_s: 86_400,
+        interval_s: 10_800,
         next_due: T0 - 1_000,
         last_view: T0,
-        demand_score: score,
     }
 }
 
-async fn run_for(per_hour: f64, searches: usize, score: i64, span: Duration) -> Vec<i64> {
+/// Pricing that takes a minute, like a request waiting in the trade queue, and notes how
+/// many were waiting at once.
+struct Waiting {
+    inner: Arc<RecordingPricing>,
+    now: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl poe_trade_tracker_application::usecase::pricing::PriceSearch for Waiting {
+    async fn price(
+        &self,
+        target: &DueSearch,
+        priority: poe_trade_tracker_application::port::trade_search::TradePriority,
+    ) -> Result<
+        poe_trade_tracker_application::usecase::pricing::PricedSnapshot,
+        poe_trade_tracker_application::usecase::pricing::PricingError,
+    > {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.now.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        self.now.fetch_sub(1, SeqCst);
+        self.inner.price(target, priority).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_due_searches_never_have_more_than_the_inflight_bound_in_the_queue() {
+    use std::sync::atomic::Ordering::SeqCst;
     let clock = Arc::new(TokioClock::new());
     let mem = Arc::new(MemSearches::default());
-    for n in 1..=i64::try_from(searches).unwrap() {
-        mem.add(due(n, score));
+    for n in 1..=500 {
+        mem.add(due(n));
     }
-    let pricing = Arc::new(RecordingPricing::new(mem.clone(), clock.clone()));
-    let scheduler = Arc::new(Scheduler::new(
-        mem,
-        pricing.clone(),
-        Arc::new(FixedBudget::of(per_hour)),
-        clock,
-    ));
+    let pricing = Arc::new(Waiting {
+        inner: Arc::new(RecordingPricing::new(mem.clone(), clock.clone())),
+        now: 0.into(),
+        most: 0.into(),
+    });
+    let scheduler = Arc::new(Scheduler::new(mem, pricing.clone(), clock));
     let (stop, rx) = watch::channel(());
     let task = tokio::spawn(run_scheduler(scheduler, rx));
-    tokio::time::sleep(span).await;
+    tokio::time::sleep(Duration::from_mins(10)).await;
     drop(stop);
     task.await.unwrap();
-    let calls = pricing.calls.lock().unwrap();
-    calls.iter().map(|c| c.3).collect()
+    assert_eq!(pricing.most.load(SeqCst), SCHEDULER_INFLIGHT);
+    // Nothing paces here but the pricing itself: two at a time, a minute each.
+    let done = pricing.inner.calls.lock().unwrap().len();
+    assert!((18..=22).contains(&done), "{done}");
 }
 
 #[tokio::test(start_paused = true)]
-async fn many_due_searches_are_still_spread_evenly_within_the_budget() {
-    // 90 an hour sustained: 67.5 for the scheduled share, one every 53 seconds.
-    // 500 searches are due at once; none may be paid for in a burst.
-    let times = run_for(90.0, 500, 50, Duration::from_hours(2)).await;
-    assert!(
-        times.len() <= 135,
-        "{} searches in 2 hours is over the share",
-        times.len()
-    );
-    assert!(
-        times.len() >= 130,
-        "the budget should be used: {}",
-        times.len()
-    );
-    for pair in times.windows(2) {
-        assert!(pair[1] - pair[0] >= 53, "a burst: {pair:?}");
-    }
-    // And in any hour, never above the share.
-    for start in times.iter().copied() {
-        let in_hour = times
-            .iter()
-            .filter(|t| (start..start + 3_600).contains(t))
-            .count();
-        assert!(in_hour <= 68, "{in_hour} in the hour from {start}");
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_pace_follows_the_budget_the_site_reports() {
-    let slow = run_for(30.0, 100, 0, Duration::from_hours(1)).await;
-    let fast = run_for(120.0, 100, 0, Duration::from_hours(1)).await;
-    assert!(slow.len() <= 23 && slow.len() >= 20, "{}", slow.len());
-    assert!(fast.len() <= 91 && fast.len() >= 88, "{}", fast.len());
-}
-
-#[tokio::test(start_paused = true)]
-async fn nothing_due_means_nothing_priced_and_no_catching_up_later() {
+async fn a_search_that_falls_due_later_is_priced_then_and_nothing_catches_up() {
     let clock = Arc::new(TokioClock::new());
     let mem = Arc::new(MemSearches::default());
-    let mut later = due(1, 0);
+    let mut later = due(1);
     later.next_due = T0 + 3_600;
     mem.add(later);
-    mem.add(due(2, 0));
-    mem.add(due(3, 0));
+    mem.add(due(2));
+    mem.add(due(3));
     let pricing = Arc::new(RecordingPricing::new(mem.clone(), clock.clone()));
-    let scheduler = Arc::new(Scheduler::new(
-        mem,
-        pricing.clone(),
-        Arc::new(FixedBudget::of(90.0)),
-        clock,
-    ));
+    let scheduler = Arc::new(Scheduler::new(mem, pricing.clone(), clock));
     let (stop, rx) = watch::channel(());
     let task = tokio::spawn(run_scheduler(scheduler, rx));
-    // Two slots pass: the two due ones are priced; the third isn't due until later.
+    // The two due ones are priced at once; the third isn't due until later.
     tokio::time::sleep(Duration::from_secs(120)).await;
     assert_eq!(pricing.calls.lock().unwrap().len(), 2);
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    assert_eq!(pricing.calls.lock().unwrap().len(), 3);
     drop(stop);
     task.await.unwrap();
 }
@@ -196,39 +182,26 @@ fn search(item: &str) -> Search {
 }
 
 #[tokio::test]
-async fn defer_dormancy_scores_and_wake() {
+async fn defer_dormancy_and_wake() {
     let d = db().await;
     let id = d
         .searches
-        .register(&search("A"), 900, T0)
+        .register(&search("A"), 10_800, T0)
         .await
         .unwrap()
         .search
         .id;
-    d.searches.register(&search("B"), 900, T0).await.unwrap();
+    d.searches.register(&search("B"), 10_800, T0).await.unwrap();
 
     d.searches.defer(id, T0 + 600).await.unwrap();
     let due = d.searches.next_due(T0 + 100, 10).await.unwrap();
     assert_eq!(due.len(), 1, "A was deferred");
-    assert_eq!((due[0].last_view, due[0].demand_score), (T0, 0));
-
-    d.searches
-        .record_demand(
-            T0.div_euclid(86_400),
-            &[Demand {
-                search: id,
-                clients: 12,
-            }],
-            T0,
-        )
-        .await
-        .unwrap();
-    let mut scores = d.searches.active_scores().await.unwrap();
-    scores.sort_unstable();
-    assert_eq!(scores, [0, 12]);
+    assert_eq!(due[0].last_view, T0);
+    assert_eq!(d.searches.due_count(T0 + 100).await.unwrap(), 1);
+    assert_eq!(d.searches.due_count(T0 + 700).await.unwrap(), 2);
 
     d.searches.set_dormant(id).await.unwrap();
-    assert_eq!(d.searches.active_scores().await.unwrap(), [0]);
+    assert_eq!(d.searches.due_count(T0 + 700).await.unwrap(), 1);
     assert!(
         d.searches
             .next_due(T0 + 10_000, 10)
@@ -237,18 +210,8 @@ async fn defer_dormancy_scores_and_wake() {
             .iter()
             .all(|s| s.id != id)
     );
-    // Not due, not refreshed: a view wakes it, due now at 24 h.
-    d.searches
-        .record_demand(
-            T0.div_euclid(86_400),
-            &[Demand {
-                search: id,
-                clients: 13,
-            }],
-            T0 + 50_000,
-        )
-        .await
-        .unwrap();
+    // Not due, not refreshed: a view wakes it, due now, at the fastest interval.
+    d.searches.record_views(&[id], T0 + 50_000).await.unwrap();
     let woken = d
         .searches
         .next_due(T0 + 50_000, 10)
@@ -258,8 +221,8 @@ async fn defer_dormancy_scores_and_wake() {
         .find(|s| s.id == id)
         .expect("awake and due");
     assert_eq!(
-        (woken.state, woken.interval_s),
-        (SearchState::Active, 86_400)
+        (woken.state, woken.interval_s, woken.last_view),
+        (SearchState::Active, 10_800, T0 + 50_000)
     );
 }
 
@@ -268,7 +231,7 @@ async fn a_search_set_to_ended_is_not_woken_by_a_view() {
     let d = db().await;
     let id = d
         .searches
-        .register(&search("A"), 900, T0)
+        .register(&search("A"), 10_800, T0)
         .await
         .unwrap()
         .search
@@ -277,17 +240,7 @@ async fn a_search_set_to_ended_is_not_woken_by_a_view() {
         .mark_ended(Realm::Poe2, &League::new("Fate").unwrap(), T0)
         .await
         .unwrap();
-    d.searches
-        .record_demand(
-            T0.div_euclid(86_400),
-            &[Demand {
-                search: id,
-                clients: 5,
-            }],
-            T0,
-        )
-        .await
-        .unwrap();
+    d.searches.record_views(&[id], T0).await.unwrap();
     assert_eq!(d.searches.next_due(T0 + 1, 10).await.unwrap().len(), 0);
 }
 
@@ -453,7 +406,7 @@ async fn ending_a_league_sets_its_searches_to_ended() {
         .await
         .unwrap();
     assert_eq!(d.searches.next_due(T0 + 10, 10).await.unwrap().len(), 0);
-    assert_eq!(d.searches.active_scores().await.unwrap().len(), 0);
+    assert_eq!(d.searches.due_count(T0 + 10).await.unwrap(), 0);
     let record = d
         .searches
         .find(&search("A").public_id())
@@ -491,42 +444,34 @@ async fn a_panic_inside_a_scheduler_step_does_not_end_the_scheduler() {
         PriceSearch, PricedSnapshot, PricingError,
     };
 
-    struct Panics(std::sync::atomic::AtomicU32);
+    struct Panics(Arc<RecordingPricing>, std::sync::atomic::AtomicU32);
     #[async_trait]
     impl PriceSearch for Panics {
         async fn price(
             &self,
-            _: &DueSearch,
-            _: TradePriority,
+            target: &DueSearch,
+            priority: TradePriority,
         ) -> Result<PricedSnapshot, PricingError> {
-            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let n = self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             assert!(n > 0, "a panic on purpose");
-            Ok(PricedSnapshot {
-                id: SnapshotId(1),
-                outcome: Outcome::Priced,
-                total: 0,
-                median: None,
-                cheapest: None,
-            })
+            self.0.price(target, priority).await
         }
     }
     let clock = Arc::new(TokioClock::new());
     let mem = Arc::new(MemSearches::default());
-    mem.add(due(1, 0));
-    let pricing = Arc::new(Panics(std::sync::atomic::AtomicU32::new(0)));
-    let scheduler = Arc::new(Scheduler::new(
-        mem,
-        pricing.clone(),
-        Arc::new(FixedBudget::of(90.0)),
-        clock,
+    mem.add(due(1));
+    let pricing = Arc::new(Panics(
+        Arc::new(RecordingPricing::new(mem.clone(), clock.clone())),
+        std::sync::atomic::AtomicU32::new(0),
     ));
+    let scheduler = Arc::new(Scheduler::new(mem, pricing.clone(), clock));
     let (stop, rx) = watch::channel(());
     let task = supervise("scheduler", rx, move |stop| {
         run_scheduler(scheduler.clone(), stop)
     });
     tokio::time::sleep(Duration::from_secs(120)).await;
     assert!(
-        pricing.0.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        pricing.1.load(std::sync::atomic::Ordering::SeqCst) >= 2,
         "it ran again after the panic"
     );
     drop(stop);
@@ -534,14 +479,13 @@ async fn a_panic_inside_a_scheduler_step_does_not_end_the_scheduler() {
 }
 
 #[tokio::test]
-async fn wakes_are_capped_at_30_an_hour_and_the_rest_wait_for_a_later_flush() {
+async fn views_wake_every_dormant_search_with_no_cap_and_they_join_at_the_back() {
     let d = db().await;
-    let day = T0.div_euclid(86_400);
     let mut ids = Vec::new();
     for n in 0..35 {
         let id = d
             .searches
-            .register(&search(&format!("S{n}")), 900, T0)
+            .register(&search(&format!("S{n}")), 10_800, T0)
             .await
             .unwrap()
             .search
@@ -549,33 +493,19 @@ async fn wakes_are_capped_at_30_an_hour_and_the_rest_wait_for_a_later_flush() {
         d.searches.set_dormant(id).await.unwrap();
         ids.push(id);
     }
-    let views: Vec<Demand> = ids
-        .iter()
-        .map(|id| Demand {
-            search: *id,
-            clients: 1,
-        })
-        .collect();
-    d.searches
-        .record_demand(day, &views, T0 + 10)
+    d.searches.record_views(&ids, T0 + 10).await.unwrap();
+    assert_eq!(d.searches.due_count(T0 + 20).await.unwrap(), 35);
+    // A search already waiting is ahead of the woken ones (they are due when woken, not
+    // before): overdue searches keep their place at the front.
+    let early = d
+        .searches
+        .register(&search("early"), 10_800, T0 - 5_000)
         .await
-        .unwrap();
-    assert_eq!(d.searches.next_due(T0 + 20, 100).await.unwrap().len(), 30);
-    // Still inside the hour: no more wakes.
-    d.searches
-        .record_demand(day, &views, T0 + 1_800)
-        .await
-        .unwrap();
-    assert_eq!(
-        d.searches.next_due(T0 + 1_900, 100).await.unwrap().len(),
-        30
-    );
-    // The window has passed: the rest wake.
-    d.searches
-        .record_demand(day, &views, T0 + 4_000)
-        .await
-        .unwrap();
-    assert_eq!(d.searches.active_scores().await.unwrap().len(), 35);
+        .unwrap()
+        .search
+        .id;
+    let due = d.searches.next_due(T0 + 20, 100).await.unwrap();
+    assert_eq!(due[0].id, early);
 }
 
 fn names(first: &str) -> ItemList {
