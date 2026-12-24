@@ -10,7 +10,7 @@
 <div class="card ch-narrow">{{ narrow|safe }}</div>
 <div class="card">
   <ol class="plain">
-  {% for i in items %}<li><a href="/s/{{ i.id }}">{{ i.label }}</a>{% if let Some(c) = i.cheapest %} <span class="dim">{{ m::item(c, false) }}</span>{% endif %} <span class="dim">{{ i.league }} · {{ i.realm }}</span></li>{% endfor %}
+  {% for i in items %}<li><a href="/s/{{ i.id }}">{{ i.label }}</a>{% if let Some(c) = i.cheapest %} <span class="dim cmp-item">{{ m::item(c, false) }}</span>{% endif %} <span class="dim">{{ i.league }} · {{ i.realm }}</span></li>{% endfor %}
   </ol>
 </div>
 {% endblock %}

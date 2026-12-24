@@ -15,6 +15,7 @@ use super::common::{
 };
 use super::currency::{Money, icon};
 use super::links::trade_url;
+use super::tiles::ItemView;
 use crate::inbound::http::api::parse_id;
 use crate::inbound::http::chart::{Series, Spec, describe, line};
 
@@ -87,15 +88,7 @@ fn latest_view(
         total: latest.total,
         updated: ago(now, latest.taken_at),
         note,
-        item: latest
-            .cheapest
-            .and(latest.cheapest_item.as_ref())
-            .map(|item| {
-                (
-                    item.name.clone().unwrap_or_else(|| item.type_line.clone()),
-                    item.icon.clone(),
-                )
-            }),
+        item: ItemView::of(latest).map(|i| (i.name, i.icon)),
     }
 }
 

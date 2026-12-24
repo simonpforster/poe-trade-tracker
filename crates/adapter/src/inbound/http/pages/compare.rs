@@ -71,7 +71,10 @@ pub async fn compare_page(
     );
     let history = history?;
     // The items are decoration: the chart stands without them.
-    let latest = latest.unwrap_or_default();
+    let latest = latest.unwrap_or_else(|error| {
+        tracing::warn!(%error, "compare: no cheapest items");
+        std::collections::HashMap::default()
+    });
 
     let histories: Vec<&[_]> = records
         .iter()
