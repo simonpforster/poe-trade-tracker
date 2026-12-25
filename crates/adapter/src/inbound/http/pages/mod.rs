@@ -43,11 +43,11 @@ async fn csp(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CONTENT_SECURITY_POLICY, CSP.clone());
-    // The CDN that serves the currency icons learns nothing of the page: some browsers
-    // ignore `referrerpolicy` on an SVG `<image>`.
+    // Other sites learn nothing of the page (some browsers ignore `referrerpolicy` on an SVG
+    // `<image>`); same-origin requests keep a real `Origin`, which the track form checks.
     response.headers_mut().insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("same-origin"),
     );
     response
 }

@@ -908,7 +908,7 @@ async fn every_page_carries_a_csp_that_allows_the_theme_script_by_hash() {
     ] {
         let (_, headers, _) = site.get(&path).await;
         assert!(headers.contains_key("content-security-policy"), "{path}");
-        assert_eq!(headers["referrer-policy"], "no-referrer", "{path}");
+        assert_eq!(headers["referrer-policy"], "same-origin", "{path}");
     }
 }
 
@@ -968,10 +968,17 @@ async fn a_cross_site_form_post_is_refused_and_registers_nothing() {
     let own = site.base.clone();
     for headers in [
         vec![("sec-fetch-site", "cross-site")],
+        vec![("sec-fetch-site", "same-site")],
+        vec![("sec-fetch-site", "cross-site"), ("origin", "OWN")],
+        vec![("sec-fetch-site", "same-site"), ("origin", "OWN")],
         vec![("origin", "https://evil.example")],
         vec![("origin", "null")],
         vec![("origin", "http://127.0.0.1:1")],
     ] {
+        let headers: Vec<_> = headers
+            .into_iter()
+            .map(|(n, v)| (n, if v == "OWN" { own.as_str() } else { v }))
+            .collect();
         let response = site.track_from(&headers).await;
         assert_eq!(response.status(), 403, "{headers:?}");
         assert_eq!(response.headers()["cache-control"], "no-store");
@@ -988,6 +995,14 @@ async fn a_cross_site_form_post_is_refused_and_registers_nothing() {
             .status(),
         303
     );
+    // A browser's form under `Referrer-Policy: same-origin` may still send `Origin: null`.
+    assert_eq!(
+        site.track_from(&[("origin", "null"), ("sec-fetch-site", "same-origin")])
+            .await
+            .status(),
+        303
+    );
+    assert_eq!(site.track_from(&[("origin", &own)]).await.status(), 303);
     assert_eq!(
         site.track_from(&[("sec-fetch-site", "none")])
             .await
