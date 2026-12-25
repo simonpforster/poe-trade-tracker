@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.3.0](https://github.com/simonpforster/poe-trade-tracker/compare/v0.2.0...v0.3.0) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* **api:** GET /api/v1/item-types is gone (404 route-not-found), as is the item-types-not-ready problem type. ITEM_TYPES_SYNC_ENABLED and ITEM_TYPES_SYNC_SECS are no longer read. API version 1.12.0.
+* **scheduler:** API 1.11.0 removes browse sort=popular and the status stretch_factor, share_per_hour and demand_per_hour fields.
+* **scheduler:** the `tier` values `15m` and `1h` are no longer returned.
+
+### Features
+
+* **api:** add GET /api/v1/item-types ([#26](https://github.com/simonpforster/poe-trade-tracker/issues/26)) ([b0f4cf5](https://github.com/simonpforster/poe-trade-tracker/commit/b0f4cf5f0bbaf4838ed2f11fa156e86c77930033))
+* **api:** add item details to prices ([#28](https://github.com/simonpforster/poe-trade-tracker/issues/28)) ([6db9e71](https://github.com/simonpforster/poe-trade-tracker/commit/6db9e71d24d8ab94cc2979b6fc95b7601360cd02))
+* **api:** add POST /searches/batch for service tokens ([#24](https://github.com/simonpforster/poe-trade-tracker/issues/24)) ([d27600a](https://github.com/simonpforster/poe-trade-tracker/commit/d27600a92dd0542be7024437730e9ca686bf83bf))
+* **api:** remove GET /api/v1/item-types and the item-types sync ([#37](https://github.com/simonpforster/poe-trade-tracker/issues/37)) ([dcc7920](https://github.com/simonpforster/poe-trade-tracker/commit/dcc792044de45da07026da9daa42000e762b2d93))
+* **api:** report unknown ids from POST /views; state the public-site purpose ([#29](https://github.com/simonpforster/poe-trade-tracker/issues/29)) ([865cbaf](https://github.com/simonpforster/poe-trade-tracker/commit/865cbafb3d26cbb398fa243295729c17ebd4d745))
+* **pages:** collapse the track form's game and league fields ([#39](https://github.com/simonpforster/poe-trade-tracker/issues/39)) ([80e5ecc](https://github.com/simonpforster/poe-trade-tracker/commit/80e5ecca9965a91d1c6edeb26badacf153ed3740))
+* **pages:** show the cheapest item's icon on tiles, browse rows and the compare legend ([#38](https://github.com/simonpforster/poe-trade-tracker/issues/38)) ([ba44523](https://github.com/simonpforster/poe-trade-tracker/commit/ba44523d0afe10243cc5ad870e92e15ff2d7c0ef))
+* **scheduler:** never refresh a search more often than every 3 hours ([#30](https://github.com/simonpforster/poe-trade-tracker/issues/30)) ([47fd43b](https://github.com/simonpforster/poe-trade-tracker/commit/47fd43bea02a6f50bf5b73d901bac35f582ec8e1))
+* **scheduler:** refresh by recency of viewing, throttled by the trade queue ([#36](https://github.com/simonpforster/poe-trade-tracker/issues/36)) ([082a22f](https://github.com/simonpforster/poe-trade-tracker/commit/082a22fe23def8d90ee2c906dcff03d10aa81d68))
+* **trade:** add a circuit breaker for the trade site ([#31](https://github.com/simonpforster/poe-trade-tracker/issues/31)) ([b5b7f0f](https://github.com/simonpforster/poe-trade-tracker/commit/b5b7f0f56328ce408b10130b51b04c36ca8d4609))
+
+
+### Bug Fixes
+
+* **api:** follow HTTP standards across the API ([#27](https://github.com/simonpforster/poe-trade-tracker/issues/27)) ([95231a9](https://github.com/simonpforster/poe-trade-tracker/commit/95231a974c9cd465b03b97ab31920da5582c1467))
+* **pages:** check the track form's origin by Sec-Fetch-Site, send Referrer-Policy same-origin ([#40](https://github.com/simonpforster/poe-trade-tracker/issues/40)) ([356397e](https://github.com/simonpforster/poe-trade-tracker/commit/356397ed752a08bcab2e674097b6c325d1e077f1))
+
 ## [0.2.0](https://github.com/simonpforster/poe-trade-tracker/compare/v0.1.0...v0.2.0) (2026-12-23)
 
 
