@@ -128,12 +128,13 @@ fn wait_text(seconds: u64) -> String {
     }
 }
 
-/// Whether a POST came from this site's own page. Browsers say so with `Sec-Fetch-Site` and
-/// `Origin`; a request with neither (a script, curl) is no cross-site form and is allowed.
+/// Whether a POST came from this site's own page. `Sec-Fetch-Site`, when the browser sends it,
+/// decides alone (`Origin` is `null` on a same-origin form under some referrer policies);
+/// without it, `Origin` must match `Host`. A request with neither (a script, curl) is allowed.
 fn same_origin(headers: &HeaderMap) -> bool {
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    if text("sec-fetch-site").is_some_and(|site| site == "cross-site") {
-        return false;
+    if let Some(site) = text("sec-fetch-site") {
+        return matches!(site, "same-origin" | "none");
     }
     match (text("origin"), text("host")) {
         (Some(origin), Some(host)) => origin
