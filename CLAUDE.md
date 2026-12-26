@@ -82,6 +82,7 @@ Gates run cheapest first. Enable the git hooks once per clone with
 | 1 | CI | `scripts/check-deploy.sh` (needs docker): runs the coverage check, then prod compose renders and Litestream parses its config |
 | 3 | CI | Docker image builds (not pushed) |
 | – | CI (`fuzz.yml`, not gating) | cargo-fuzz smoke per target on PRs, a longer run weekly |
+| – | CI (`mutants.yml`, not gating) | cargo-mutants on a PR's changed lines; weekly full run of domain, circuit-breaker and application |
 
 CI (`.github/workflows/ci.yml`) chains the jobs so that a failure stops the more expensive jobs behind it. Browser tests (`e2e/`) run in the pre-push hook only when `e2e/node_modules` exists, not in CI yet.
 
@@ -90,6 +91,18 @@ CI (`.github/workflows/ci.yml`) chains the jobs so that a failure stops the more
 Every parser of untrusted input has a libFuzzer target in `fuzz/fuzz_targets/`, and a harness function in a `fuzzing` module of the crate that owns the parser (behind `--features fuzzing`, and always built for unit tests): `domain/src/fuzzing.rs` (`trade_link`: link and id decode incl. decompression bombs; `canonical`: idempotence, order, spelling and NFC independence, account and 2^53 rules), `adapter/src/outbound/trade/fuzzing.rs` (`trade_response`, `rate_limit_headers`), `outbound/rates/poe2scout.rs` (`scout`), `inbound/http/api/fuzzing.rs` (`client_ip`, `cursor`, `service_input`: the bearer header and the views body), `adapter/src/fuzzing.rs` (`http_request`: whole requests against the real router over a seeded database with the service token `fuzz-secret`, covering every query parameter, the pages and the token endpoints; `track_form`). A harness asserts its invariants, so a target fails on a panic, a timeout (unbounded work) or a broken invariant.
 
 The harness functions also run on stable: each module's tests replay `fuzz/corpus/<target>/` (`the_corpus_passes`) and run proptest properties over the same functions, so `cargo test --workspace` keeps checking them. `scripts/fuzz.sh run [target|all] [seconds]` fuzzes on a scratch copy of the corpus (needs `cargo install cargo-fuzz --locked`; the nightly comes from `fuzz/rust-toolchain.toml`); `promote` merges new coverage back into the committed corpus, which should stay small. Crashes land in `fuzz/artifacts/` (ignored): add a regression unit test in the owning crate, fix it, then commit the input to the corpus. `.github/workflows/fuzz.yml` is off the Rust jobs: a 30 s per target smoke on PRs that touch `crates/` or `fuzz/`, and a weekly longer run. Dependabot watches `fuzz/`'s crates; the nightly date in `fuzz/rust-toolchain.toml` is bumped by hand if Dependabot can't read a dated channel (and `cargo-fuzz@` in `fuzz.yml` likewise).
+
+## Mutation testing
+
+[cargo-mutants](https://mutants.rs) changes the code (flips a `>`, replaces a function body) and checks that a test fails; a mutant that survives marks a weak test. Settings are in `.cargo/mutants.toml`: it skips the `fuzzing` harnesses, `chart/fixtures.rs`, `examples/`, `main.rs`, `build.rs`, the OpenAPI generator, `application/src/testing.rs` (test doubles) and the `Debug` impls that only redact. Only the mutated package's tests run per mutant, and the target dir is not copied (a copy is gigabytes and mostly rebuilt, since the path changes).
+
+```bash
+cargo mutants -j 1 -p poe-trade-tracker-domain          # a crate (domain, circuit-breaker, application: minutes to an hour)
+cargo mutants -j 1 --in-diff <(git diff main...)         # only what a branch changes
+cargo mutants --list -f 'crates/adapter/src/x.rs'        # size a run first
+```
+
+Use `-j 1` and `CARGO_BUILD_JOBS=2` on a small machine. Output goes to `mutants.out*/` (ignored); read `missed.txt` and `timeout.txt`. A timeout is a caught mutant (an infinite loop). For each miss add a test in the owning crate; if the mutant is equivalent, add a precise `exclude_re` to the config with a one-line reason, not `#[mutants::skip]`, so no dependency is needed. `.github/workflows/mutants.yml` runs `--in-diff` on PRs that touch `crates/` and a full run of the three pure crates weekly; it never fails a PR, it lists the misses in the job summary and uploads `mutants.out`. The adapter crate as a whole is too large to run; use `-f` on a file.
 
 ## Releases
 
