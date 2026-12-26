@@ -257,4 +257,10 @@ mod tests {
         assert_eq!(Outcome::parse("gone"), None);
         assert_eq!(Resolution::parse("2h"), None);
     }
+
+    #[test]
+    fn the_mean_of_nothing_is_none() {
+        assert_eq!(mean(&[]), None);
+        assert_eq!(mean(&[1.0, 2.0]), Some(1.5));
+    }
 }

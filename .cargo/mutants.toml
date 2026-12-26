@@ -1,0 +1,33 @@
+# cargo-mutants settings; see "Mutation testing" in CLAUDE.md.
+
+# Mutants in these can't be told apart by a test, or cost time for nothing.
+exclude_globs = [
+    "**/fuzzing.rs",                           # fuzz harnesses: their own invariants, replayed by unit tests
+    "**/fuzzing/**",
+    "crates/adapter/src/inbound/http/chart/fixtures.rs",
+    "crates/adapter/examples/**",
+    "crates/adapter/src/main.rs",              # process wiring: signals, env, exit codes
+    "crates/adapter/build.rs",
+    "crates/application/src/testing.rs",       # test doubles, not product code
+    "crates/adapter/src/inbound/http/api/openapi.rs", # the spec is checked against openapi.json already
+]
+
+exclude_re = [
+    "impl (std::)?(fmt::)?Debug for",                  # only redact secrets
+    "RateTable::is_empty -> bool with false",  # a table always holds the base and divine rates, so false is the real answer
+    "Search::canon_version -> u32 with 1",     # equal to CANON_VERSION until it is bumped
+    "\\bfuzzing::",                            # harness modules inlined in a source file
+]
+
+# A mutant that loops forever must be cut off: the timeout is this multiple of the
+# unmutated test time.
+timeout_multiplier = 3.0
+minimum_test_timeout = 60
+
+# Build in the scratch copy from nothing instead of copying target/: a copied target
+# is gigabytes per job and, with the path changed, mostly rebuilt anyway.
+copy_target = false
+
+# Only the mutated package's tests run (cargo-mutants default), not the workspace's: each
+# crate owns the tests that must catch its mutants. Doctests are skipped, they are slow to build.
+additional_cargo_test_args = ["--lib", "--tests"]

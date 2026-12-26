@@ -1011,3 +1011,24 @@ async fn a_cross_site_form_post_is_refused_and_registers_nothing() {
     );
     assert_eq!(site.track_from(&[]).await.status(), 303);
 }
+
+#[tokio::test]
+async fn a_form_that_cannot_be_read_says_so() {
+    let site = site().await;
+    let response = site
+        .http
+        .post(format!("{}/track", site.base))
+        .header("content-type", "text/plain")
+        .body("input=x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("couldn&#39;t be read")
+    );
+}

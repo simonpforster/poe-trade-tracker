@@ -13,3 +13,6 @@ deploy/.env.r2
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/coverage/
+
+# cargo-mutants
+mutants.out*/

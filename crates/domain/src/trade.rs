@@ -317,4 +317,21 @@ mod tests {
             assert_eq!(parse(url), Err(NotATradeSearch), "{url}");
         }
     }
+
+    #[test]
+    fn a_link_is_bounded_at_exactly_the_limit() {
+        let prefix = "https://www.pathofexile.com/trade/search/Standard/abc#";
+        let link = |len: usize| format!("{prefix}{}", "a".repeat(len - prefix.len()));
+        assert!(TradeLink::parse(&link(MAX_LINK_LEN)).is_ok());
+        assert_eq!(
+            TradeLink::parse(&link(MAX_LINK_LEN + 1)),
+            Err(NotATradeSearch)
+        );
+    }
+
+    #[test]
+    fn a_plus_is_a_space_only_where_asked() {
+        assert_eq!(percent_decode("a+b%20c", true), Some("a b c".into()));
+        assert_eq!(percent_decode("a+b%20c", false), Some("a+b c".into()));
+    }
 }

@@ -1,0 +1,86 @@
+name: Mutants
+
+# Apart from ci.yml and not a required check: a missed mutant is a hint about a weak test, not a
+# failure. Pull requests mutate only the lines they change; the weekly run covers the pure
+# crates in full. See "Mutation testing" in CLAUDE.md.
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - ".cargo/mutants.toml"
+      - ".github/workflows/mutants.yml"
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_MUTANTS_VERSION: 27.1.0
+
+jobs:
+  mutants:
+    name: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'Full run' || 'Changed lines' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 240 || 60 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - uses: actions/cache@v4
+        id: tool
+        with:
+          path: ~/.cargo/bin/cargo-mutants
+          key: ${{ runner.os }}-cargo-mutants-${{ env.CARGO_MUTANTS_VERSION }}
+      - name: Install cargo-mutants
+        if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo install cargo-mutants --version "$CARGO_MUTANTS_VERSION" --locked
+      - name: Mutate the pull request's diff
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff "$BASE...HEAD" > "$RUNNER_TEMP/pr.diff"
+          status=0
+          cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" -j 2 || status=$?
+          # Exit 2 is "mutants missed" and 3 "timeouts": findings, not a failed run.
+          [ "$status" -eq 0 ] || [ "$status" -eq 2 ] || [ "$status" -eq 3 ]
+      - name: Mutate the pure crates
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          status=0
+          cargo mutants -j 2 \
+            -p poe-trade-tracker-domain \
+            -p poe-trade-tracker-circuit-breaker \
+            -p poe-trade-tracker-application || status=$?
+          [ "$status" -eq 0 ] || [ "$status" -eq 2 ] || [ "$status" -eq 3 ]
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Mutants"
+            for kind in missed timeout; do
+              file="mutants.out/$kind.txt"
+              [ -s "$file" ] || continue
+              echo "### $kind"
+              echo '```'
+              cat "$file"
+              echo '```'
+            done
+            [ -s mutants.out/missed.txt ] || [ -s mutants.out/timeout.txt ] || echo "No missed mutants."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-out
+          path: mutants.out
+          if-no-files-found: ignore

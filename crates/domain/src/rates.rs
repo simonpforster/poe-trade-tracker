@@ -87,4 +87,10 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn a_table_is_never_empty() {
+        let table = RateTable::new(&CurrencyId::exalted(), [(id("divine"), 300.0)]).unwrap();
+        assert!(!table.is_empty());
+    }
 }

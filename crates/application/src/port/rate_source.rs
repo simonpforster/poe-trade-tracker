@@ -46,3 +46,18 @@ pub trait RateSource: Send + Sync {
         time: SystemTime,
     ) -> Result<Option<RateTable>, RateError>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_error_says_what_went_wrong() {
+        let says = |e: RateError, word: &str| assert!(e.to_string().contains(word), "{e}");
+        says(RateError::Unavailable("down".into()), "unavailable");
+        says(RateError::Unavailable("down".into()), "down");
+        says(RateError::InvalidResponse("x".into()), "unreadable");
+        says(RateError::UnknownLeague("x".into()), "league");
+        says(RateError::Stale("old".into()), "stale");
+    }
+}

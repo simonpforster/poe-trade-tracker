@@ -79,4 +79,10 @@ mod tests {
         assert_eq!(due_after_floor(100, Some(0)), gap);
         assert_eq!(due_after_floor(gap + 1, Some(0)), gap + 1);
     }
+
+    #[test]
+    fn the_floor_and_the_dormant_limit_are_the_decided_ones() {
+        assert_eq!(MIN_REFRESH_GAP_S, 10_800);
+        assert_eq!(DORMANT_AFTER_S, 1_209_600);
+    }
 }
