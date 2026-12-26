@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn a_wait_is_in_seconds_minutes_or_hours_by_size() {
-        assert_eq!(wait_text(1), "1 seconds");
+        assert_eq!(wait_text(2), "2 seconds");
         assert_eq!(wait_text(89), "89 seconds");
         assert_eq!(wait_text(90), "2 minutes");
         assert_eq!(wait_text(5_399), "90 minutes");

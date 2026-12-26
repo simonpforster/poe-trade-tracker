@@ -35,9 +35,9 @@ env:
 
 jobs:
   mutants:
-    name: ${{ github.event_name == 'schedule' && 'Full run' || 'Changed lines' }}
+    name: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'Full run' || 'Changed lines' }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'schedule' && 240 || 60 }}
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 240 || 60 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -59,13 +59,16 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          git diff "$BASE...HEAD" > pr.diff
+          git diff "$BASE...HEAD" > "$RUNNER_TEMP/pr.diff"
           status=0
-          cargo mutants --in-diff pr.diff -j 2 || status=$?
+          cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" -j 2 || status=$?
           # Exit 2 is "mutants missed" and 3 "timeouts": findings, not a failed run.
           [ "$status" -eq 0 ] || [ "$status" -eq 2 ] || [ "$status" -eq 3 ]
+      - name: Build the test binaries to save the cache
+        if: github.event_name == 'push'
+        run: cargo test --workspace --no-run
       - name: Mutate the pure crates
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
           status=0
           cargo mutants -j 2 \
