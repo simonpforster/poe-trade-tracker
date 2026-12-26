@@ -636,4 +636,58 @@ mod tests {
             assert_eq!(hex(found.hash()), hash, "{input}");
         }
     }
+
+    #[test]
+    fn the_canonical_version_and_size_limit_are_pinned() {
+        assert_eq!(
+            search(Realm::Poe2, &json!({"type": "A"}))
+                .unwrap()
+                .canon_version(),
+            CANON_VERSION
+        );
+        assert_eq!(MAX_QUERY_BYTES, 65_536);
+    }
+
+    fn padded_query(total_len: usize) -> String {
+        let overhead = r#"{"term": ""}"#.len();
+        format!(r#"{{"term": "{}"}}"#, "a".repeat(total_len - overhead))
+    }
+
+    #[test]
+    fn a_pasted_query_is_bounded_at_exactly_the_limit() {
+        let input = |len| parse_json(&padded_query(len));
+        let limit = usize::try_from(MAX_QUERY_BYTES).unwrap();
+        assert!(input(limit).is_ok());
+        assert_eq!(input(limit + 1), Err(SearchError::TooLarge));
+    }
+
+    #[test]
+    fn a_search_id_is_bounded_at_exactly_the_limit() {
+        use base64::Engine as _;
+        use std::io::Write as _;
+        let id = |len| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(padded_query(len).as_bytes()).unwrap();
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(gz.finish().unwrap())
+        };
+        let limit = usize::try_from(MAX_QUERY_BYTES).unwrap();
+        assert!(decode_search_id(&id(limit)).is_ok());
+        assert_eq!(decode_search_id(&id(limit + 1)), Err(SearchError::TooLarge));
+    }
+
+    #[test]
+    fn nesting_is_bounded_at_exactly_the_depth_limit() {
+        let nested = |levels: usize| {
+            let mut inner = json!([]);
+            for _ in 1..levels {
+                inner = Value::Array(vec![inner]);
+            }
+            json!({"filters": inner})
+        };
+        assert!(search(Realm::Poe2, &nested(MAX_DEPTH)).is_ok());
+        assert!(matches!(
+            search(Realm::Poe2, &nested(MAX_DEPTH + 1)),
+            Err(SearchError::InvalidQuery(_))
+        ));
+    }
 }

@@ -95,4 +95,9 @@ mod tests {
         assert_eq!(League::new("a\0b"), Err(InvalidLeague));
         assert_eq!(League::new("a\nb"), Err(InvalidLeague));
     }
+
+    #[test]
+    fn a_league_displays_as_its_name() {
+        assert_eq!(League::new("Standard").unwrap().to_string(), "Standard");
+    }
 }
