@@ -144,3 +144,18 @@ fn same_origin(headers: &HeaderMap) -> bool {
         (None, _) => true,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_is_in_seconds_minutes_or_hours_by_size() {
+        assert_eq!(wait_text(1), "1 seconds");
+        assert_eq!(wait_text(89), "89 seconds");
+        assert_eq!(wait_text(90), "2 minutes");
+        assert_eq!(wait_text(5_399), "90 minutes");
+        assert_eq!(wait_text(5_400), "2 hours");
+        assert_eq!(wait_text(7_201), "3 hours");
+    }
+}

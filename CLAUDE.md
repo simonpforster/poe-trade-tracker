@@ -102,7 +102,7 @@ cargo mutants -j 1 --in-diff <(git diff main...)         # only what a branch ch
 cargo mutants --list -f 'crates/adapter/src/x.rs'        # size a run first
 ```
 
-Use `-j 1` and `CARGO_BUILD_JOBS=2` on a small machine. Output goes to `mutants.out*/` (ignored); read `missed.txt` and `timeout.txt`. A timeout is a caught mutant (an infinite loop). For each miss add a test in the owning crate; if the mutant is equivalent, add a precise `exclude_re` to the config with a one-line reason, not `#[mutants::skip]`, so no dependency is needed. `.github/workflows/mutants.yml` runs `--in-diff` on PRs that touch `crates/` and a full run of the three pure crates weekly; it never fails a PR, it lists the misses in the job summary and uploads `mutants.out`. The adapter crate as a whole is too large to run; use `-f` on a file.
+Use `-j 1` and `CARGO_BUILD_JOBS=2` on a small machine. Output goes to `mutants.out*/` (ignored); read `missed.txt` and `timeout.txt`. A timeout is a caught mutant (an infinite loop). For each miss add a test in the owning crate; if the mutant is equivalent, add a precise `exclude_re` to the config with a one-line reason, not `#[mutants::skip]`, so no dependency is needed. `.github/workflows/mutants.yml` runs `--in-diff` on PRs that touch `crates/` and a full run of the three pure crates weekly; it never fails a PR, it lists the misses in the job summary and uploads `mutants.out`. The adapter crate as a whole (about 1,900 mutants, minutes each under load) is not run in full: PRs cover it through `--in-diff`, and a manual run is per file with `-f`, on a quiet machine, with `TMPDIR` on disk (`/tmp` may be a small tmpfs).
 
 ## Releases
 

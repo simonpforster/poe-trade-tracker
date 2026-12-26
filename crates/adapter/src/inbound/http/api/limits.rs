@@ -345,4 +345,42 @@ mod tests {
         assert!(!l.take_interactive(10, None), "3 taken is over a cap of 2");
         assert!(l.take_interactive(HOUR + 2, None), "the burst aged out");
     }
+
+    fn client_n(n: usize) -> ClientKey {
+        ClientKey::from_ip(std::net::Ipv4Addr::from(u32::try_from(n).unwrap()).into())
+    }
+
+    #[test]
+    fn a_client_whose_last_time_is_a_whole_window_old_is_swept() {
+        let mut p = PerClient::new(100);
+        p.of(client(1), 0).push_back(0);
+        p.of(client(2), 100).push_back(100);
+        assert_eq!(p.times.len(), 1);
+    }
+
+    #[test]
+    fn idle_clients_are_swept_every_sweep_interval_not_every_call() {
+        let mut p = PerClient::new(5);
+        p.of(client(1), 0).push_back(0);
+        p.of(client(2), 10).push_back(10);
+        assert_eq!(p.times.len(), 2, "no sweep yet");
+        p.of(client(3), 10 + SWEEP_EVERY)
+            .push_back(10 + SWEEP_EVERY);
+        assert_eq!(p.times.len(), 1, "swept");
+    }
+
+    #[test]
+    fn a_flood_of_new_clients_evicts_the_oldest() {
+        let mut p = PerClient::new(DAY);
+        for n in 0..MAX_CLIENTS {
+            p.of(client_n(n), 0).push_back(0);
+        }
+        assert_eq!(p.times.len(), MAX_CLIENTS);
+        p.of(client_n(MAX_CLIENTS), 1).push_back(1);
+        assert_eq!(p.times.len(), MAX_CLIENTS);
+        assert!(!p.times.contains_key(&client_n(0)), "the oldest went");
+        assert!(p.times.contains_key(&client_n(MAX_CLIENTS)));
+        p.of(client_n(1), 2);
+        assert_eq!(p.times.len(), MAX_CLIENTS, "a known client evicts nobody");
+    }
 }
