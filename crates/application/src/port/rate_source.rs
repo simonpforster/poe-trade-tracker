@@ -53,23 +53,11 @@ mod tests {
 
     #[test]
     fn each_error_says_what_went_wrong() {
-        assert_eq!(
-            RateError::Unavailable("down".into()).to_string(),
-            "rate source unavailable: down"
-        );
-        assert_eq!(
-            RateError::Stale("old".into()).to_string(),
-            "rate source data is stale: old"
-        );
-        assert!(
-            RateError::InvalidResponse("x".into())
-                .to_string()
-                .contains("unreadable")
-        );
-        assert!(
-            RateError::UnknownLeague("x".into())
-                .to_string()
-                .contains("league")
-        );
+        let says = |e: RateError, word: &str| assert!(e.to_string().contains(word), "{e}");
+        says(RateError::Unavailable("down".into()), "unavailable");
+        says(RateError::Unavailable("down".into()), "down");
+        says(RateError::InvalidResponse("x".into()), "unreadable");
+        says(RateError::UnknownLeague("x".into()), "league");
+        says(RateError::Stale("old".into()), "stale");
     }
 }

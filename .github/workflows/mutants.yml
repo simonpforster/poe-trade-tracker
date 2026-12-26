@@ -10,13 +10,6 @@ on:
       - "crates/**"
       - ".cargo/mutants.toml"
       - ".github/workflows/mutants.yml"
-  # Saves the build cache that pull request runs read.
-  push:
-    branches: [main]
-    paths:
-      - "crates/**"
-      - ".cargo/mutants.toml"
-      - ".github/workflows/mutants.yml"
   schedule:
     - cron: "0 3 * * 1"
   workflow_dispatch:
@@ -47,13 +40,10 @@ jobs:
         id: tool
         with:
           path: ~/.cargo/bin/cargo-mutants
-          key: cargo-mutants-${{ env.CARGO_MUTANTS_VERSION }}
+          key: ${{ runner.os }}-cargo-mutants-${{ env.CARGO_MUTANTS_VERSION }}
       - name: Install cargo-mutants
         if: steps.tool.outputs.cache-hit != 'true'
         run: cargo install cargo-mutants --version "$CARGO_MUTANTS_VERSION" --locked
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Mutate the pull request's diff
         if: github.event_name == 'pull_request'
         env:
@@ -64,9 +54,6 @@ jobs:
           cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" -j 2 || status=$?
           # Exit 2 is "mutants missed" and 3 "timeouts": findings, not a failed run.
           [ "$status" -eq 0 ] || [ "$status" -eq 2 ] || [ "$status" -eq 3 ]
-      - name: Build the test binaries to save the cache
-        if: github.event_name == 'push'
-        run: cargo test --workspace --no-run
       - name: Mutate the pure crates
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |

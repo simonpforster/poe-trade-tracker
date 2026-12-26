@@ -14,16 +14,8 @@ exclude_globs = [
 
 exclude_re = [
     "impl (std::)?(fmt::)?Debug for",                  # only redact secrets
-    "RateTable::is_empty -> bool with false",  # a table always holds the base and divine rates
+    "RateTable::is_empty -> bool with false",  # a table always holds the base and divine rates, so false is the real answer
     "Search::canon_version -> u32 with 1",     # equal to CANON_VERSION until it is bumped
-    # The cap on held searches per slot (MAX_HELD_PER_SLOT) is a safety bound: busy searches
-    # are skipped by id, so a slot sees about one page of them and never reaches it.
-    "held < MAX_HELD_PER_SLOT with true in Scheduler::step_inner",
-    "replace < with <= in Scheduler::step_inner",
-    "replace \\+= with \\*= in Scheduler::step_inner",
-    # The fill's batch check is redundant with its query limit (batch plus the ones waiting),
-    # so `filled * skipped` ends the loop at the same place.
-    "replace \\+ with \\* in NoRatesFill::run",
     "\\bfuzzing::",                            # harness modules inlined in a source file
 ]
 

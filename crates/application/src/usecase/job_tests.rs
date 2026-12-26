@@ -896,3 +896,51 @@ async fn only_leagues_that_can_end_end() {
     list(&r, Realm::Poe2, &["Dawn"]);
     assert!(r.sync.run().await.unwrap().is_empty(), "Fate ended once");
 }
+
+#[tokio::test]
+async fn a_waiting_snapshot_that_left_the_list_does_not_widen_the_batch() {
+    let rates = Arc::new(StubRateSource::with(Realm::Poe2, 300.0, &[]));
+    let gap = snapshot_no(1, &[(1.0, "mirror", None), (1.0, "exalted", Some(1.0))]);
+    let ok = |id| snapshot_no(id, &[(1.0, "exalted", None)]);
+    let (fill, snapshots, _) = filler_of(rates, vec![gap], 1);
+    assert_eq!(fill.run().await.unwrap().skipped, 1);
+    // The waiting one is gone, so the query's limit (batch + 1) hands back two fresh rows.
+    *snapshots.unpriced.lock().unwrap() = vec![ok(2), ok(3)];
+    assert_eq!(fill.run().await.unwrap().filled, 1);
+    assert_eq!(snapshots.filled.lock().unwrap().len(), 1);
+}
+
+fn script_all(r: &Rig, steps: Vec<Result<(), PricingError>>) {
+    r.pricing.script.lock().unwrap().extend(steps);
+}
+
+fn too_soon() -> Result<(), PricingError> {
+    Err(PricingError::TooSoon { earliest: NOW + 99 })
+}
+
+#[tokio::test]
+async fn a_busy_search_after_the_held_cap_ends_the_slot() {
+    let r = rig();
+    for n in 1..=102 {
+        r.searches.add(search(n, HOUR));
+    }
+    let mut steps: Vec<_> = (0..100).map(|_| too_soon()).collect();
+    steps.push(Err(PricingError::InFlight));
+    script_all(&r, steps);
+    assert!(matches!(r.scheduler.step().await, Step::Busy(_)));
+    assert_eq!(r.pricing.calls.lock().unwrap().len(), 101);
+}
+
+#[tokio::test]
+async fn busy_searches_count_towards_the_held_cap() {
+    let r = rig();
+    for n in 1..=102 {
+        r.searches.add(search(n, HOUR));
+    }
+    let mut steps: Vec<_> = (0..99).map(|_| too_soon()).collect();
+    steps.push(Err(PricingError::InFlight));
+    steps.push(too_soon());
+    script_all(&r, steps);
+    assert!(matches!(r.scheduler.step().await, Step::Held(_)));
+    assert_eq!(r.pricing.calls.lock().unwrap().len(), 101);
+}
