@@ -46,3 +46,30 @@ pub trait RateSource: Send + Sync {
         time: SystemTime,
     ) -> Result<Option<RateTable>, RateError>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_error_says_what_went_wrong() {
+        assert_eq!(
+            RateError::Unavailable("down".into()).to_string(),
+            "rate source unavailable: down"
+        );
+        assert_eq!(
+            RateError::Stale("old".into()).to_string(),
+            "rate source data is stale: old"
+        );
+        assert!(
+            RateError::InvalidResponse("x".into())
+                .to_string()
+                .contains("unreadable")
+        );
+        assert!(
+            RateError::UnknownLeague("x".into())
+                .to_string()
+                .contains("league")
+        );
+    }
+}

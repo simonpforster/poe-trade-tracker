@@ -312,4 +312,31 @@ mod tests {
         assert!(o.has_slack(1_120, 40));
         assert!(!o.has_slack(1_121, 40));
     }
+
+    #[test]
+    fn a_scheduler_that_is_off_leaves_no_room_whatever_it_last_saw() {
+        let off = state(false, Some(observed(0, 1_000)));
+        assert_eq!(status_of(off, Some(90.0), 0).interactive_room(1_000), None);
+    }
+
+    #[test]
+    fn a_budget_of_zero_has_no_room() {
+        let slack = state(true, Some(observed(0, 1_000)));
+        assert_eq!(status_of(slack, Some(0.0), 0).interactive_room(1_000), None);
+    }
+
+    #[test]
+    fn a_slot_is_the_hour_over_the_rate_rounded_up() {
+        assert_eq!(slot_s(2.0), 1_800);
+        assert_eq!(slot_s(90.0), 40);
+        assert_eq!(slot_s(1_500.0), 3, "2.4 s rounds up");
+        assert_eq!(slot_s(7_200.0), 1, "0.5 s rounds up");
+    }
+
+    #[test]
+    fn a_duration_rounds_up_to_whole_seconds() {
+        assert_eq!(ceil_secs(Duration::from_secs(2)), 2);
+        assert_eq!(ceil_secs(Duration::from_millis(1_500)), 2);
+        assert_eq!(ceil_secs(Duration::from_millis(1)), 1);
+    }
 }

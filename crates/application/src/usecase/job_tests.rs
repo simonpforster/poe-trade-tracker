@@ -723,3 +723,176 @@ async fn nothing_ends_while_the_rate_source_list_is_down() {
     assert_eq!(none.len(), 0);
     assert!(!ended(&r, "Fate"));
 }
+
+#[tokio::test]
+async fn a_search_viewed_exactly_14_days_ago_is_still_refreshed() {
+    let r = rig();
+    r.searches.add(search(1, DORMANT_AFTER_S));
+    assert_eq!(r.scheduler.step().await, Step::Priced(SearchId(1)));
+    assert_eq!(
+        r.searches.get(SearchId(1)).unwrap().state,
+        SearchState::Active
+    );
+}
+
+#[tokio::test]
+async fn a_page_of_only_busy_searches_ends_the_slot_as_busy() {
+    let r = rig();
+    for n in 1..=3 {
+        r.searches.add(search(n, HOUR));
+        r.pricing
+            .script
+            .lock()
+            .unwrap()
+            .push_back(Err(PricingError::InFlight));
+    }
+    assert!(matches!(r.scheduler.step().await, Step::Busy(_)));
+    assert_eq!(
+        r.pricing.calls.lock().unwrap().len(),
+        3,
+        "each looked at once"
+    );
+}
+
+/// A rate source that remembers what it was asked.
+struct RecordingRates {
+    table: poe_trade_tracker_domain::RateTable,
+    asked: std::sync::Mutex<
+        Vec<(
+            Vec<poe_trade_tracker_domain::CurrencyId>,
+            std::time::SystemTime,
+        )>,
+    >,
+}
+
+#[async_trait]
+impl crate::port::rate_source::RateSource for RecordingRates {
+    async fn current(
+        &self,
+        _realm: Realm,
+        _league: &str,
+    ) -> Result<poe_trade_tracker_domain::RateTable, crate::port::rate_source::RateError> {
+        Ok(self.table.clone())
+    }
+
+    async fn at(
+        &self,
+        _realm: Realm,
+        _league: &str,
+        currencies: &[poe_trade_tracker_domain::CurrencyId],
+        time: std::time::SystemTime,
+    ) -> Result<Option<poe_trade_tracker_domain::RateTable>, crate::port::rate_source::RateError>
+    {
+        self.asked.lock().unwrap().push((currencies.to_vec(), time));
+        Ok(Some(self.table.clone()))
+    }
+}
+
+fn filler_of(
+    rates: Arc<dyn crate::port::rate_source::RateSource>,
+    snaps: Vec<UnpricedSnapshot>,
+    batch: u32,
+) -> (NoRatesFill, Arc<MemSnapshots>, Arc<FixedClock>) {
+    let snapshots = Arc::new(MemSnapshots::default());
+    *snapshots.unpriced.lock().unwrap() = snaps;
+    let clock = Arc::new(FixedClock::at(NOW));
+    let fill = NoRatesFill::new(
+        snapshots.clone(),
+        rates,
+        clock.clone(),
+        FillConfig {
+            deadline_s: 7 * 86_400,
+            batch,
+            retry_after_s: 3_600,
+        },
+    );
+    (fill, snapshots, clock)
+}
+
+fn snapshot_no(id: i64, listings: &[(f64, &str, Option<f64>)]) -> UnpricedSnapshot {
+    UnpricedSnapshot {
+        id: SnapshotId(id),
+        ..unpriced(listings)
+    }
+}
+
+#[tokio::test]
+async fn the_fill_asks_history_once_per_currency_at_the_snapshots_time() {
+    let StubRateSource(Ok(table)) = StubRateSource::with(Realm::Poe2, 300.0, &[("chaos", 10.0)])
+    else {
+        unreachable!()
+    };
+    let rates = Arc::new(RecordingRates {
+        table,
+        asked: std::sync::Mutex::default(),
+    });
+    let snap = unpriced(&[
+        (1.0, "chaos", None),
+        (2.0, "chaos", None),
+        (1.0, "divine", None),
+    ]);
+    let (fill, _, _) = filler_of(rates.clone(), vec![snap.clone()], 5);
+    assert_eq!(fill.run().await.unwrap().filled, 1);
+    let asked = rates.asked.lock().unwrap();
+    let names: Vec<_> = asked[0].0.iter().map(|c| c.as_str().to_string()).collect();
+    assert_eq!(names, ["chaos", "divine"]);
+    let secs = u64::try_from(snap.taken_at).unwrap();
+    assert_eq!(
+        asked[0].1,
+        std::time::UNIX_EPOCH + Duration::from_secs(secs)
+    );
+}
+
+#[tokio::test]
+async fn a_batch_ends_when_filled_and_skipped_reach_its_size() {
+    let rates = Arc::new(StubRateSource::with(Realm::Poe2, 300.0, &[]));
+    let gap = snapshot_no(1, &[(1.0, "mirror", None), (1.0, "exalted", Some(1.0))]);
+    let ok = |id| snapshot_no(id, &[(1.0, "exalted", None)]);
+    let (fill, snapshots, _) = filler_of(rates, vec![gap, ok(2), ok(3)], 2);
+    let report = fill.run().await.unwrap();
+    assert_eq!((report.filled, report.skipped), (1, 1));
+    assert_eq!(snapshots.filled.lock().unwrap().len(), 1, "the third waits");
+
+    let rates = Arc::new(StubRateSource::with(Realm::Poe2, 300.0, &[]));
+    let (fill, snapshots, _) = filler_of(rates, vec![ok(1), ok(2)], 1);
+    assert_eq!(fill.run().await.unwrap().filled, 1);
+    assert_eq!(snapshots.filled.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_skipped_snapshot_is_asked_again_once_its_wait_is_over() {
+    let rates = Arc::new(StubRateSource::with(Realm::Poe2, 300.0, &[]));
+    let gap = snapshot_no(1, &[(1.0, "mirror", None), (1.0, "exalted", Some(1.0))]);
+    let (fill, _, clock) = filler_of(rates, vec![gap], 5);
+    assert_eq!(fill.run().await.unwrap().skipped, 1);
+    clock.set(NOW + 3_599);
+    assert_eq!(fill.run().await.unwrap().skipped, 0, "still waiting");
+    clock.set(NOW + 3_600);
+    assert_eq!(fill.run().await.unwrap().skipped, 1, "the wait is over");
+}
+
+#[tokio::test]
+async fn with_some_stored_rates_an_unpriceable_listing_leaves_a_gap_even_past_the_fifth() {
+    let mut rows = vec![(1.0, "exalted", Some(1.0)); 5];
+    rows.push((1.0, "mirror", None));
+    let rates = Arc::new(StubRateSource::with(Realm::Poe2, 300.0, &[]));
+    let (fill, snapshots, _) = filler_of(rates, vec![unpriced(&rows)], 5);
+    let report = fill.run().await.unwrap();
+    assert_eq!((report.filled, report.skipped), (0, 1));
+    assert!(snapshots.filled.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn only_leagues_that_can_end_end() {
+    let r = league_rig();
+    list(&r, Realm::Poe2, &["Fate", "Standard", "Dawn"]);
+    r.sync.run().await.unwrap();
+    r.clock.set(NOW + 10 * 86_400);
+    list(&r, Realm::Poe2, &["Dawn"]);
+    let done = r.sync.run().await.unwrap();
+    assert_eq!(done.len(), 1, "Standard is permanent");
+    assert!(!ended(&r, "Standard"));
+    r.clock.set(NOW + 20 * 86_400);
+    list(&r, Realm::Poe2, &["Dawn"]);
+    assert!(r.sync.run().await.unwrap().is_empty(), "Fate ended once");
+}
